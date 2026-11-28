@@ -319,8 +319,8 @@ export class CursorClient {
     retryable: boolean,
   ): Promise<z.infer<S>> {
     let attempt = 0;
-    const scope = createWaitScope({ timeoutMs: this.#totalTimeoutMs, parent: currentRequestScope(), signal: options.signal ?? (currentRequestScope() ? undefined : currentRequestSignal()) });
     const url = this.#buildUrl(path, options.query);
+    const scope = createWaitScope({ timeoutMs: this.#totalTimeoutMs, parent: currentRequestScope(), signal: options.signal ?? (currentRequestScope() ? undefined : currentRequestSignal()) });
     try { for (;;) {
       try {
         const remaining = scope.remainingMs();

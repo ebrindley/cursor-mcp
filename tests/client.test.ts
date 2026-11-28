@@ -392,6 +392,24 @@ describe("retry policy", () => {
 describe("request origin", () => {
   const never = vi.fn<typeof fetch>();
 
+  it("retains no timer or abort listener when URL normalization rejects an identifier", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const listen = vi.spyOn(controller.signal, "addEventListener");
+    const fetchImpl = vi.fn<typeof fetch>();
+    try {
+      await expect(client(fetchImpl).get(`/v1/agents/${seg(".")}`, OK, { signal: controller.signal }))
+        .rejects.toThrow(CursorTransportError);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(listen).not.toHaveBeenCalled();
+    } finally {
+      listen.mockRestore();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["//attacker.example/x", "protocol-relative"],
     ["https://attacker.example/x", "absolute"],
