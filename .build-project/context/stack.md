@@ -2,11 +2,13 @@
 
 # Stack
 
-Fingerprint: 49713b1cd801197e
+Fingerprint: a1ed7f23b5c04ebd
 
 ## Languages
 
+- javascript
 - node
+- shell
 - typescript
 
 ## Frameworks

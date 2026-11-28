@@ -759,6 +759,31 @@ for source validation.
 The unit tests use fake transports and need no credentials. Live smoke checks are
 separate opt-in maintainer operations; they are not part of snapshot validation.
 
+### Landing
+
+Pull requests are currently disabled for this repository. When the user authorizes
+landing, use the Git workflow:
+
+1. Verify the repository, current branch rules, and exact reviewed commit. Start
+   from a clean checkout synchronized with `origin/main`.
+2. Fast-forward `main` to one independently shippable reviewed commit with
+   `git merge --ff-only <reviewed-sha>`, then use an ordinary `git push origin main`.
+   Existing branch rules and required checks remain authoritative.
+3. Wait for the push-triggered `ci` workflow to pass for that exact SHA before
+   landing the next unit. Investigate a failed run before continuing.
+
+PR-creation permission errors, HTTP 403, and HTTP 404 do not establish an
+authentication failure. Check GitHub's repository setting:
+
+```bash
+gh api repos/ebrindley/cursor-mcp --jq .has_pull_requests
+```
+
+`false` confirms that PRs are disabled. If the setting differs from this guide,
+follow the workflow permitted by the current repository rules. A failed lookup
+leaves the setting unknown. Confirm the cause before proposing login or
+repository-setting changes.
+
 ## Version
 
 The server reports one version string in the MCP `initialize` handshake and from
