@@ -43,6 +43,7 @@ export class AgentScope {
   remember(agent: Agent): void {
     // A failed or incomplete fresh observation must not leave an older grant alive.
     this.#agents.delete(agent.id);
+    if (this.#profile === undefined) return;
     assertAgentAccess(this.#profile, agent);
     const environment = agent.env?.name?.trim();
     // Cursor may omit env until provisioning finishes. Recheck through GET next time.
