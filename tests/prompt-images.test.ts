@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { promptImages } from "../src/prompt-images.js";
 
 const SIGNATURES = {
@@ -11,9 +11,16 @@ const SIGNATURES = {
   webp: Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP")]),
 };
 
+const folders: string[] = [];
 async function folder(): Promise<string> {
-  return realpath(await mkdtemp(join(tmpdir(), "cursor-mcp-images-")));
+  const path = await mkdtemp(join(tmpdir(), "cursor-mcp-images-"));
+  folders.push(path);
+  return realpath(path);
 }
+
+afterEach(async () => {
+  await Promise.all(folders.splice(0).map(path => rm(path, { recursive: true, force: true })));
+});
 
 const rooted = (root: string | undefined) => () => Promise.resolve(root);
 

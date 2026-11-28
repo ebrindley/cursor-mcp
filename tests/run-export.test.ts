@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  rm,
   symlink,
   writeFile,
   type FileHandle,
@@ -102,8 +103,11 @@ const chunked = (body: Uint8Array | string, size = 4096) => {
   );
 };
 
+const roots: string[] = [];
 async function root(): Promise<string> {
-  return mkdtemp(join(tmpdir(), "cursor-export-"));
+  const path = await mkdtemp(join(tmpdir(), "cursor-export-"));
+  roots.push(path);
+  return path;
 }
 
 it.skipIf(process.platform === "win32")("creates private exports without changing existing directory modes", async () => {
@@ -259,9 +263,10 @@ async function exportRun(
   }
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 
 describe("cursor_export_run authorization", () => {
