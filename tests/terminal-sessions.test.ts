@@ -181,6 +181,44 @@ test('stream loss detaches, resumes from opaque cursor, suppresses replay and ex
   f.service.close();
 });
 
+test('small appends to saturated scrollback do not remeasure the retained tail', async () => {
+  const f = fixture(), created = await f.create();
+  try {
+    f.event({ eventId: 'full', ptyData: { data: Buffer.from('x'.repeat(65536)).toString('base64') } });
+    const data = Buffer.from('y'.repeat(64)).toString('base64');
+    const measure = vi.spyOn(Buffer, 'byteLength');
+    try {
+      f.event({ eventId: 'append', ptyData: { data } });
+      expect(measure.mock.calls.length).toBeLessThan(256);
+    } finally { measure.mockRestore(); }
+    expect(await f.service.handle(f.request('read', { terminalId: created.terminalId, outputOffset: 65536 })))
+      .toMatchObject({ output: 'y'.repeat(64), outputStartOffset: 64, outputEndOffset: 65600,
+        outputOffset: 65536, outputNextOffset: 65600 });
+  } finally { f.service.close(); }
+});
+
+test.each([0, 1, 5, 12])('scrollback preserves Unicode suffixes and offsets with a %i-byte cap', async capacity => {
+  const f = fixture(capacity), created = await f.create();
+  let expected = '', end = 0;
+  try {
+    const chunks = ['a🌍é', 'b', '🌍'.repeat(8), '', '€z', 'tail'];
+    for (const [index, text] of chunks.entries()) {
+      end += [...text].length;
+      const points = [...expected + text];
+      let bytes = 0, keep = points.length;
+      while (keep > 0 && bytes + Buffer.byteLength(points[keep - 1]!) <= capacity) {
+        bytes += Buffer.byteLength(points[--keep]!);
+      }
+      expected = points.slice(keep).join('');
+      f.event({ eventId: `chunk-${index}`, ptyData: { data: Buffer.from(text).toString('base64') } });
+      const start = end - [...expected].length;
+      expect(await f.service.handle(f.request('read', { terminalId: created.terminalId, outputOffset: 0 })))
+        .toMatchObject({ output: expected, outputStartOffset: start, outputEndOffset: end,
+          outputGap: start, outputOffset: start, outputNextOffset: end });
+    }
+  } finally { f.service.close(); }
+});
+
 test('uncertain input and spawn cannot be replayed by retrying their sequence', async () => {
   const f = fixture(), a = await f.create(); f.inputFails();
   const input = f.request('input', { terminalId: a.terminalId, sequence: 1, data: 'echo test\n' });

@@ -12,7 +12,7 @@ type Session = {
   terminalId: string; state: 'starting' | 'attaching' | 'attached' | 'detached' | 'exited' | 'closing' | 'lost' | 'unknown';
   machineId?: string; ptyId?: string; peer?: TerminalPeer; connecting?: Promise<TerminalPeer>; abort?: AbortController;
   reason: string | null; cleanup: string; creationOutcome: Delivery; exitCode: number | null; signal: number | null;
-  output: string; start: number; end: number; decoder: StringDecoder; lastEventId?: string; seen: Set<string>;
+  output: string; outputBytes: number; start: number; end: number; decoder: StringDecoder; lastEventId?: string; seen: Set<string>;
   reconnectGapPossible: boolean; nextInputSequence: number; lastInput?: { sequence: number; digest: string; outcome: Delivery };
   busy: boolean; wake: Set<() => void>;
   httpStatus?: number; failedOperation?: string;
@@ -52,10 +52,16 @@ export class TerminalSessions {
   private notify(op: Session) { for (const wake of [...op.wake]) wake(); }
   private append(op: Session, text: string) {
     op.end += [...text].length; op.output += text;
-    if (Buffer.byteLength(op.output) > this.maxOutputBytes) {
-      const points = [...op.output]; let bytes = 0, keep = points.length;
-      while (keep > 0 && bytes + Buffer.byteLength(points[keep - 1]!) <= this.maxOutputBytes) bytes += Buffer.byteLength(points[--keep]!);
-      op.output = points.slice(keep).join(''); op.start = op.end - (points.length - keep);
+    op.outputBytes += Buffer.byteLength(text);
+    if (op.outputBytes > this.maxOutputBytes) {
+      let cut = 0;
+      for (const point of op.output) {
+        if (op.outputBytes <= this.maxOutputBytes) break;
+        op.outputBytes -= Buffer.byteLength(point);
+        cut += point.length;
+        op.start += 1;
+      }
+      op.output = op.output.slice(cut);
     }
   }
   private detach(op: Session) {
@@ -226,7 +232,7 @@ export class TerminalSessions {
     this.creating = true;
     const owner = createWaitScope({ timeoutMs: 30000 });
     const op: Session = { terminalId: randomUUID(), state: 'starting', reason: null, cleanup: 'pending', creationOutcome: 'not_submitted',
-      exitCode: null, signal: null, output: '', start: 0, end: 0, decoder: new StringDecoder('utf8'), seen: new Set(),
+      exitCode: null, signal: null, output: '', outputBytes: 0, start: 0, end: 0, decoder: new StringDecoder('utf8'), seen: new Set(),
       reconnectGapPossible: false, nextInputSequence: 1, busy: false, wake: new Set() };
     this.sessions.set(op.terminalId, op); this.lastCreate = { sequence: request.sequence, digest, terminalId: op.terminalId }; this.nextCreateSequence++;
     const acknowledgeSpawn = (value: Record<string, unknown>) => {
