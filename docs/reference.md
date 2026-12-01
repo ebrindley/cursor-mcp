@@ -302,7 +302,7 @@ which this server does not do.
 | `cursor_get_build` | `GET /v1/environments/{id}/builds/{buildId}` | no |
 | `cursor_get_active_build` | `GET /v1/environments/{id}/builds/active` | no |
 | `cursor_get_build_logs` | delegated run in the named environment | yes, it launches one; the log body is off unless `includeText: true` |
-| `cursor_trigger_build` | delegated run in the named environment | yes, one draft Build, needs `confirm: true` |
+| `cursor_trigger_build` | `POST /v1/environments/{id}/builds` | yes, one draft Build, needs `confirm: true` |
 | `cursor_list_owner_actions` | local catalog | no; the exact owner action for Build cancel, activate, deactivate, rollback, Restore, and host-wide trigger |
 | `cursor_qualify_environment` | delegated run in the named environment | yes, it launches one |
 | `cursor_save_environment` | configured Cursor CLI, owner action, or `repo-commit` | yes for a confirmed CLI database Save; otherwise returns or verifies `SAVE_ENVIRONMENT` |
@@ -399,7 +399,7 @@ result is `STATE_UNKNOWN`. Team writes need `teamWritesEnabled`, and the compoun
 delete-personal-on-team-write option is never exposed.
 
 **Delegated environment diagnostics launch paid cloud work.**
-Inspection, Build logs, draft triggering, and qualification use a bounded agent mission
+Inspection, Build logs, and qualification use a bounded agent mission
 in the selected environment. Saved-environment catalog/configuration/history and Build
 list/get/active reads use REST without launching an agent. Each delegated launch is a
 secrets-and-egress grant: the environment must be listed under `profiles.*.environments`,
@@ -409,8 +409,13 @@ annotated read-only, so `read:*` does not grant them. Builds take minutes, so a 
 not block: it returns `DELEGATION_PENDING` with a `resume` handle you pass back, and nothing
 is remembered for you between those calls beyond an in-process resume handle. Build
 logs come back without their body unless you pass `includeText: true`: install scripts
-print what they print, tokens included. `cursor_trigger_build` needs `confirm: true`; it
-is the one write on this surface without an idempotency key. The operations no supported
+print what they print, tokens included. A confirmed `cursor_trigger_build` call checks
+the environment, recent Builds, the in-progress Build queue, and active runs on
+agents visible to the API key using REST, then submits one draft.
+Its receipt survives a brief 404 or polling timeout. Continue with `cursor_get_build`
+for that exact id. A request with an unknown outcome needs reconciliation through
+`cursor_list_builds`. A repository-limited key can receive `key_not_supported`.
+The operations no supported
 authority performs — Build cancellation, activation, deactivation, rollback, and
 environment-version Restore — are not verbs. `cursor_list_owner_actions` returns each one
 as a row naming the exact owner action and the readback that would prove it, with any ids
@@ -444,8 +449,8 @@ current boot selection through the public API. Delegated inspection still report
 `activeBuild` as `{ readable: false }` with its authority-specific reason.
 `environment-info.build.buildId` is the Build the delegate's own pod booted from, and
 `userFacingSnapshotId` is set on failed Builds too, so neither proves anything about
-activation. `cursor_trigger_build` produces a *draft* Build, which by Cursor's own contract
-never becomes the Build new agents boot from; ask for `kind: "manual"` and you get a
+activation. `cursor_trigger_build` requests a draft. An owner can later activate it.
+Ask for `kind: "manual"` and you get a
 `TRIGGER_BUILD` owner action instead of a fake one. `SKIPPED` is terminal, informative, and
 neither a failure nor a licence to trigger again — there is no idempotency key on the
 trigger, so this server never retries it and never fires a second Build to resolve an

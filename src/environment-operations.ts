@@ -1056,7 +1056,7 @@ export function attributeTriggeredBuild(args: {
         "from that result and come only from a list readback.",
       nextSteps: [
         "Monitor that exact buildId to a terminal status.",
-        "A draft Build never becomes the Build new agents boot from.",
+        "Use cursor_get_active_build to check the Build selected for new agents.",
       ],
     };
   }
@@ -1105,22 +1105,14 @@ export function attributeTriggeredBuild(args: {
   };
 }
 
-/**
- * A host-wide manual Build, which no supported authority exposes.
- *
- * The proven programmatic trigger is a draft Build, scoped to the delegated
- * run's own environment and non-activating by its own contract. One tool, two
- * capability outcomes.
- */
+/** The adapter submits only drafts. A non-draft manual trigger remains an owner action. */
 export function manualTriggerResidual(environmentPublicId: string): OwnerActionResidual {
   return ownerActionResidual({
     action: "TRIGGER_BUILD",
     authority: "browser-session",
     environmentPublicId,
     reason:
-      "No published API-key, SDK, or delegated Cloud MCP operation triggers a host-wide manual " +
-      "Build. The delegated trigger produces a DRAFT Build that never becomes the Build new " +
-      "agents boot from, so it is not a substitute.",
+      "This adapter only submits draft Builds. A non-draft Build can change what new agents boot from.",
     requiredReadback:
       "a list-environment-builds row for the new buildId with a non-draft trigger and a terminal status",
     nextSteps: [

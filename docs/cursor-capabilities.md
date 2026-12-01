@@ -214,16 +214,17 @@ phase model.
 The public API now documents `/v1/environments` list/create, environment
 get/update/delete, history, and Build list/get/active reads. The catalog and
 configuration tools use these environment reads with the configured API key.
-Configuration bodies are summarized as digests. Build mutations remain separate
-from the public read surface.
+Configuration bodies are summarized as digests. The public Build start endpoint
+documents draft and non-draft requests. The adapter uses it only for confirmed drafts.
 
 | Capability | Documented surface | Evidence |
 |---|---|---|
 | Prepare a Build | Cursor service | `documented` |
 | Recurring Build | Dashboard/environment schedule | `documented` |
 | Configuration-change Build | Save environment or change relevant configuration | `documented` |
-| Manual Build | Dashboard `Trigger build` | `documented`; browser-session owner action |
-| Agent-requested draft Build | Cloud MCP | `documented`, `observed`; draft and non-activating by the tool's own contract |
+| Non-draft manual Build | Public API or dashboard | `documented`. The MCP returns `TRIGGER_BUILD` owner guidance for this operation. |
+| Draft Build | Public API | `documented`. The MCP sends `{"draft":true}` once to `POST /v1/environments/{id}/builds`. The receipt names the Build and its environment. Read the exact Build for status, source, and draft flag. |
+| Historical delegated draft trigger | Cloud MCP | `observed` in August 2026. `trigger-environment-build` operated inside the run's own environment. |
 | List / get Builds | Public API | `documented`, `observed`; implemented by `cursor_list_builds` and `cursor_get_build` |
 | Active boot selection | Public API | `documented`, `observed`; `cursor_get_active_build` returns a Build id or the default image |
 | Build logs | Cloud MCP | Delegated read through `cursor_get_build_logs` |

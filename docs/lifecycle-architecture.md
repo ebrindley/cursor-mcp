@@ -135,7 +135,7 @@ never Install/Start text and never a `buildId`.
 | Inspect environment | `cursor_inspect_environment` | Delegated diagnostic; active state stays unreadable in that report. Saved-environment list/configuration/history use separate API-key tools. |
 | List / inspect Builds | `cursor_list_builds`, `cursor_get_build`, `cursor_get_active_build` | API-key reads: paginated list, exact Build, and active boot selection. |
 | Build logs | `cursor_get_build_logs` | Delegated `observed`; text; untrusted; terminal-only body. |
-| Trigger Build | `cursor_trigger_build` | Delegated draft trigger `observed` (non-activating, no retry). General manual Build is `manual-only`. |
+| Trigger Build | `cursor_trigger_build` | `documented` public draft POST after confirmation. The earlier in-run draft trigger was `observed` on Cloud MCP. The adapter keeps non-draft manual Builds owner-only. |
 | Cancel Build | `cursor_list_owner_actions` row | `manual-only` (`CANCEL_BUILD`). Run cancel must not substitute. No verb is registered; the catalog carries the owner action. |
 | Qualify | `cursor_qualify_environment` | Three independent layers: prepared Build disk, Start execution, task shell. |
 | Save / synchronize | `cursor_save_environment` | Database-managed: configured adapter Save or dashboard Save verification. Repository-file: `repo-commit` of `.cursor/environment.json`. Proposal is not Save. |
@@ -144,9 +144,8 @@ never Install/Start text and never a `buildId`.
 | Roll back Build | `cursor_list_owner_actions` row | `manual-only`. Exact prior `buildId` only; never guessed. |
 | Bounded lifecycle | `cursor_run_environment_lifecycle` | Planning and owner guidance only; returns `PLANNING_ONLY` for lifecycle execution. Atomic tools remain independent. |
 
-`cursor_trigger_build` may exist as a real mutation for the proven draft path
-and still return `TRIGGER_BUILD` for a non-draft / host-wide Build. One tool,
-two capability outcomes.
+`cursor_trigger_build` submits one draft with the API key. Its `kind: "manual"`
+path returns `TRIGGER_BUILD` for the owner.
 
 ### Workspace Controls
 
@@ -290,7 +289,7 @@ predecessor, never an implicit inverse and never environment-version Restore.
 | inspect | Environment identity, managed type, current version, Build history, current-run Build. Active Build only if readable. | `environmentPublicId`, version identity, Build rows. `cursor_get_active_build` separately reads active boot selection. |
 | validate | Local definition is schema-legal and safe enough to propose. | Schema result; safety warnings distinct from errors. |
 | synchronize | Persist the definition. Database-managed: owner Save. Repository-file: default-branch commit. | New `environmentVersionPublicId` after Save; commit SHA is not present on delegated Build objects. Proposal echo is not persistence. |
-| build | Prepare a bootable disk. Draft trigger is the only proven programmatic write. | Exact `buildId` row to a terminal `status`. `SKIPPED` is terminal and consumes the trigger budget. |
+| build | Prepare a disk from the saved configuration with a confirmed REST draft trigger. | Exact `buildId` row to a terminal `status`. `SKIPPED` is terminal and consumes the trigger budget. |
 | qualify | Three layers, independently. A pass on disk is not a pass on Start or the task shell. | Structured layer results. `get-events` empty is indeterminate, not failed. |
 | activate | Make a qualified successful promotable Build the Build new agents boot from. | Readable through `cursor_get_active_build`; use the dashboard to activate a Build. |
 | verify | Confirm the environment still matches the intended version and active Build. | Same readback as inspect after the mutation. |
@@ -307,8 +306,8 @@ stays independently usable; unsupported steps are never reported as completed.
    and Build GET routes serve the public read tools.
 2. **No write retry after dispatch.** Trigger, Save, activate, restore, rollback,
    and create inherit the existing client rule: a write is never retried.
-   Delegated `trigger-environment-build` has no idempotency key; retry only when
-   no request bytes were sent.
+   A lost REST draft receipt requires read-only reconciliation. An exact
+   receipt remains valid when the new Build is briefly unavailable at its URL.
 3. **Unknown outcome → readback, not compensation.** Never fire a second Build,
    a compensating rollback, or a second activation to "make sure".
 4. **Exact identifiers.** No "latest", recency, or newest-successful selection
@@ -353,7 +352,7 @@ sole authority for a high-impact mutation when independent readback exists.
 caller
   → MCP tools (Cursor domain)
     → policy + scope
-      → CursorClient          # API-key paths (agents, runs, artifacts, environment/Build reads)
+      → CursorClient          # API-key paths including environment/Build reads and the draft trigger
       → capability residual   # manual-only / unavailable / uncertain
       → (later) delegated run # only for Cloud MCP operations with supported contracts
 ```
@@ -416,9 +415,9 @@ future agents.
 3. **synchronize** — database-managed: configured adapter Save or a dashboard Save
    with version readback. Repository-file:
    tell the caller to commit the file; this MCP does not git-push.
-4. **build** — after Save, Cursor may fire `CONFIG_CHANGE` itself. An
-   agent-requested draft Build is the proven programmatic trigger and **does
-   not activate**. A host-wide manual Build is `TRIGGER_BUILD`.
+4. **build** — after Save, Cursor may fire `CONFIG_CHANGE` itself. The MCP can
+   request a draft through REST. An owner can activate it separately. A
+   non-draft manual request returns `TRIGGER_BUILD`.
 5. **qualify** — wait for exact `buildId` terminal status, then the three
    layers. `FAILED` stops the lifecycle; the prior active Build is not claimed
    preserved because this qualification step does not read active state.

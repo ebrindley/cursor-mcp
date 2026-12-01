@@ -7,7 +7,7 @@ requests as a supported integration.
 
 | Surface | Environment/Build authority |
 |---|---|
-| Published Cloud Agents API key | Agent and run lifecycle; environment CRUD and history; Build list, exact get, and active boot selection. This MCP implements the environment and Build reads, not REST environment writes or Build promotion. |
+| Published Cloud Agents API key | Agent and run lifecycle, environment CRUD and history, Build reads, and Build start. The MCP implements environment and Build reads and confirmed draft Build requests. |
 | `@cursor/sdk` | Agent lifecycle and named-environment selection at launch. No environment/Build control plane. |
 | Delegated Cloud MCP | Environment/Build reads, run-scoped proposal, test-Build trigger, and snapshot operations. Not a reusable host API. |
 | Dashboard browser session | Product UI for Save, manual Build trigger/cancel, Build activation/deactivation, and environment-version Restore. No published reusable contract. |
@@ -49,8 +49,8 @@ Do not add speculative optional receipt or version fields.
 | Save database-managed environment configuration/version | Configured environment adapter or dashboard Save (`environmentJsonPath` null) | `cursor_save_environment` supports a configured Save or verifies a dashboard Save. Public environment create/update routes are not implemented by this tool. Cloud MCP proposal is not persistence. See [environment-save-persistence.md](./environment-save-persistence.md). |
 | Save repository-file managed environment configuration | `repo-commit` (`environmentJsonPath` present) | The configuration of record is the file at that path on the default branch. A commit is not a dashboard Save, and dashboard Save is shadowed by the committed file. |
 | Commit repository environment definition | `repo-commit` | `.cursor/environment.json`; distinct from dashboard Save and subject to documented resolution precedence. |
-| Trigger agent-requested draft Build | Delegated Cloud MCP | `trigger-environment-build`, implicitly scoped to the current run's environment. Do not infer a host route from the tool name. Contract proven 2026-08-29; see [environment-build-operations.md](./environment-build-operations.md). |
-| Trigger general manual Build | Dashboard owner action | No published API-key or SDK contract. |
+| Trigger draft Build | Public API | The adapter submits `{"draft":true}` to `POST /v1/environments/{id}/builds`. The separate delegated contract was observed on 2026-08-29. See [environment-build-operations.md](./environment-build-operations.md). |
+| Trigger non-draft manual Build | Dashboard owner action in this adapter | The public API documents non-draft Build starts. This MCP sends callers to the owner for them. |
 | Cancel Build | Dashboard owner action | Absent from a live delegated tool census, not merely undocumented. Run cancellation is a different resource and must never substitute for Build cancellation. |
 | Activate/deactivate Build | Dashboard owner action | Requires exact `buildId` and active-state readback. `SUCCEEDED` and current-run Build do not prove active state. |
 | Restore environment version | Dashboard owner action | Requires public environment-version identity and current-version readback. |
@@ -78,7 +78,7 @@ Future adapter changes must establish these independently:
   when `environment-info.environmentJson` is owner-restricted, so the version id
   is the only delegated persistence signal;
 - ~~returned `buildId`, trigger type, and initial status after Build trigger~~ —
-  established 2026-08-29: the trigger returns `buildId`, `isDraft`, and
+  established 2026-08-29: the delegated trigger returns `buildId`, `isDraft`, and
   `createdDraftEnvironment`, but **not** trigger type or initial status, which
   require a list readback;
 - cancellable-state and terminal Build readback for Build cancel — still

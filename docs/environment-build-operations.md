@@ -1,7 +1,7 @@
 # Environment Build operations
 
-Current Build reads use the public API. The delegated trigger and log contracts
-below record August 2026 observations. Examples use placeholders.
+Build reads and new draft triggers use the public API. The delegated contracts
+below record August 2026 observations and describe existing run handles and logs.
 
 ## Per-operation authority
 
@@ -10,7 +10,7 @@ below record August 2026 observations. Examples use placeholders.
 | List Builds | API-key `cursor_list_builds` | Paginated public read |
 | Monitor an exact Build | API-key `cursor_get_build` | Exact-id public read with bounded polling |
 | Build logs | `delegated-run` `environment-build-logs` | Supported for an exact `buildId` |
-| Trigger a draft Build | `delegated-run` `trigger-environment-build` | Supported; draft, non-activating by its own contract |
+| Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft submission using saved configuration and default branches |
 | Cancel an in-progress Build | none | `OWNER_ACTION_REQUIRED` / `CANCEL_BUILD` |
 | Activate / deactivate a Build | none | Owner action; not supported by this adapter |
 | Read the active Build | API-key `cursor_get_active_build` | Build id or default image; delegated inspection still lacks this read |
@@ -36,7 +36,35 @@ on those words were confined to descriptions and are not operations:
 fields such as `isKilled` are read-only metadata. No undocumented mutation tool
 appeared.
 
-## Trigger contract
+## Public draft trigger
+
+`cursor_trigger_build` requires the environment name, its independently declared
+public id, and `confirm: true`. It checks the saved environment's name, id, bound
+ownership scope, and every attached repository against the active profile. It
+checks the newest 100 Build rows for nonterminal or unrecognized status and
+records their ids. It checks execution status on visible nonarchived agents
+that could match this environment. Immediately before submission it queries
+the environment's in-progress Build queue, including older in-progress Builds.
+The agent inventory and queue lookup follow at most 100 pages. An incomplete
+check, cancellation, or the 45-second preflight deadline stops admission.
+
+The adapter submits `{"draft":true}` once to `POST /v1/environments/{id}/builds`.
+The admitted POST gets its own bounded HTTP wait to receive the receipt.
+A valid receipt identifies the new Build and its environment. Default monitoring
+makes one exact GET. A brief 404 or an expired observation budget preserves the
+accepted id. Use `cursor_get_build` to continue monitoring. An ambiguous
+submission returns `NOT_ACCEPTED_UNKNOWN` with read-only reconciliation through
+`cursor_list_builds`. The exact read reports `draft` and `source` independently.
+A source other than `API` raises `READBACK_MISMATCH` and preserves the receipt.
+An omitted source leaves `trigger.sourceVerification` unverified.
+A failed inventory stops before submission. An HTTP 429 refusal at submission
+reports the rate or concurrent Build limit. A 503 can mean Cursor could not confirm
+whether it started the Build. Repository-limited API keys can receive `403 key_not_supported`
+or `404 environment_not_found`. No failure starts a delegate or retries the POST.
+New agents can boot from a draft after a separate activation. Read
+`cursor_get_active_build` to observe the current selection.
+
+## Historical delegated trigger
 
 `trigger-environment-build` takes two optional parameters, `refs` and
 `environmentJson`, and has no required properties when an environment is
@@ -165,7 +193,7 @@ There is no safe trigger retry.
 
 | Call | Retry |
 |---|---|
-| `trigger-environment-build` | **Zero after dispatch.** No idempotency key exists, so a transport failure, timeout, malformed response, `5xx`, or `429` may already have been accepted. Retry only on proof that no request bytes were sent. |
+| Public draft trigger | Zero retries. A transport failure, timeout, malformed receipt, or `5xx` can leave the outcome unknown. A documented `429` refuses submission. |
 | Delegated reads | Bounded transient retries; honour rate-limit signals. Page only as far as needed. |
 | Build cancel | Not applicable; no operation exists. |
 | Run cancel | Never, for any Build purpose. |
@@ -248,7 +276,7 @@ the repository list, the full environment JSON, a dashboard link,
 
 | Operation | Verdict |
 |---|---|
-| Trigger a draft Build from saved configuration | **GO**, delegated-run only, one call, no retry |
+| Trigger a draft Build from saved configuration | **GO**, API-key draft request, once |
 | Monitor an exact `buildId` to terminal | **GO**, public exact-id read with bounded polling |
 | Fetch sanitized logs | **GO**, terminal only, through the untrusted and byte-cap path |
 | Cancel an in-progress Build | **NO-GO**, emit `CANCEL_BUILD` |

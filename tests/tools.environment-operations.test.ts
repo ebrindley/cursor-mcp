@@ -23,7 +23,11 @@ import type {
 } from "../src/delegated-run.js";
 import { REPORT_CLOSE, REPORT_OPEN } from "../src/environment-operations.js";
 import { CursorApiError } from "../src/errors.js";
-import { registerEnvironmentOperationTools } from "../src/tools/environment-operations.js";
+import { startDraftBuild } from "../src/draft-build.js";
+import { withRequestSignal, withWaitScope } from "../src/request-context.js";
+import { createWaitScope } from "../src/wait.js";
+import { buildPath, draftApi, draftEnvironment, draftRow } from "./fixtures/draft-api.js";
+import { collectMission, registerEnvironmentOperationTools } from "../src/tools/environment-operations.js";
 
 const ENV_NAME = "example-environment";
 const ENV_ID = "env-public";
@@ -87,9 +91,9 @@ function reporting(report: Record<string, unknown>) {
   }));
 }
 
-async function connect(p: Policy, runner: DelegatedRunner, cliRunner?: CliRunner) {
+async function connect(p: Policy, runner: DelegatedRunner, cliRunner?: CliRunner, restClient?: CursorClient) {
   const server = new McpServer({ name: "cursor-mcp", version: "test" });
-  const cursor = new CursorClient({
+  const cursor = restClient ?? new CursorClient({
     apiKey: "sk-test",
     baseUrl: "https://api.example.test",
     fetchImpl: async () => {
@@ -546,111 +550,205 @@ describe("cursor_get_build_logs", () => {
 });
 
 describe("cursor_trigger_build", () => {
-  it.each(["failed", "unparseable", "wrong-mission"] as const)("preserves the unknown write outcome after a %s delegation", async (failure) => {
-    const { runner, starts } = fake((handle) => failure === "failed"
-      ? { state: "failed", handle, runStatus: "ERROR", reason: "delegate failed after launch" }
-      : { state: "complete", handle, runStatus: "FINISHED", text: failure === "unparseable"
-          ? "no usable report"
-          : `${REPORT_OPEN}\n${JSON.stringify({ mission: "list-builds" })}\n${REPORT_CLOSE}` });
-    const result = await invoke(WRITE, runner, "cursor_trigger_build", {
-      environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true,
-    });
-    expect(starts).toHaveLength(1);
-    expect(result.structured.status).toBe("NOT_ACCEPTED_UNKNOWN");
-    expect(result.structured.delegation).toMatchObject({ agentId: "bc-1", runId: "run-1" });
-    expect(result.structured).not.toHaveProperty("build");
-    expect(JSON.stringify(result.structured)).toContain("Do not trigger another Build");
-    expect(result.text).toContain("outcome is unknown");
+  async function direct(overrides: Record<string, unknown> = {}, args: Record<string, unknown> = {}, config = WRITE) {
+    const api = draftApi(overrides);
+    const { runner, starts } = reporting({ mission: "trigger-build" });
+    const client = await connect(config, runner, undefined, api.client);
+    const result = await client.callTool({ name: "cursor_trigger_build", arguments: {
+      environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true, ...args,
+    } });
+    expect(starts).toEqual([]);
+    return { result, api, text: JSON.stringify(result.content) };
+  }
+
+  const write = [{ route: `POST ${buildPath}`, body: { draft: true } }];
+  it("submits one draft from default branches and monitors its exact id", async () => {
+    const { result, api } = await direct();
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ status: "ADOPTED", authority: "api-key",
+      trigger: { buildId: draftRow.id, source: "trigger-result", sourceVerification: "verified", isDraft: true },
+      build: { buildId: draftRow.id, environmentPublicId: ENV_ID, trust: "api-key" },
+      monitor: { status: "TERMINAL", attempts: 1 }, activeBuild: { readable: false } });
   });
 
-  it("adopts the returned buildId and matches its delegated row", async () => {
-    const { runner, starts } = reporting({
-      mission: "trigger-build",
-      environmentInfo,
-      baselineBuildIds: ["bld-0"],
-      otherActiveRuns: 0,
-      triggerDispatched: true,
-      trigger: { buildId: "bld-1", isDraft: true, createdDraftEnvironment: false },
-      builds: { builds: [buildRow(), buildRow({ buildId: "bld-0" })], hasMore: false },
-    });
-    const result = await invoke(WRITE, runner, "cursor_trigger_build", {
-      environment: ENV_NAME,
-      environmentPublicId: ENV_ID,
-      confirm: true,
-    });
-    expect(result.structured.status).toBe("ADOPTED");
-    expect(result.structured.trigger).toMatchObject({
-      buildId: "bld-1",
-      source: "trigger-result",
-      isDraft: true,
-    });
-    expect(result.structured.monitor).toMatchObject({ status: "TERMINAL" });
-    expect(result.structured.build).toMatchObject({
-      buildId: "bld-1",
-      durationMs: 159_000,
-      environmentPublicId: ENV_ID,
-    });
-    expect(result.structured.environment).toMatchObject({
-      environmentVersionPublicId: "ver-1",
-    });
-    expect(result.structured.activeBuild).toMatchObject({ readable: false });
-    expect(starts[0]?.request.mission).toBe("trigger-build");
+  it("keeps the exact accepted id after an immediate 404", async () => {
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) });
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ status: "ADOPTED", trigger: { buildId: draftRow.id, dispatched: true },
+      monitor: { status: "READBACK_UNAVAILABLE", attempts: 1 } });
+    expect(result.structuredContent).not.toHaveProperty("trigger.isDraft");
   });
 
-  it("reports a skipped Build as terminal and not as a reason to trigger again", async () => {
-    const { runner } = reporting({
-      mission: "trigger-build",
-      environmentInfo,
-      baselineBuildIds: [],
-      triggerDispatched: true,
-      trigger: { buildId: "bld-1" },
-      builds: {
-        builds: [buildRow({ status: "SKIPPED", userFacingSnapshotId: null })],
-        hasMore: false,
+  it.each([
+    ["WEBSITE", "READBACK_MISMATCH", "mismatch"],
+    [undefined, "ADOPTED", "unverified"],
+  ])("retains the accepted id and reports the exact row's source %s", async (source, status, sourceVerification) => {
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, source } });
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ status, trigger: {
+      buildId: draftRow.id, dispatched: true, isDraft: true, sourceVerification,
+    } });
+  });
+
+  it("identifies a non-draft readback separately from API source verification", async () => {
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, draft: false } });
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ status: "DRAFT_STATUS_UNVERIFIED",
+      trigger: { buildId: draftRow.id, isDraft: false, sourceVerification: "verified" } });
+  });
+
+  it("returns an accepted receipt when the next poll exceeds the observation budget", async () => {
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, status: "IN_PROGRESS" } },
+      { monitorAttempts: 2, monitorIntervalSeconds: 10, waitMs: 35 });
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ trigger: { buildId: draftRow.id, dispatched: true },
+      monitor: { status: "PENDING", deadlineExceeded: true, attempts: 1 } });
+  });
+
+  it.each([new Error("disconnected"), Response.json({ error: { code: "upstream_error" } }, { status: 503 }),
+    {}, { id: "bld-foreign", environmentId: "elsewhere" }])("reports a lost or ambiguous receipt without a second write", async response => {
+    const { result, api, text } = await direct({ [`POST ${buildPath}`]: response });
+    expect(api.writes()).toEqual(write);
+    expect(result.structuredContent).toMatchObject({ status: "NOT_ACCEPTED_UNKNOWN", trigger: { dispatched: null } });
+    expect(text).toContain("cursor_list_builds");
+    expect(text).not.toContain("bld-foreign");
+  });
+
+  it.each([[403, "key_not_supported"], [429, "rate_limit_exceeded"]] as const)(
+    "passes on the documented HTTP %s refusal without retrying", async (status, code) => {
+    const { result, api, text } = await direct({ [`POST ${buildPath}`]:
+      Response.json({ error: { code } }, { status }) });
+    expect(api.writes()).toEqual(write);
+    expect(result.isError).toBe(true);
+    expect(text).toContain(code);
+  });
+
+  it("reports failed Build inventory as a pre-dispatch failure", async () => {
+    const { result, api, text } = await direct({ [`GET ${buildPath}?limit=100`]:
+      Response.json({ error: { code: "role_forbidden" } }, { status: 403 }) });
+    expect(api.writes()).toEqual([]);
+    expect(result.isError).toBe(true);
+    expect(text).toContain("No Build was requested");
+  });
+
+  it.each([{ name: undefined }, { name: "other" }, { id: "other" }, { owner: "team" },
+    { repos: [...draftEnvironment.repos, { url: "https://github.com/private/other" }] }])(
+    "checks the complete named and pinned target before dispatch", async delta => {
+      const { result, api } = await direct({ "GET /v1/environments/env-public": { ...draftEnvironment, ...delta } }, {},
+        { ...WRITE, profiles: { p: { ...WRITE.profiles.p!, environments: [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal" }] } } });
+      expect(result.isError).toBe(true);
+      expect(api.writes()).toEqual([]);
+    });
+
+  it("checks the filtered queue past empty pages without traversing terminal history", async () => {
+    const { result, api, text } = await direct({
+      [`GET ${buildPath}?limit=100`]: { items: [{ ...draftRow, id: "bld-old" }], nextCursor: "history" },
+      [`GET ${buildPath}?status=IN_PROGRESS&limit=1`]: { items: [], nextCursor: "queued" },
+      [`GET ${buildPath}?status=IN_PROGRESS&limit=1&cursor=queued`]: { items: [{ ...draftRow, status: "IN_PROGRESS" }] },
+    });
+    expect(result.isError).toBe(true);
+    expect(text).toContain("An in-progress Build was listed");
+    expect(api.calls.at(-1)?.route).toBe(`GET ${buildPath}?status=IN_PROGRESS&limit=1&cursor=queued`);
+    expect(api.calls.map(c => c.route)).not.toContain(`GET ${buildPath}?limit=100&cursor=history`);
+    expect(api.writes()).toEqual([]);
+  });
+
+  it.each([{ status: "SUCCEEDED" }, { status: "IN_PROGRESS", environmentId: "foreign" }])(
+    "withholds on a queue row outside the requested filter or environment", async delta => {
+      const { result, api, text } = await direct({
+        [`GET ${buildPath}?status=IN_PROGRESS&limit=1`]: { items: [{ ...draftRow, ...delta }] },
+      });
+      expect(result.isError).toBe(true);
+      expect(text).toContain("did not match the requested environment and status filter");
+      expect(text).not.toContain("An in-progress Build was listed");
+      expect(api.writes()).toEqual([]);
+    });
+
+  it("withholds on an unrecognized recent Build status", async () => {
+    const { result, api } = await direct({
+      [`GET ${buildPath}?limit=100`]: { items: [{ ...draftRow, status: "UNRECOGNIZED" }] },
+    });
+    expect(result.isError).toBe(true);
+    expect(api.writes()).toEqual([]);
+  });
+
+  it("gives a single admitted POST time for its receipt after slow preflight and observer cancellation", async () => {
+    let now = 0;
+    const observer = new AbortController();
+    const scope = createWaitScope({ timeoutMs: 120_000, signal: observer.signal, clock: { now: () => now, wallNow: () => now } });
+    const api = draftApi({
+      "GET /v1/environments/env-public": () => { now += 25_000; return draftEnvironment; },
+      [`GET ${buildPath}?limit=100`]: () => { now += 19_900; return { items: [], nextCursor: "history" }; },
+      [`POST ${buildPath}`]: () => {
+        now += 1_000;
+        observer.abort();
+        return { id: draftRow.id, environmentId: ENV_ID };
       },
     });
-    const result = await invoke(WRITE, runner, "cursor_trigger_build", {
-      environment: ENV_NAME,
-      environmentPublicId: ENV_ID,
-      confirm: true,
-    });
-    expect(result.structured.monitor).toMatchObject({ outcome: "skipped", terminal: true });
-    expect(JSON.stringify(result.structured.monitor)).toContain("not a retry licence");
-    expect(result.text).toContain("SKIPPED");
+    try {
+      const result = await withWaitScope(scope, () => startDraftBuild(api.client, WRITE.profiles.p, {
+        environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true,
+      }));
+      expect(result).toMatchObject({ status: "ADOPTED", trigger: { buildId: draftRow.id }, monitor: { attempts: 0 } });
+      expect(api.writes()).toEqual(write);
+      expect(api.calls.map(c => c.route)).not.toContain(`GET ${buildPath}?limit=100&cursor=history`);
+    } finally { scope.dispose(); }
   });
 
-  it("reports an unknown write outcome without adopting a Build", async () => {
-    const { runner } = reporting({
-      mission: "trigger-build",
-      environmentInfo,
-      baselineBuildIds: ["bld-1"],
-      triggerDispatched: true,
-      trigger: {},
-      builds: { builds: [buildRow()], hasMore: false },
-    });
-    const result = await invoke(WRITE, runner, "cursor_trigger_build", {
-      environment: ENV_NAME,
-      environmentPublicId: ENV_ID,
-      confirm: true,
-    });
-    expect(result.structured.status).toBe("NOT_ACCEPTED_UNKNOWN");
-    expect(result.structured).not.toHaveProperty("build");
+  it("honors caller cancellation during the final queue check before dispatch", async () => {
+    const observer = new AbortController();
+    const api = draftApi({ [`GET ${buildPath}?status=IN_PROGRESS&limit=1`]: () => {
+      observer.abort();
+      return { items: [] };
+    } });
+    await expect(withRequestSignal(observer.signal, () => startDraftBuild(api.client, WRITE.profiles.p, {
+      environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true,
+    }))).rejects.toThrow("No Build was requested");
+    expect(api.writes()).toEqual([]);
   });
 
-  it("does not recommend a second trigger when dispatch evidence is missing", async () => {
-    const { runner } = reporting({
-      mission: "trigger-build",
-      environmentInfo,
-      baselineBuildIds: ["bld-1"],
-      builds: { builds: [buildRow()], hasMore: false },
+  const agent = { id: "private-agent", status: "ACTIVE", url: "https://example.test/private",
+    createdAt: "2026-11-01", updatedAt: "2026-11-02" };
+  it.each(["FINISHED", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"])(
+    "checks an active agent on page two against its actual %s run", async status => {
+      const { result, api, text } = await direct({
+        "GET /v1/agents?limit=100&includeArchived=false": { items: [], nextCursor: "more" },
+        "GET /v1/agents?limit=100&cursor=more&includeArchived=false": { items: [agent] },
+        "GET /v1/agents/private-agent": { ...agent, env: { type: "cloud", name: ENV_NAME }, latestRunId: "private-run" },
+        "GET /v1/agents/private-agent/runs/private-run": { ...agent, id: "private-run", agentId: agent.id, status },
+      });
+      expect(api.writes()).toEqual(status === "FINISHED" ? write : []);
+      expect(Boolean(result.isError)).toBe(status !== "FINISHED");
+      expect(text).not.toContain("private-agent");
+      expect(text).not.toContain("private-run");
     });
-    const result = await invoke(WRITE, runner, "cursor_trigger_build", {
-      environment: ENV_NAME,
-      environmentPublicId: ENV_ID,
-      confirm: true,
-    });
-    expect(result.structured.status).toBe("NOT_ACCEPTED_UNKNOWN");
-    expect(JSON.stringify(result.structured)).toContain("Do not trigger another Build");
+
+  it("withholds when account paging cycles or an agent cannot be resolved", async () => {
+    for (const routes of [
+      { "GET /v1/agents?limit=100&includeArchived=false": { items: [agent] },
+        "GET /v1/agents/private-agent": Response.json({ error: "private-agent" }, { status: 403 }) },
+      { "GET /v1/agents?limit=100&includeArchived=false": { items: [], nextCursor: "same" },
+        "GET /v1/agents?limit=100&cursor=same&includeArchived=false": { items: [], nextCursor: "same" } },
+    ]) {
+      const { result, api, text } = await direct(routes);
+      expect(result.isError).toBe(true);
+      expect(text).not.toContain("private-agent");
+      expect(api.writes()).toEqual([]);
+    }
+  });
+
+  it("reads an existing bound delegate and rejects an unbound resume without another launch", async () => {
+    const { runner, starts, collected } = reporting({ mission: "trigger-build", environmentInfo,
+      triggerDispatched: true, trigger: { buildId: "bld-old", isDraft: true }, baselineBuildIds: [] });
+    await collectMission({ runner, environment: ENV_NAME, request: { mission: "trigger-build", environmentPublicId: ENV_ID } });
+    const args = { environment: ENV_NAME, environmentPublicId: ENV_ID, resume: { agentId: "bc-1", runId: "run-1" } };
+    const result = await invoke(WRITE, runner, "cursor_trigger_build", args);
+    expect(result.structured.trigger).toMatchObject({ buildId: "bld-old" });
+    const stale = await invoke(WRITE, runner, "cursor_trigger_build", { ...args, confirm: true });
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toContain("cursor_list_builds");
+    expect(starts).toHaveLength(1);
+    expect(collected).toHaveLength(1);
   });
 
   it("refuses to launch without confirm: true", async () => {

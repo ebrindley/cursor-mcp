@@ -31,6 +31,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
+import { startDraftBuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
 import type { Policy } from "../config.js";
 import { activeProfile } from "../config.js";
@@ -901,10 +902,10 @@ export function registerEnvironmentOperationTools(
     config: {
       title: "Cursor Cloud: trigger Build",
       description:
-        "Launch or rejoin Cloud Agent work to trigger one draft Build from an environment's saved configuration. Draft Builds never become the boot Build.",
+        "Request one draft Build through the public API using saved configuration and default branches. Requires confirmation. Read its exact id to monitor progress.",
       inputSchema: {
-        environment: EnvironmentArg,
-        environmentPublicId: DeclaredIdArg,
+        environment: EnvironmentArg.describe("Named environment allowed by the active profile."),
+        environmentPublicId: TargetIdArg,
         kind: z
           .enum(["draft", "manual"])
           .optional()
@@ -914,10 +915,11 @@ export function registerEnvironmentOperationTools(
         confirm: ConfirmArg,
         ...MonitorArgs,
         resume: ResumeArg,
-        waitMs: WaitArg,
+        waitMs: WaitArg.describe("Exact Build observation budget in milliseconds, up to 45000. Zero returns just the receipt. A legacy resume waits on the existing run."),
       },
       outputSchema: {
         ...RESULT_OUT,
+        authority: z.literal("api-key").optional(),
         trigger: Block.optional(),
         build: Block.optional(),
         monitor: Block.optional(),
@@ -941,14 +943,9 @@ export function registerEnvironmentOperationTools(
       if (call.kind === "manual") {
         throw new CapabilityError(manualTriggerResidual(call.environmentPublicId));
       }
-      // A resume reads back a dispatch that was already confirmed; a fresh call
-      // launches a delegate into the environment and writes a Build, so it is
-      // gated the same way every other write on this surface is.
-      if (call.resume === undefined && call.confirm !== true) {
-        throw new PolicyError(
-          "cursor_trigger_build requires confirm: true; it launches a delegate into the " +
-            "environment and dispatches a draft Build, and there is no idempotency key to undo a second one",
-        );
+      if (call.resume === undefined) {
+        const { text, ...result } = await startDraftBuild(client, profile, call);
+        return ok({ source: "POST /v1/environments/{id}/builds", policy, text, structured: result });
       }
 
       const collected = await collectMission({
