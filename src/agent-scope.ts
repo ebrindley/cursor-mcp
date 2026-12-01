@@ -21,6 +21,16 @@ interface CachedAgent {
 
 export class AgentScope {
   readonly #agents = new Map<string, CachedAgent>();
+  // Exact pairs created in this process grant cancellation only, even after a scope rejection.
+  readonly #cancellableRuns = new Set<string>();
+
+  rememberCancellableRun(agentId: string, runId: string): void {
+    this.#cancellableRuns.add(JSON.stringify([agentId, runId]));
+  }
+
+  canCancelCreatedRun(agentId: string, runId: string): boolean {
+    return this.#cancellableRuns.has(JSON.stringify([agentId, runId]));
+  }
   readonly #client: CursorClient;
   readonly #profile: Profile | undefined;
 

@@ -24,7 +24,7 @@ import { ModelInputSchema, modelSelection, type ModelInput } from "../model-sele
 import { requestScope, withWaitScope } from "../request-context.js";
 import { WaitStoppedError, within, sleep as boundedSleep, delay } from "../wait.js";
 import { randomUUID } from "node:crypto";
-import { withCreateRecovery } from "../create-recovery.js";
+import { withCreateRecovery, withFollowupRecovery } from "../create-recovery.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
@@ -313,8 +313,6 @@ export function registerAgentTools(
 ): string[] {
   const profile = activeProfile(policy);
   const registered: string[] = [];
-  // Cancellation only: this ledger never authorizes reads or further execution.
-  const createdRuns = new Set<string>();
   const runKey = (agentId: string, runId: string) => JSON.stringify([agentId, runId]);
 
   const define = <C extends GateableConfig, A extends unknown[]>(
@@ -425,7 +423,7 @@ export function registerAgentTools(
     const images = await promptImages(args.images);
     await scope.assert(args.agentId);
     const send = <T>(call: () => Promise<T>) => (images === undefined ? call() : images.shield(call));
-    const created = await withUsageGuidance(() => send(() =>
+    const created = await withUsageGuidance(() => withFollowupRecovery(args.agentId, () => send(() =>
       client.post(
         `/v1/agents/${seg(args.agentId)}/runs`,
         CreateRunResponseSchema,
@@ -437,8 +435,8 @@ export function registerAgentTools(
           },
         },
       ),
-    ));
-    createdRuns.add(runKey(args.agentId, created.run.id));
+    )));
+    scope.rememberCancellableRun(args.agentId, created.run.id);
     return { created, model, images };
   };
 
@@ -1276,7 +1274,7 @@ export function registerAgentTools(
         }),
       )));
 
-      createdRuns.add(runKey(created.agent.id, created.run.id));
+      scope.rememberCancellableRun(created.agent.id, created.run.id);
       const environment = created.agent.env?.name?.trim();
       const startingRefs = (created.agent.repos ?? []).flatMap((repo) =>
         repo.startingRef === undefined
@@ -1627,7 +1625,7 @@ export function registerAgentTools(
       annotations: CANCEL,
     },
     handler: async (args: { agentId: string; runId: string }) => {
-      if (!createdRuns.has(runKey(args.agentId, args.runId))) {
+      if (!scope.canCancelCreatedRun(args.agentId, args.runId)) {
         await scope.assert(args.agentId);
       }
       const path = `/v1/agents/${seg(args.agentId)}/runs/${seg(args.runId)}/cancel`;

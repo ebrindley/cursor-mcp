@@ -2477,6 +2477,19 @@ describe("late environment discovery", () => {
 
 
 describe("launch recovery evidence", () => {
+  it.each(["cursor_create_run", "cursor_keep_awake"])("reports read-only reconciliation for an uncertain %s", async name => {
+    const p = policy(["*"]);
+    fetchImpl.mockImplementation(async (_input, init) => init?.method === "POST"
+      ? json({ error: { code: "upstream_error" } }, 502) : json(createdPayload().agent));
+    const client = await connect(fetchImpl, p);
+    const args = name === "cursor_create_run" ? { agentId: "bc-1", prompt: "work" } : { agentId: "bc-1" };
+    const result = await client.callTool({ name, arguments: args });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/Agent bc-1.*cursor_list_runs.*cursor_get_run/);
+    expect(text(result)).toContain("outcome is unknown");
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
   it.each(["transport", "empty", "non-json", "schema", "server", "not-found", "conflict"])(
     "retains the submitted ID after a %s failure without another request", async kind => {
       fetchImpl.mockImplementation(async () => {

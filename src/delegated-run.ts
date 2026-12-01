@@ -609,6 +609,8 @@ export class CursorDelegatedRunner implements DelegatedRunner {
     } catch (error) {
       // The VM already exists and has received the environment's secrets.
       // Archive is list hygiene, not cancellation, so contain the exact run.
+      this.#scope.rememberCancellableRun(created.agent.id, created.run.id);
+      const pair = `delegate ${created.agent.id} run ${created.run.id}`;
       const cleanup = await cancelRejectedRun(
         this.#client,
         created.agent.id,
@@ -617,11 +619,11 @@ export class CursorDelegatedRunner implements DelegatedRunner {
       const suffix = rejectedRunCleanupMessage(cleanup);
       if (error instanceof PolicyError) {
         throw new PolicyError(
-          `delegate ${created.agent.id} is outside this profile after launch: ${error.message}; ${suffix}`,
+          `${pair} is outside this profile after launch: ${error.message}; ${suffix}`,
         );
       }
       if (error instanceof CursorContractError) {
-        throw new CursorContractError(`${error.message}; ${suffix}`);
+        throw new CursorContractError(`${pair}: ${error.message}; ${suffix}`);
       }
       throw error;
     }

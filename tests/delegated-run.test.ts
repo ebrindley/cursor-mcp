@@ -251,12 +251,15 @@ describe("launching a delegate", () => {
     const { fetchImpl, calls } = stub({
       created: agentPayload({ repos: [{ url: "https://github.com/Other/Repo" }] }),
     });
-    await expect(
-      runner(policy({}), fetchImpl).start({
-        environment: ENV_NAME,
-        request: { mission: "inspect" },
-      }),
-    ).rejects.toBeInstanceOf(PolicyError);
+    const client = new CursorClient({ apiKey: "test", fetchImpl });
+    const profile = activeProfile(policy({}));
+    const scope = new AgentScope(client, profile);
+    const delegate = new CursorDelegatedRunner(client, profile, scope);
+    await expect(delegate.start({ environment: ENV_NAME, request: { mission: "inspect" } }))
+      .rejects.toThrow("delegate bc-1 run run-1 is outside this profile");
+    expect(scope.canCancelCreatedRun("bc-1", "run-1")).toBe(true);
+    expect(scope.canCancelCreatedRun("bc-1", "other")).toBe(false);
+    expect(new AgentScope(client, profile).canCancelCreatedRun("bc-1", "run-1")).toBe(false);
     expect(calls.filter((call) => call.path.endsWith("/cancel"))).toHaveLength(1);
     expect(calls.filter((call) => call.path.endsWith("/archive"))).toHaveLength(0);
   });
