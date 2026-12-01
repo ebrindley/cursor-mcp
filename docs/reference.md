@@ -309,7 +309,7 @@ which this server does not do.
 | `cursor_delete_environment` | configured Cursor CLI | yes, permanently deletes after dry-run, confirmation, and fresh internal-id resolution; needs both delete gates |
 | `cursor_run_environment_lifecycle` | local plan and owner-action judgments | no; the full lifecycle is planning-only, and cancel / rollback return guidance rather than performing the operation |
 | `cursor_assess_environment_health` | readback you already hold | no, it launches nothing |
-| `cursor_refresh_environment_toolchain` | delegated run in the named environment | yes, one draft Build, and only on established toolchain drift |
+| `cursor_refresh_environment_toolchain` | `POST /v1/environments/{id}/builds` | yes, one confirmed draft Build on established toolchain drift |
 
 **Workspace Controls are one catalog, not a dashboard mirror.** Identity, models,
 connected repositories, and secret *names and metadata* have published API-key reads.
@@ -483,11 +483,10 @@ are compared as strings after trimming one leading `v`, so drift never claims wh
 newer. `cursor_refresh_environment_toolchain` re-runs that judgement and spends **exactly one
 draft Build**, only when drift is established and you pass `confirm: true` — an unchanged
 environment, a failing pipeline, an unsaved definition change, and incomplete evidence each
-dispatch nothing and say why before a VM exists. Because the Build is a draft, a refresh
-proves what a fresh Install produces and does not deliver it: activation stays an owner
-action. A response proving `isDraft=true` establishes only that the refresh does not
-become the Build new agents boot from. This refresh path does not read active state;
-`cursor_get_active_build` provides that read separately.
+return before any REST request. Refresh uses the same target, Build and active-run checks
+as `cursor_trigger_build` and returns the exact accepted Build id. Activation stays an
+owner action. Supply the structured result of `cursor_get_active_build` in
+`activeBuildReadback` to include an already activated draft in health assessment.
 `docs/environment-freshness.md` records the whole contract.
 
 **The lifecycle tool plans and returns owner guidance.**

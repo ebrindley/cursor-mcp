@@ -28,17 +28,13 @@
  *
  * 1. **`status` is an open string.** An unrecognised status is neither terminal
  *    nor healthy, and it never contributes to a `HEALTHY` verdict.
- * 2. **A draft Build is not the environment's Build.** Draft rows are excluded
- *    from health entirely: by Cursor's own contract they never become the Build
- *    new agents boot from, so a draft failure is not the pipeline failing.
- * 3. **The active Build stays unreadable.** A `SUCCEEDED` row is not activation,
- *    so `HEALTHY` describes Build history, never what new agents boot from.
+ * 2. Drafts contribute to pipeline health only when active selection identifies one.
+ * 3. Boot selection comes only from a separate, environment-bound active read.
  * 4. **An unproven condition never spends a write.** The trigger has no
  *    idempotency key, so a refresh is withheld unless drift is *established*.
  */
 
 import {
-  ACTIVE_BUILD_UNREADABLE_REASON,
   CONFIG_CHANGE_TRIGGER,
   DELEGATED_TRUST,
   buildOutcome,
@@ -92,7 +88,7 @@ export type HealthOrdering = "created-timestamp" | "list-order";
 export interface BuildHealthReport {
   health: BuildHealth;
   orderedBy: HealthOrdering;
-  /** Newest non-draft row with a SUCCEEDED status. Never "newest non-skipped". */
+  /** Newest eligible row with a SUCCEEDED status. */
   latestSucceededBuildId?: string;
   latestSucceededAtMs?: number;
   /** Age of that Build against the caller's `asOfMs`. Omitted when not derivable. */
@@ -101,11 +97,11 @@ export interface BuildHealthReport {
   /** `triggerType` and `source` on that Build: RECURRING is not MANUAL. */
   triggerType?: string;
   source?: string;
-  /** Newest non-draft terminal row, whatever its outcome. */
+  /** Newest eligible terminal row, whatever its outcome. */
   latestTerminalBuildId?: string;
   latestTerminalOutcome?: BuildOutcome;
   counts: Record<BuildOutcome, number>;
-  /** Draft rows seen and excluded. A draft Build is never the environment's. */
+  /** Draft rows seen without evidence that they are active. */
   draftsExcluded: number;
   recentFailedBuildIds: string[];
   recentSkippedBuildIds: string[];
@@ -113,7 +109,7 @@ export interface BuildHealthReport {
   /** True when no unscanned page remained, so an absence is an absence. */
   conclusive: boolean;
   reason: string;
-  /** Always unreadable on this authority; never omitted. */
+  /** Boot selection supplied separately from Build history. */
   activeBuild: ActiveBuildRef;
   activeBuildReason: string;
   trust: typeof DELEGATED_TRUST;
@@ -128,13 +124,14 @@ export interface BuildHealthReport {
  */
 export function assessBuildHealth(args: {
   asOfMs: number;
+  activeBuild?: ActiveBuildRef | undefined;
   builds?: HealthBuildRow[] | undefined;
   /** True when the last page read reported `hasMore: false`. */
   conclusive?: boolean | undefined;
 }): BuildHealthReport {
   const supplied = args.builds ?? [];
-  const drafts = supplied.filter((row) => row.isDraft === true);
-  const rows = supplied.filter((row) => row.isDraft !== true);
+  const activeBuild = args.activeBuild ?? unreadableActiveBuild();
+  const rows = pipelineRows(supplied, activeBuild);
   const orderedBy: HealthOrdering = rows.every((row) => row.createdAtMs !== undefined)
     ? "created-timestamp"
     : "list-order";
@@ -180,14 +177,16 @@ export function assessBuildHealth(args: {
     health,
     orderedBy,
     counts,
-    draftsExcluded: drafts.length,
+    draftsExcluded: supplied.length - rows.length,
     recentFailedBuildIds: idsOf(ordered, "failed"),
     recentSkippedBuildIds: idsOf(ordered, "skipped"),
     inProgressBuildIds: idsOf(ordered, "in-progress"),
     conclusive,
     reason: "",
-    activeBuild: unreadableActiveBuild(),
-    activeBuildReason: ACTIVE_BUILD_UNREADABLE_REASON,
+    activeBuild,
+    activeBuildReason: activeBuild.readable
+      ? "Boot selection from the supplied cursor_get_active_build readback."
+      : "No active Build readback was supplied. Read boot selection with cursor_get_active_build.",
     trust: DELEGATED_TRUST,
   };
 
@@ -218,6 +217,10 @@ export function assessBuildHealth(args: {
   return report;
 }
 
+function pipelineRows(rows: HealthBuildRow[], active: ActiveBuildRef): HealthBuildRow[] {
+  return rows.filter(row => row.isDraft !== true || (active.readable && row.buildId === active.buildId));
+}
+
 function idsOf(rows: HealthBuildRow[], outcome: BuildOutcome): string[] {
   return rows
     .filter((row) => buildOutcome(row.status) === outcome)
@@ -239,7 +242,7 @@ function buildHealthReason(report: BuildHealthReport, rowCount: number): string 
         `Build ${report.latestSucceededBuildId} SUCCEEDED and no later Build failed.` +
         age +
         ` ${report.counts.skipped} skipped row(s) in this window are the recurring schedule finding ` +
-        "nothing to rebuild, not a fault. SUCCEEDED is not activation: the active Build is unreadable here." +
+        "nothing to rebuild, not a fault. SUCCEEDED is not activation." +
         paging
       );
     case "FAILING":
@@ -256,7 +259,7 @@ function buildHealthReason(report: BuildHealthReport, rowCount: number): string 
       );
     default:
       return rowCount === 0
-        ? "No non-draft Build rows were supplied, so Build health could not be judged." + paging
+        ? "No pipeline Build rows were supplied, so Build health could not be judged." + paging
         : "No SUCCEEDED Build appears in this window, and no failure does either, so health is " +
             "indeterminate rather than healthy." +
             paging;
@@ -362,11 +365,11 @@ function pendingConfigurationChanges(
   rows: HealthBuildRow[],
   health: BuildHealthReport,
 ): string[] {
-  const nonDraft = rows.filter((row) => row.isDraft !== true);
+  const eligible = pipelineRows(rows, health.activeBuild);
   const ordered =
     health.orderedBy === "created-timestamp"
-      ? [...nonDraft].sort((left, right) => (right.createdAtMs ?? 0) - (left.createdAtMs ?? 0))
-      : nonDraft;
+      ? [...eligible].sort((left, right) => (right.createdAtMs ?? 0) - (left.createdAtMs ?? 0))
+      : eligible;
   const succeededIndex =
     health.latestSucceededBuildId === undefined
       ? ordered.length
@@ -659,11 +662,7 @@ export interface RefreshRecommendation {
   requested: boolean;
   /** This judgement never writes. A dispatch is a separate confirmed call. */
   dispatched: false;
-  /**
-   * Active state is unreadable on this authority. A verified draft response says
-   * only that the refresh does not become the Build new agents boot from; it does
-   * not establish which Build was active before or after the call.
-   */
+  /** The refresh does not recheck boot selection at the instant of dispatch. */
   priorActiveBuild: "unverified";
   reason: string;
   nextSteps: string[];
@@ -695,6 +694,7 @@ export interface FreshnessAssessment {
 export function assessEnvironmentFreshness(args: {
   environmentPublicId: string;
   asOfMs: number;
+  activeBuild?: ActiveBuildRef | undefined;
   builds?: HealthBuildRow[] | undefined;
   buildsConclusive?: boolean | undefined;
   environmentJsonPath?: string | null | undefined;
@@ -713,6 +713,7 @@ export function assessEnvironmentFreshness(args: {
   );
   const build = assessBuildHealth({
     asOfMs: args.asOfMs,
+    activeBuild: args.activeBuild,
     ...(builds === undefined ? {} : { builds }),
     ...(unboundBuildEvidence ? { conclusive: false }
       : args.buildsConclusive === undefined ? {} : { conclusive: args.buildsConclusive }),
@@ -775,8 +776,8 @@ export function assessEnvironmentFreshness(args: {
     source,
     toolchain,
     refresh,
-    activeBuild: unreadableActiveBuild(),
-    activeBuildReason: ACTIVE_BUILD_UNREADABLE_REASON,
+    activeBuild: build.activeBuild,
+    activeBuildReason: build.activeBuildReason,
     reason: stateReason(state, build, source, toolchain),
     nextSteps: stateNextSteps(state, build, source, toolchain),
     trust: DELEGATED_TRUST,
@@ -784,9 +785,7 @@ export function assessEnvironmentFreshness(args: {
 }
 
 const DRAFT_REFRESH_LIMIT =
-  "The only supported trigger produces a DRAFT Build, which never becomes the Build new agents " +
-  "boot from, so a refresh proves the toolchain a new Install produces and does not deliver it. " +
-  "Activation stays an owner action.";
+  "The refresh requests one draft Build. New agents boot from a draft only after separate activation.";
 
 function recommendRefresh(args: {
   state: FreshnessState;
@@ -821,7 +820,7 @@ function recommendRefresh(args: {
         "Install spends another Build reproducing the same failure.",
       nextSteps: [
         `Fetch the logs for ${args.build.recentFailedBuildIds[0] ?? args.build.latestTerminalBuildId ?? "the failed Build"} before triggering anything.`,
-        "Fix the cause, then re-run this check; active state remains unreadable on this authority.",
+        "Fix the cause, then re-run this check.",
       ],
     };
   }
@@ -934,9 +933,9 @@ function stateNextSteps(
   source: SourceFreshness,
   toolchain: ToolchainFreshness,
 ): string[] {
-  const activeState =
-    "Read active state with cursor_get_active_build. This delegated assessment cannot identify " +
-    "the environment's active Build, so HEALTHY describes Build history only.";
+  const activeState = build.activeBuild.readable
+    ? build.activeBuildReason
+    : "Read boot selection with cursor_get_active_build. Build health describes pipeline history.";
   switch (state) {
     case "HEALTHY":
       return [activeState];

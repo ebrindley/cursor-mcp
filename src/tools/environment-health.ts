@@ -16,11 +16,8 @@
  * establishes toolchain drift *and* the caller passes `confirm: true`: an
  * unchanged environment, a failing Build pipeline, unsaved configuration, or
  * missing evidence each return the withheld reason and dispatch nothing. When it
- * does dispatch, it dispatches exactly one **draft** Build through the same
- * mission `cursor_trigger_build` uses -- there is no idempotency key, so it never
- * retries, and a draft Build by Cursor's own contract never becomes the Build new
- * agents boot from. Active state remains unreadable, so neither outcome is
- * described as proof that a particular prior Build stayed active.
+ * does dispatch, it uses the same confirmed REST submission as `cursor_trigger_build`.
+ * Boot selection, when supplied, comes from a separate active Build read.
  *
  * Neither tool stores anything. The caller holds the baseline anchors and the
  * recorded toolchain versions between calls, exactly as every other Environment
@@ -33,6 +30,8 @@ import { AgentScope } from "../agent-scope.js";
 import type { CursorClient } from "../client.js";
 import type { Policy } from "../config.js";
 import { activeProfile } from "../config.js";
+import { startDraftBuild } from "../draft-build.js";
+import { ActiveBuildSchema } from "../public-build.js";
 import {
   CursorDelegatedRunner,
   MAX_MONITOR_ATTEMPTS,
@@ -47,7 +46,6 @@ import {
   type ToolchainExpectation,
 } from "../environment-health.js";
 import {
-  ACTIVE_BUILD_UNREADABLE_REASON,
   attributeTriggeredBuild,
   buildLine,
   findBuild,
@@ -100,7 +98,7 @@ const BuildRowArg = z
     isDraft: z
       .boolean()
       .optional()
-      .describe("Draft rows are excluded from health: a draft Build is never the environment's Build."),
+      .describe("A draft contributes to pipeline health when the active readback selects its exact id."),
   })
   .describe("A Build row as cursor_list_builds reported it.");
 
@@ -124,8 +122,16 @@ const SourceAnchorArg = z
   })
   .describe("One end of a source comparison. Both ends must supply the same anchor to be compared.");
 
+const ActiveReadback = z.object({
+  status: z.literal("READ"),
+  authority: z.literal("api-key"),
+  environmentPublicId: TargetIdArg,
+  activeBuild: ActiveBuildSchema.and(z.object({ readable: z.literal(true) })),
+});
+
 const HEALTH_INPUT = {
   environmentPublicId: TargetIdArg,
+  activeBuildReadback: ActiveReadback.optional().describe("Structured result from cursor_get_active_build for this environment."),
   builds: z
     .array(BuildRowArg)
     .max(MAX_ROWS)
@@ -190,14 +196,14 @@ const MonitorArgs = {
     .min(1)
     .max(MAX_MONITOR_ATTEMPTS)
     .optional()
-    .describe("List readbacks the delegate may make while the refresh Build is IN_PROGRESS."),
+    .describe("Maximum exact read attempts after an accepted draft Build."),
   monitorIntervalSeconds: z
     .number()
     .int()
     .min(1)
     .max(300)
     .optional()
-    .describe("Seconds the delegate waits between readbacks."),
+    .describe("Seconds between exact Build reads."),
 };
 
 const ResumeIdArg = z
@@ -218,7 +224,7 @@ const WaitArg = z
   .max(MAX_WAIT_MS)
   .optional()
   .describe(
-    `Milliseconds to wait for the delegate before returning a resume handle. Default 0, maximum ${MAX_WAIT_MS}.`,
+    "Exact Build observation budget in milliseconds, up to 45000. Zero returns just the receipt. A legacy resume waits on the existing run.",
   );
 
 /**
@@ -245,6 +251,7 @@ const ASSESSMENT_OUT = {
 
 interface HealthCall {
   environmentPublicId: string;
+  activeBuildReadback?: z.infer<typeof ActiveReadback>;
   builds?: HealthBuildRow[];
   buildsConclusive?: boolean;
   asOfMs?: number;
@@ -269,8 +276,13 @@ function assess(
   refreshRequested: boolean,
   now: () => number,
 ): FreshnessAssessment {
+  const readback = call.activeBuildReadback;
+  if (readback && readback.environmentPublicId !== call.environmentPublicId) {
+    throw new PolicyError("The active Build readback identifies a different environment.");
+  }
   return assessEnvironmentFreshness({
     environmentPublicId: call.environmentPublicId,
+    activeBuild: readback && { readable: true, buildId: readback.activeBuild.type === "build" ? readback.activeBuild.buildId : null },
     asOfMs: call.asOfMs ?? now(),
     refreshRequested,
     ...(call.builds === undefined ? {} : { builds: call.builds }),
@@ -301,7 +313,7 @@ function assessmentFields(assessment: FreshnessAssessment): Record<string, unkno
     source: { ...assessment.source },
     toolchain: { ...assessment.toolchain },
     refresh: { ...assessment.refresh },
-    activeBuild: { readable: false, reason: ACTIVE_BUILD_UNREADABLE_REASON },
+    activeBuild: { ...assessment.activeBuild, reason: assessment.activeBuildReason },
     reason: assessment.reason,
     nextSteps: [...assessment.nextSteps],
   };
@@ -314,7 +326,9 @@ function assessmentLines(assessment: FreshnessAssessment): string[] {
     `latestSucceeded=${assessment.build.latestSucceededBuildId ?? "(none)"}` +
       `  trigger=${assessment.build.triggerType ?? "(unreported)"}` +
       `  ageDays=${assessment.build.ageDays ?? "(unknown)"}`,
-    "activeBuild=unreadable on this authority",
+    assessment.activeBuild.readable
+      ? `activeBuild=${assessment.activeBuild.buildId ?? "(default image)"} (caller-supplied readback)`
+      : "activeBuild=unreadable on this authority",
     assessment.reason,
     `refresh=${assessment.refresh.disposition}: ${assessment.refresh.reason}`,
     ...assessment.toolchain.findings.map(
@@ -380,13 +394,13 @@ export function registerEnvironmentHealthTools(
     config: {
       title: "Cursor Cloud: refresh environment toolchain",
       description:
-        "Use a Cloud Agent delegation to request exactly one draft Build when toolchain drift is established. Withheld for an unchanged, stale-by-source, failing, or unproven environment.",
+        "Request one draft Build through REST when toolchain drift is established and confirmed. An unchanged, stale-by-source, failing, or unproven environment is withheld.",
       inputSchema: {
         environment: z
           .string()
           .min(1)
           .describe(
-            "Named cloud environment to delegate into. Must be listed in the profile; grants its secrets and network policy.",
+            "Named environment allowed by the active profile.",
           ),
         ...HEALTH_INPUT,
         confirm: z
@@ -401,6 +415,7 @@ export function registerEnvironmentHealthTools(
       },
       outputSchema: {
         ...ASSESSMENT_OUT,
+        authority: z.literal("api-key").optional(),
         delegation: Block.optional(),
         resume: Block.optional(),
         trigger: Block.optional(),
@@ -448,11 +463,40 @@ export function registerEnvironmentHealthTools(
       // Only an eligible refresh needs confirmation, and it needs it explicitly:
       // the trigger has no idempotency key, so this is the last gate before a
       // write that cannot be taken back.
-      if (call.confirm !== true) {
+      if (!call.resume && call.confirm !== true) {
         throw new PolicyError(
           "cursor_refresh_environment_toolchain requires confirm: true, because it dispatches one " +
             "Build and the trigger has no idempotency key",
         );
+      }
+
+      if (!call.resume) {
+        const draft = await startDraftBuild(client, profile, call);
+        const refreshBuild = "build" in draft ? draft.build : undefined;
+        const awaitingDraftReadback = draft.status === "ADOPTED" && !refreshBuild;
+        const status = awaitingDraftReadback ? "DRAFT_STATUS_UNVERIFIED" : draft.status;
+        return ok({
+          source: "POST /v1/environments/{id}/builds",
+          policy,
+          text: [draft.text, awaitingDraftReadback ? "Draft status requires exact Build readback." : "",
+            `Toolchain drift: ${assessment.toolchain.driftedNames.join(", ")}`].filter(Boolean).join("\n"),
+          structured: {
+            status,
+            trigger: draft.trigger,
+            authority: draft.authority,
+            ...assessmentFields(assessment),
+            nextSteps: draft.trigger.nextSteps,
+            refresh: {
+              ...assessment.refresh,
+              dispatched: draft.trigger.dispatched,
+              reason: draft.trigger.reason,
+              nextSteps: draft.trigger.nextSteps,
+            },
+            ...("monitor" in draft ? { monitor: draft.monitor } : {}),
+            ...(refreshBuild ? { refreshBuild } : {}),
+            evidence: draft.evidence,
+          },
+        });
       }
 
       const collected = await collectMission({
@@ -531,7 +575,7 @@ export function registerEnvironmentHealthTools(
           ...(monitoredBuild === undefined ? [] : [buildLine(monitoredBuild)]),
           ...(draftVerified
             ? [
-                "The trigger reported isDraft=true, so this refresh does not become the Build new agents boot from. Active state remains unreadable.",
+                "The trigger reported isDraft=true. Booting new agents from it requires a separate activation.",
               ]
             : attribution.status === "ADOPTED"
               ? [

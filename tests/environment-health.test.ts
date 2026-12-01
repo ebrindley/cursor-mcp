@@ -99,7 +99,7 @@ describe("Build health", () => {
     expect(report.reason).toContain("not the same as nothing having failed");
   });
 
-  it("excludes draft rows, because a draft Build is never the environment's Build", () => {
+  it("excludes drafts with no active selection for their id", () => {
     const report = assessBuildHealth({
       asOfMs: NOW,
       conclusive: true,
@@ -360,7 +360,7 @@ describe("combined assessment", () => {
     });
     expect(eligible.refresh.disposition).toBe("ELIGIBLE");
     expect(eligible.refresh.priorActiveBuild).toBe("unverified");
-    expect(eligible.refresh.nextSteps.join(" ")).toContain("DRAFT Build");
+    expect(eligible.refresh.nextSteps.join(" ")).toContain("separate activation");
   });
 
   it.each(["build", "source"] as const)("withholds toolchain refresh with unknown %s evidence", (missing) => {
@@ -428,7 +428,7 @@ describe("combined assessment", () => {
     expect(result.exitCode).toBe(20);
     expect(result.refresh.disposition).toBe("WITHHELD");
     expect(result.refresh.nextSteps.join(" ")).toContain("bld-bad");
-    expect(result.refresh.nextSteps.join(" ")).toContain("active state remains unreadable");
+    expect(result.refresh.nextSteps.join(" ")).toContain("Fix the cause");
   });
 
   it("is INDETERMINATE when an axis had incomplete evidence, and spends no Build on it", () => {
@@ -465,10 +465,10 @@ describe("combined assessment", () => {
     expect(second.refresh.dispatched).toBe(false);
   });
 
-  it("keeps the active Build unreadable whatever the state", () => {
+  it("leaves active selection unreadable without a separate observation", () => {
     const result = assess({ builds: healthyRows });
     expect(result.activeBuild).toEqual({ readable: false });
-    expect(result.activeBuildReason).toContain("cannot read the environment's active Build");
+    expect(result.activeBuildReason).toContain("No active Build readback was supplied");
   });
 });
 

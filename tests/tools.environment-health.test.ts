@@ -22,6 +22,8 @@ import type {
   MissionRequest,
 } from "../src/delegated-run.js";
 import { REPORT_CLOSE, REPORT_OPEN } from "../src/environment-operations.js";
+import { buildPath, draftApi, draftRow } from "./fixtures/draft-api.js";
+import { collectMission } from "../src/tools/environment-operations.js";
 import { registerEnvironmentHealthTools } from "../src/tools/environment-health.js";
 
 const ENV_NAME = "example-environment";
@@ -85,9 +87,9 @@ function reporting(report: Record<string, unknown>) {
   }));
 }
 
-async function connect(p: Policy, runner: DelegatedRunner) {
+async function connect(p: Policy, runner: DelegatedRunner, restClient?: CursorClient) {
   const server = new McpServer({ name: "cursor-mcp", version: "test" });
-  const cursor = new CursorClient({
+  const cursor = restClient ?? new CursorClient({
     apiKey: "sk-test",
     baseUrl: "https://api.example.test",
     fetchImpl: async () => {
@@ -113,8 +115,9 @@ async function invoke(
   runner: DelegatedRunner,
   name: string,
   args: Record<string, unknown>,
+  restClient?: CursorClient,
 ) {
-  const client = await connect(p, runner);
+  const client = await connect(p, runner, restClient);
   const result = await client.callTool({ name, arguments: args });
   return {
     isError: result.isError === true,
@@ -213,6 +216,18 @@ describe("cursor_assess_environment_health", () => {
       expect.objectContaining({ disposition: "NOT_NEEDED", dispatched: false }),
     );
     expect(result.text).toContain("activeBuild=unreadable on this authority");
+  });
+
+  it("counts an activated draft using the supplied active Build result without any network work", async () => {
+    const api = draftApi();
+    const result = await invoke(READ_ONLY, idleRunner(), "cursor_assess_environment_health", {
+      ...HEALTHY_ARGS, builds: [{ ...succeededRow, isDraft: true }],
+      activeBuildReadback: { status: "READ", authority: "api-key", environmentPublicId: ENV_ID,
+        activeBuild: { readable: true, type: "build", buildId: succeededRow.buildId } },
+    }, api.client);
+    expect(result.structured).toMatchObject({ status: "HEALTHY", build: { draftsExcluded: 0 },
+      activeBuild: { readable: true, buildId: succeededRow.buildId } });
+    expect(api.calls).toEqual([]);
   });
 
   it("reports the same result twice for an unchanged environment", async () => {
@@ -387,89 +402,74 @@ describe("cursor_refresh_environment_toolchain", () => {
     expect(starts).toEqual([]);
   });
 
-  it("dispatches exactly one draft Build when drift is established and confirmed", async () => {
+  async function refresh(routes: Record<string, unknown> = {}, args: Record<string, unknown> = {}) {
+    const api = draftApi(routes);
     const { runner, starts } = reporting(TRIGGER_REPORT);
-    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", {
-      environment: ENV_NAME,
-      ...DRIFTED_ARGS,
-      confirm: true,
-      waitMs: 1,
-    });
+    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain",
+      { environment: ENV_NAME, ...DRIFTED_ARGS, confirm: true, ...args }, api.client);
+    expect(starts).toEqual([]);
+    return { api, result };
+  }
+
+  const write = [{ route: `POST ${buildPath}`, body: { draft: true } }];
+  function expectReadbackSteps(result: Record<string, unknown>, tool: string) {
+    const { nextSteps } = result.trigger as { nextSteps: string[] };
+    expect(nextSteps).toEqual([expect.stringContaining(tool)]);
+    expect(result.nextSteps).toEqual(nextSteps);
+    expect(result.refresh).toMatchObject({ nextSteps });
+  }
+  it("submits one REST draft for confirmed drift and retains the freshness assessment", async () => {
+    const { api, result } = await refresh();
+    expect(api.writes()).toEqual(write);
     expect(result.isError).toBe(false);
+    expect(result.structured).toMatchObject({ status: "ADOPTED", authority: "api-key", state: "STALE_TOOLCHAIN",
+      trigger: { buildId: draftRow.id, isDraft: true }, refresh: { dispatched: true, priorActiveBuild: "unverified" },
+      refreshBuild: { buildId: draftRow.id }, activeBuild: { readable: false } });
+    expectReadbackSteps(result.structured, "cursor_get_build");
+  });
+
+  it("returns the accepted id when the draft flag is not yet visible", async () => {
+    const { api, result } = await refresh({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) });
+    expect(api.writes()).toEqual(write);
+    expect(result.structured).toMatchObject({ status: "DRAFT_STATUS_UNVERIFIED",
+      trigger: { status: "ADOPTED", buildId: draftRow.id }, refresh: { dispatched: true } });
+    expectReadbackSteps(result.structured, "cursor_get_build");
+  });
+
+  it("reports unknown acceptance after a lost receipt without a second write", async () => {
+    const { api, result } = await refresh({ [`POST ${buildPath}`]: new Error("connection lost") });
+    expect(api.writes()).toEqual(write);
+    expect(result.structured).toMatchObject({ status: "NOT_ACCEPTED_UNKNOWN", refresh: { dispatched: null } });
+    expect(result.text).toContain("cursor_list_builds");
+    expectReadbackSteps(result.structured, "cursor_list_builds");
+  });
+
+  it("requires the active readback to identify the same environment before a refresh", async () => {
+    const { api, result } = await refresh({}, { activeBuildReadback: {
+      status: "READ", authority: "api-key", environmentPublicId: "other",
+      activeBuild: { readable: true, type: "build", buildId: "bld-old" },
+    } });
+    expect(result.isError).toBe(true);
+    expect(api.calls).toEqual([]);
+  });
+
+  it("withholds drift refresh without any network read or write when matching source moved", async () => {
+    const { api, result } = await refresh({}, { observed: { environmentVersionPublicId: "changed" } });
+    expect(result.structured.status).toBe("REFRESH_WITHHELD");
+    expect(api.calls).toEqual([]);
+  });
+
+  it("reads an existing delegate receipt and never redeploys a stale resume", async () => {
+    const api = draftApi();
+    const { runner, starts } = reporting(TRIGGER_REPORT);
+    await collectMission({ runner, environment: ENV_NAME, request: { mission: "trigger-build", environmentPublicId: ENV_ID } });
+    const args = { environment: ENV_NAME, ...DRIFTED_ARGS, resume: { agentId: "bc-1", runId: "run-1" } };
+    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", args, api.client);
+    expect(result.structured.trigger).toMatchObject({ buildId: "bld-refresh" });
+    const stale = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", { ...args, confirm: true }, api.client);
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toContain("cursor_list_builds");
     expect(starts).toHaveLength(1);
-    expect(starts[0]?.request.mission).toBe("trigger-build");
-    expect(result.structured.status).toBe("ADOPTED");
-    expect(result.structured.trigger).toEqual(
-      expect.objectContaining({ buildId: "bld-refresh", isDraft: true }),
-    );
-    expect(result.structured.state).toBe("STALE_TOOLCHAIN");
-    expect(result.text).toContain("isDraft=true");
-    expect(result.text).toContain("Active state remains unreadable");
-    expect(result.structured.refresh).toEqual(
-      expect.objectContaining({ dispatched: true, priorActiveBuild: "unverified" }),
-    );
-    // A dispatched refresh still proves nothing about activation.
-    expect(result.structured.activeBuild).toEqual(
-      expect.objectContaining({ readable: false }),
-    );
-  });
-
-  it("preserves the unknown outcome when the refresh delegation fails", async () => {
-    const { runner, starts } = fake((handle) => ({
-      state: "failed", handle, runStatus: "ERROR", reason: "delegate failed after launch",
-    }));
-    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", {
-      environment: ENV_NAME, ...DRIFTED_ARGS, confirm: true, waitMs: 1,
-    });
-    expect(starts).toHaveLength(1);
-    expect(result.structured.status).toBe("NOT_ACCEPTED_UNKNOWN");
-    expect(result.structured.delegation).toMatchObject({ agentId: "bc-1", runId: "run-1" });
-    expect(JSON.stringify(result.structured)).toContain("Do not trigger another Build");
-  });
-
-  it("preserves unknown dispatch in the refresh result when the delegate reports no dispatch", async () => {
-    const { runner } = reporting({
-      mission: "trigger-build",
-      environmentInfo: TRIGGER_REPORT.environmentInfo,
-      triggerDispatched: false,
-      precondition: "another run is active",
-    });
-    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", {
-      environment: ENV_NAME, ...DRIFTED_ARGS, confirm: true, waitMs: 1,
-    });
-    expect(result.structured.status).toBe("NOT_ACCEPTED_UNKNOWN");
-    expect(result.structured.refresh).toMatchObject({ dispatched: null });
-    expect(result.text).toContain("Do not trigger another Build");
-  });
-
-  it("fails closed when an adopted trigger does not prove draft status", async () => {
-    const { runner, starts } = reporting({
-      ...TRIGGER_REPORT,
-      trigger: { environmentPublicId: ENV_ID, buildId: "bld-refresh" },
-    });
-    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", {
-      environment: ENV_NAME,
-      ...DRIFTED_ARGS,
-      confirm: true,
-      waitMs: 1,
-    });
-    expect(starts).toHaveLength(1);
-    expect(result.structured.status).toBe("DRAFT_STATUS_UNVERIFIED");
-    expect(result.text).toContain("did not prove isDraft=true");
-    expect(result.text).toContain("do not retry");
-    expect(result.structured.refresh).toEqual(
-      expect.objectContaining({ dispatched: true, priorActiveBuild: "unverified" }),
-    );
-  });
-
-  it("hands back a resume handle instead of blocking on the refresh Build", async () => {
-    const { runner } = fake((handle) => ({ state: "pending", handle, runStatus: "RUNNING" }));
-    const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", {
-      environment: ENV_NAME,
-      ...DRIFTED_ARGS,
-      confirm: true,
-    });
-    expect(result.structured.status).toBe("DELEGATION_PENDING");
-    expect(result.structured.resume).toEqual({ agentId: "bc-1", runId: "run-1" });
+    expect(api.calls).toEqual([]);
   });
 });

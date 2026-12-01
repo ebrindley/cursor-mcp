@@ -60,14 +60,16 @@ matching observation is `unknown`, not `unchanged`.
 
 | Verdict | Rule |
 |---|---|
-| `HEALTHY` | A `SUCCEEDED` non-draft row exists and no failure is newer than it |
-| `FAILING` | The newest non-draft terminal row is `FAILED` |
+| `HEALTHY` | An eligible `SUCCEEDED` row exists and no eligible failure is newer than it |
+| `FAILING` | The newest eligible terminal row is `FAILED` |
 | `DEGRADED` | A failure is newer than the newest success, but the newest terminal row is not a failure — a `FAILED` then `SKIPPED` sequence |
 | `UNKNOWN` | No rows, or neither a success nor a failure in the window |
 
-Draft rows are excluded entirely and counted separately. A draft Build never
-becomes the Build new agents boot from, so a draft failure is not the pipeline
-failing.
+Pipeline history includes non-draft rows and a draft whose exact id matches
+the separately observed active Build. Pass the structured result of
+`cursor_get_active_build` as `activeBuildReadback` to identify that draft.
+The tool verifies the environment id. Other draft rows contribute only to
+`draftsExcluded`. A successful Build alone establishes no boot selection.
 
 An unrecognised `status` is neither terminal nor healthy and never contributes to
 `HEALTHY`. Rows are ordered by `createdAtMs` when every row carries one and by list
@@ -137,26 +139,24 @@ most one Build. Every one of these stops it before a VM exists:
 | `STALE_TOOLCHAIN` without `confirm: true` | Refused by policy, nothing dispatched |
 | `STALE_TOOLCHAIN` with `confirm: true` | Exactly one draft Build |
 
-The dispatch reuses the same `trigger-build` mission as `cursor_trigger_build`, so
-every rule there still holds: one call, **no retry** after an unknown outcome,
-and attribution by the exact returned `buildId`. New rows without a trigger
-receipt are candidates for reconciliation.
+Refresh uses the same direct REST draft submission as `cursor_trigger_build`.
+It checks target identity, repository scope, recent Builds, the in-progress
+Build queue, and active runs on agents visible to the API key,
+then sends one draft POST. If Cursor returns an exact id but its readback is
+delayed, the response preserves that id and reports unverified draft status.
+Use `cursor_get_build` to continue reading. An unknown submission outcome
+requires reconciliation with `cursor_list_builds`. After submission,
+`nextSteps` and `refresh.nextSteps` carry those same readback instructions.
+Neither case retries or starts a delegate.
 
 ### What a refresh does and does not do
 
-The only supported trigger produces a **draft** Build. So:
-
-- A refresh **proves** what a fresh Install produces. That is its whole value.
-- A refresh **does not deliver** it. A draft Build never becomes the Build new
-  agents boot from, so activation remains an owner action.
-- A response proving `isDraft=true` establishes that the refresh does not become
-  the Build new agents boot from. It does **not** establish which Build was active
-  before or after the call. Nothing in this path activates, deactivates, saves, or
-  restores anything.
-
-This health and refresh path does not read active state, so `HEALTHY` describes
-Build history. Its `activeBuild` stays `{ readable: false }` with the reason
-attached. Use `cursor_get_active_build` separately to read new-agent boot selection.
+Refresh requests a draft Build using the saved configuration. Qualification
+can then measure the toolchain the new Install produced. An owner can activate
+the draft separately. The health verdict describes pipeline history.
+`activeBuild` reports caller-supplied boot selection, or `{ readable: false }`
+when that observation is absent. Read `cursor_get_active_build` to observe boot
+selection again after the refresh.
 
 ## Running it from a scheduler
 
@@ -197,9 +197,8 @@ refresh is qualified.
 
 - **A scheduler.** cron, launchd, systemd timers, and CI schedules already exist,
   and none of them needs a process inside an MCP server.
-- **Distributed locks.** The refresh's own precondition is stronger than a lock
-  would be: the `trigger-build` mission refuses to trigger when any baseline row is
-  non-terminal or when another run is active against the environment.
+- **Distributed locks.** The preflight checks Build history and active runs
+  before dispatch. Concurrent callers can observe the same preflight state.
 - **A freshness-policy engine.** Thresholds, escalation, and notification are the
   caller's. This module reports evidence and one ordered state.
 - **Reimplementing the recurring Build.** Cursor owns the schedule and the skip
