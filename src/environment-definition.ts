@@ -30,6 +30,7 @@ import { readTrustedFile } from "./trusted-folder.js";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { EnvironmentCloneSchema } from "./environment-clone.js";
 import type { CapabilityAuthority, EnvironmentManagedAs } from "./lifecycle-model.js";
 import { managedAsFromPath } from "./lifecycle-model.js";
 
@@ -117,6 +118,7 @@ export const EnvironmentDefinitionSchema = z.strictObject({
   install: z.string().optional(),
   start: z.string().optional(),
   repositoryDependencies: z.array(z.string()).optional(),
+  clone: EnvironmentCloneSchema.optional(),
   disableAllMcpServers: z.boolean().optional(),
   mcpServerAllowlist: z.array(McpAllowlistEntrySchema).optional(),
   egressAllowlist: z.array(z.string()).optional(),
@@ -146,6 +148,7 @@ export const DEFINITION_PROPERTIES = [
   "install",
   "start",
   "repositoryDependencies",
+  "clone",
   "disableAllMcpServers",
   "mcpServerAllowlist",
   "egressAllowlist",
@@ -312,6 +315,10 @@ export interface NormalizedDefinition {
   terminals: NormalizedTerminal[];
   ports: Array<{ name?: TextSummary; port: number }>;
   repositoryDependencies: TextSummary[];
+  clone: (Omit<NonNullable<EnvironmentDefinition["clone"]>, "bundleUri" | "extraArgs"> & {
+    bundleUri?: true | TextSummary;
+    extraArgs?: TextSummary[];
+  }) | null;
   mcp: {
     disableAllMcpServers: boolean;
     policy: McpPolicy;
@@ -437,7 +444,8 @@ export function resolveDefinitionPath(
       escapesRepositoryRoot: false,
     };
   }
-  const segments = [...definitionDir.split("/"), ...trimmed.split("/")];
+  const fromRoot = trimmed === DEFINITION_DIR || trimmed.startsWith(DEFINITION_DIR + "/");
+  const segments = [...(fromRoot ? [] : definitionDir.split("/")), ...trimmed.split("/")];
   const stack: string[] = [];
   let escapes = false;
   for (const segment of segments) {
@@ -505,7 +513,13 @@ export function normalizeDefinition(
   definitionDir: string = DEFINITION_DIR,
 ): NormalizedDefinition {
   const build = definition.build;
+  const { bundleUri, extraArgs, ...cloneOptions } = definition.clone ?? {};
   const normalized: NormalizedDefinition = {
+    clone: definition.clone === undefined ? null : {
+      ...cloneOptions,
+      ...(bundleUri === undefined ? {} : { bundleUri: bundleUri === true ? true : summarizeText(bundleUri) }),
+      ...(extraArgs === undefined ? {} : { extraArgs: extraArgs.map(summarizeText) }),
+    },
     install: definition.install === undefined ? null : summarizeScript(definition.install),
     start: definition.start === undefined ? null : summarizeScript(definition.start),
     terminals: normalizeTerminals(definition),
@@ -1246,6 +1260,9 @@ function walk(state: DiffState, path: string, before: unknown, after: unknown): 
     if (!isRecord(after) && after !== undefined) {
       record(state, path, before, after);
       return;
+    }
+    if (!keys.size && (before === undefined || after === undefined)) {
+      record(state, path, before, after);
     }
     for (const key of [...keys].sort()) {
       walk(

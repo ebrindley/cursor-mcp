@@ -187,7 +187,7 @@ present.
 The environment schema reviewed on 2026-09-07 includes:
 
 - `name`, `user`, `install`, and `start`;
-- `repositoryDependencies`;
+- `repositoryDependencies` and `clone` settings for shallow, filtered, or bundle-assisted clones;
 - `disableAllMcpServers` and `mcpServerAllowlist`;
 - `ports` and `terminals`;
 - `egressAllowlist` and `egressMode`;

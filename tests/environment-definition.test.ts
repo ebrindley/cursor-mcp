@@ -231,7 +231,34 @@ describe("environment contract reviewed 2026-09-07", () => {
   });
 });
 
+describe("clone settings", () => {
+  it("retains the clone selection and keeps bundle query strings out of inspection", () => {
+    const definition = EnvironmentDefinitionSchema.parse({ clone: {
+      bundleUri: "https://example.test/repo?token=private-value", extraArgs: ["--filter=blob:none"], tags: false,
+    } });
+    expect(normalizeDefinition(definition).clone).toMatchObject({ tags: false, bundleUri: { digest: expect.any(String) } });
+    expect(JSON.stringify(normalizeDefinition(definition))).not.toContain("private-value");
+    expect(EnvironmentDefinitionSchema.parse({ clone: { depth: 1 } }).clone).toEqual({ depth: 1 });
+    expect(diffDefinitions({}, { clone: {} }).changes).toMatchObject([{ path: "clone", change: "added" }]);
+  });
+
+  it.each([
+    { depth: 0 }, { depth: 1, extraArgs: ["--depth=2"] }, { shallowSince: "3.days.ago", singleBranch: false },
+    { extraArgs: ["--filter=arbitrary"] }, { bundleUri: "https://user@example.test/repo" },
+    { depth: 1, extraArgs: ["--config=transfer.bundleURI=true"] },
+  ])("refuses invalid or conflicting clone settings", clone => {
+    expect(EnvironmentDefinitionSchema.safeParse({ clone }).success).toBe(false);
+  });
+});
+
 describe("path resolution", () => {
+  it("uses already prefixed Dockerfile and context paths as written", () => {
+    const { container } = normalizeDefinition({ build: { dockerfile: ".cursor/Dockerfile", context: ".cursor/docker" } });
+    expect(container.dockerfile?.repoRelative).toBe(".cursor/Dockerfile");
+    expect(container.context?.repoRelative).toBe(".cursor/docker");
+    expect(resolveDefinitionPath(".cursor-tools/Dockerfile").repoRelative).toBe(".cursor/.cursor-tools/Dockerfile");
+  });
+
   it("resolves a relative path against the .cursor directory", () => {
     expect(resolveDefinitionPath("Dockerfile")).toEqual({
       declared: "Dockerfile",
