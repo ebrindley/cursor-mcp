@@ -93,7 +93,7 @@ import {
 } from "./annotations.js";
 import type { GateableConfig, ToolSpec } from "./register.js";
 import { defineTool } from "./register.js";
-import { registerBuildReadTools } from "./builds.js";
+import { buildReadbackMetadata, registerBuildReadTools } from "./builds.js";
 import { ok } from "./result.js";
 
 /** The catalog that replaced the residual-only verbs. */
@@ -1147,9 +1147,12 @@ export function registerEnvironmentOperationTools(
             builds: z
               .array(
                 z.strictObject({
+                  ...buildReadbackMetadata,
                   buildId: z.string().min(1),
                   status: z.string().min(1),
-                  triggerType: z.string().min(1).optional(),
+                  isDraft: z.boolean().optional(),
+                  observedAtMs: z.number().nonnegative().optional(),
+                  environmentPublicIdSource: z.enum(["row", "imputed"]).optional(),
                   environmentPublicId: z.string().min(1).optional(),
                   environmentVersionId: z.number().optional(),
                   createdAtMs: z.number().int().nonnegative().optional(),

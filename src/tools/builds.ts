@@ -7,25 +7,18 @@ import { within, sleep, WaitStoppedError } from "../wait.js";
 import { activeProfile, type Policy } from "../config.js";
 import { resolveEnvironmentTarget } from "../environment-api.js";
 import { PolicyError, CursorTransportError } from "../errors.js";
-import { buildOutcome, isTerminalBuild } from "../environment-operations.js";
+import { isTerminalBuild } from "../environment-operations.js";
 import { defineTool } from "./register.js";
+import { BuildSchema, BuildPageSchema, ActiveBuildSchema, buildProvenance, publicBuildView } from "../public-build.js";
 import { READ } from "./annotations.js";
 import { sanitize } from "../untrusted.js";
 import { fitsStructuredResponse, ok } from "./result.js";
 
-const BuildSchema = z.object({
-  id: z.string(), environmentId: z.string(), status: z.string(), trigger: z.string(),
-  draft: z.boolean(), createdAt: z.string(), updatedAt: z.string(), completedAt: z.string().optional(),
-  failure: z.object({ type: z.string(), code: z.string().optional() }).optional(),
-});
-const BuildPageSchema = z.object({ items: z.array(BuildSchema), nextCursor: z.string().min(1).optional() });
-const ActiveSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("build"), buildId: z.string().min(1) }),
-  z.object({ type: z.literal("universal_image") }),
-]);
 // Metadata on public Build rows that downstream tools accept alongside their
 // own required evidence. Keep their row inputs strict so misspellings fail.
 export const buildReadbackMetadata = {
+  ...buildProvenance,
+  provenanceOmitted: z.literal(true).optional(),
   outcome: z.string().optional(),
   terminal: z.boolean().optional(),
   trust: z.literal("api-key").optional(),
@@ -68,21 +61,6 @@ function readBuildCursor(input?: string): z.infer<typeof Slice> {
 export function registerBuildReadTools(server: McpServer, client: CursorClient, policy: Policy): string[] {
   const profile = activeProfile(policy), names: string[] = [];
   const target = (args: TargetArgs) => resolveEnvironmentTarget(client, profile, args);
-  const view = (build: z.infer<typeof BuildSchema>, id: string) => {
-    if (build.environmentId !== id) throw new PolicyError("Build belongs to a different environment");
-    const createdAtMs = Date.parse(build.createdAt);
-    const completedAtMs = build.completedAt ? Date.parse(build.completedAt) : NaN;
-    return { buildId: build.id, environmentPublicId: id, environmentPublicIdSource: "row",
-      observedAtMs: Date.now(),
-      status: build.status, outcome: buildOutcome(build.status), terminal: isTerminalBuild(build.status),
-      triggerType: build.trigger, isDraft: build.draft, createdAt: build.createdAt, updatedAt: build.updatedAt,
-      ...(Number.isFinite(createdAtMs) ? { createdAtMs } : {}),
-      ...(Number.isFinite(completedAtMs) ? { completedAtMs } : {}),
-      ...(Number.isFinite(createdAtMs) && Number.isFinite(completedAtMs) && completedAtMs >= createdAtMs
-        ? { durationMs: completedAtMs - createdAtMs } : {}),
-      ...(build.completedAt ? { completedAt: build.completedAt } : {}),
-      ...(build.failure ? { failure: build.failure, failureType: build.failure.type } : {}), trust: "api-key" };
-  };
   if (defineTool(server, policy, profile, {
     name: "cursor_list_builds",
     config: {
@@ -96,7 +74,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       const environment = await target(args);
       const [upstream, offset, expectedPage] = readBuildCursor(args.cursor);
       const page = await client.get(`/v1/environments/${seg(environment.id)}/builds`, BuildPageSchema, { query: { cursor: upstream ?? undefined } });
-      const builds = page.items.map(b => view(b, environment.id)).filter(b => !args.statuses?.length || args.statuses.includes(b.status));
+      const builds = page.items.map(b => publicBuildView(b, environment, profile)).filter(b => !args.statuses?.length || args.statuses.includes(b.status));
       const fingerprint = createHash("sha256").update(JSON.stringify([
         environment.id, builds.map(row => row.buildId),
       ])).digest("base64url");
@@ -157,7 +135,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       try { return await withWaitScope(observation, async () => {
         const environment = await within(observation, () => target(args));
         let attempts = 0;
-        let build: ReturnType<typeof view> | undefined;
+        let build: ReturnType<typeof publicBuildView> | undefined;
         for (; attempts < args.monitorAttempts;) {
           let row: z.infer<typeof BuildSchema>;
           try {
@@ -170,7 +148,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
             throw error;
           }
           if (row.id !== args.buildId) throw new PolicyError("Build response identifies a different Build");
-          build = view(row, environment.id); attempts++;
+          build = publicBuildView(row, environment, profile); attempts++;
           if (build.terminal || (args.previousStatus && isTerminalBuild(args.previousStatus)) || attempts >= args.monitorAttempts) break;
           try { await sleep(observation, args.monitorIntervalSeconds * 1000); }
           catch (error) { if (!(error instanceof WaitStoppedError) || error.reason !== "deadline") throw error; break; }
@@ -178,10 +156,21 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
         if (!build) throw new Error("Build was not read");
         const stale = args.previousStatus !== undefined && isTerminalBuild(args.previousStatus) && args.previousStatus !== build.status;
         const status = stale ? "READBACK_STALE" : build.terminal ? "TERMINAL" : "PENDING";
-        return ok({ source: "GET /v1/environments/{id}/builds/{buildId}", policy,
-          text: `${build.buildId}  ${build.status}; activation is reported separately.`,
-          structured: { status, authority: "api-key", build, monitor: { status, outcome: build.outcome, terminal: build.terminal, attempts,
-            elapsedMs: Math.round(observation.clock.now() - started), deadlineExceeded: observation.stopReason() === "deadline" } },
+        const monitor = { status, outcome: build.outcome, terminal: build.terminal, attempts,
+          elapsedMs: Math.round(observation.clock.now() - started), deadlineExceeded: observation.stopReason() === "deadline" };
+        const header = { status, authority: "api-key", monitor };
+        const structured = { ...header, build };
+        if (!fitsStructuredResponse(structured, policy.maxResponseBytes)) {
+          const { requestedRefs, repoCommits, ...summary } = build;
+          const compact = { ...header, build: { ...summary, provenanceOmitted: true } };
+          if (!fitsStructuredResponse(compact, policy.maxResponseBytes)) {
+            throw new Error("Increase maxResponseBytes to read this Build.");
+          }
+          return ok({ source: "GET /v1/environments/{id}/builds/{buildId}", policy, structured: compact,
+            text: `${build.buildId}  ${build.status}. Increase maxResponseBytes to retrieve the complete Build.` });
+        }
+        return ok({ source: "GET /v1/environments/{id}/builds/{buildId}", policy, structured,
+          text: `${build.buildId}  ${build.status}; activation is reported separately.\n${JSON.stringify(build)}`,
         });
       }); } catch (error) {
         if (error instanceof WaitStoppedError) {
@@ -204,7 +193,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
     },
     handler: async (args: TargetArgs) => {
       const environment = await target(args);
-      const active = await client.get(`/v1/environments/${seg(environment.id)}/builds/active`, ActiveSchema);
+      const active = await client.get(`/v1/environments/${seg(environment.id)}/builds/active`, ActiveBuildSchema);
       return ok({ source: "GET /v1/environments/{id}/builds/active", policy,
         text: active.type === "build" ? `Active Build: ${active.buildId}` : "New agents use the default image.",
         structured: { status: "READ", authority: "api-key", environmentPublicId: environment.id, activeBuild: { readable: true, ...active } },

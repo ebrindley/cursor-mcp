@@ -33,7 +33,10 @@ async function invoke(name: string, args: Record<string, unknown>, responses: Re
 }
 
 
-const build = { id: "bld-1", environmentId: "env-alpha", status: "SUCCEEDED", trigger: "MANUAL", draft: true, createdAt: "yesterday", updatedAt: "now" };
+const provenance = { source: "API", snapshotState: "ACTIVE",
+  requestedRefs: [{ repoUrl: environment.repos[0]!.url, ref: "release" }],
+  repoCommits: [{ repoUrl: environment.repos[0]!.url, commitSha: "abc123" }] };
+const build = { ...provenance, id: "bld-1", environmentId: "env-alpha", status: "SUCCEEDED", trigger: "MANUAL", draft: true, createdAt: "yesterday", updatedAt: "now" };
 const base = { "/v1/environments/env-alpha": environment };
 describe("public Build reads", () => {
   it("preserves millisecond timestamps and failure fields used by health and lifecycle consumers", async () => {
@@ -161,9 +164,18 @@ describe("public Build reads", () => {
     });
     expect(calls).toHaveLength(2);
     expect(result.structuredContent).toMatchObject({ status: "TERMINAL", authority: "api-key",
-      build: { buildId: "bld-1", isDraft: true, outcome: "succeeded", terminal: true }, monitor: { attempts: 1 } });
+      build: { ...provenance, buildId: "bld-1", isDraft: true, outcome: "succeeded", terminal: true }, monitor: { attempts: 1 } });
     expect(JSON.stringify(result.structuredContent)).not.toContain('"active":true');
   });
+  it("filters historical repo references by the environment grant", async () => {
+    const hidden = "https://github.com/other/private";
+    const row = { ...build, repoCommits: [...provenance.repoCommits, { repoUrl: hidden, commitSha: "secret-sha" }] };
+    const { result } = await invoke("cursor_get_build", { environment: "alpha", buildId: build.id },
+      { ...base, "/v1/environments/env-alpha/builds/bld-1": row });
+    expect(result.structuredContent).toMatchObject({ build: { repoCommits: provenance.repoCommits } });
+    expect(JSON.stringify(result)).not.toContain(hidden);
+  });
+
   it("reports a terminal-status regression as stale", async () => {
     const { result } = await invoke("cursor_get_build", { environment: "alpha", buildId: "bld-1", previousStatus: "SUCCEEDED" }, {
       ...base, "/v1/environments/env-alpha/builds/bld-1": { ...build, status: "IN_PROGRESS" },

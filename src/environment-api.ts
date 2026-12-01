@@ -16,6 +16,11 @@ export const EnvironmentSchema = z.object({
   repoFile: z.object({ url: z.string(), path: z.string() }).optional(),
   environmentJson: z.string().optional(),
   versionId: z.string().optional(),
+  buildSettings: z.object({
+    pullLatestCode: z.string(),
+    stalenessThresholdHours: z.number().int().nullable(),
+    installTimeoutMinutes: z.number().int().nullable(),
+  }).optional(),
 });
 export type Environment = z.infer<typeof EnvironmentSchema>;
 export const EnvironmentListSchema = z.object({
@@ -43,6 +48,17 @@ export function assertEnvironmentRead(profile: Profile | undefined, environment:
   if (binding.scope !== undefined && binding.scope !== environment.owner)
     throw new PolicyError("environment ownership does not match the active profile");
   assertEnvironmentReposAllowed(profile, name, environment.repos.map(r => r.url));
+}
+
+/** Historical builds may mention repositories the current profile cannot read. */
+export function canReadEnvironmentRepository(profile: Profile | undefined, environment: Environment, repoUrl: string): boolean {
+  try {
+    assertEnvironmentRead(profile, { ...environment, repos: [{ url: repoUrl }] });
+    return true;
+  } catch (error) {
+    if (error instanceof PolicyError) return false;
+    throw error;
+  }
 }
 
 export async function readEnvironment(client: CursorClient, profile: Profile | undefined, id: string): Promise<Environment> {

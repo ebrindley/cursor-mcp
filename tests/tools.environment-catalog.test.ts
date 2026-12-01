@@ -62,9 +62,10 @@ describe("public environment reads", () => {
     }
   });
   it("uses repository-file provenance when supplied", async () => {
+    const buildSettings = { pullLatestCode: "always", stalenessThresholdHours: null, installTimeoutMinutes: 15 };
     const { result } = await invoke("cursor_get_environment_configuration", { environmentPublicId: "env-alpha" },
-      { "/v1/environments/env-alpha": { ...environment, repoFile: { url: environment.repos[0]!.url, path: ".cursor/environment.json" }, environmentJson: "{}" } });
-    expect(result.structuredContent).toMatchObject({ configuration: { candidates: [{ source: "repository-file", path: ".cursor/environment.json" }] } });
+      { "/v1/environments/env-alpha": { ...environment, buildSettings, repoFile: { url: environment.repos[0]!.url, path: ".cursor/environment.json" }, environmentJson: "{}" } });
+    expect(result.structuredContent).toMatchObject({ buildSettings, repoFile: { url: environment.repos[0]!.url, path: ".cursor/environment.json" }, configuration: { candidates: [{ source: "repository-file", path: ".cursor/environment.json" }] } });
   });
   it.each([
     { ...environment, id: "different" },

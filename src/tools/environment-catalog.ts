@@ -3,7 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { seg, type CursorClient } from "../client.js";
 import { activeProfile, type Policy } from "../config.js";
-import { EnvironmentListSchema, EnvironmentHistorySchema, readEnvironment, environmentEntry, configurationRead } from "../environment-api.js";
+import { EnvironmentListSchema, EnvironmentHistorySchema, canReadEnvironmentRepository, readEnvironment, environmentEntry, configurationRead } from "../environment-api.js";
 import { READ } from "./annotations.js";
 import { defineTool } from "./register.js";
 import { ok } from "./result.js";
@@ -44,15 +44,23 @@ export function registerEnvironmentCatalogTools(server: McpServer, client: Curso
       title: "Cursor Cloud: get environment configuration",
       description: "Read saved environment configuration as classified digests through the public API. Enforces environment and repository grants; scripts are omitted.",
       inputSchema: { environmentPublicId: PublicId },
-      outputSchema: { status: z.string(), authority: z.string(), configuration: Block, versionId: z.string().optional() },
+      outputSchema: { status: z.string(), authority: z.string(), configuration: Block, versionId: z.string().optional(), buildSettings: Block.optional(), repoFile: Block.optional() },
       annotations: READ,
     },
     handler: async (args: { environmentPublicId: string }) => {
       const environment = await readEnvironment(client, profile, args.environmentPublicId);
+      if (environment.repoFile && !canReadEnvironmentRepository(profile, environment, environment.repoFile.url)) {
+        throw new Error("Configuration source repository is outside the active profile.");
+      }
       const configuration = configurationRead(environment);
       return ok({ source: "GET /v1/environments/{id}", policy,
-        text: `Configuration ${configuration.classification}: ${configuration.digest ?? "unavailable"}`,
+        text: [`Configuration ${configuration.classification}: ${configuration.digest ?? "unavailable"}`,
+          ...(environment.repoFile ? [`Source: ${environment.repoFile.url} ${environment.repoFile.path}`] : []),
+          ...(environment.buildSettings ? [`Build settings: ${JSON.stringify(environment.buildSettings)}`] : []),
+        ].join("\n"),
         structured: { status: "READ", authority: "api-key", configuration,
+          ...(environment.buildSettings && { buildSettings: environment.buildSettings }),
+          ...(environment.repoFile && { repoFile: environment.repoFile }),
           ...(environment.versionId ? { versionId: environment.versionId } : {}) },
       });
     },
