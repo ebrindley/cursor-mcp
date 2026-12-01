@@ -112,7 +112,8 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
         if (!rows.length) throw new Error("maxResponseBytes cannot hold the Build identity and continuation. Increase maxResponseBytes and retry the same cursor.");
       }
       return ok({ source: "GET /v1/environments/{id}/builds", policy,
-        text: structured.builds.map(b => `${b.buildId}  ${b.status}`).join("\n") || "(no matching Builds on this page)",
+        text: (structured.nextCursor ? "nextCursor=" + JSON.stringify(structured.nextCursor) + "\n" : "") +
+          (structured.builds.map(b => `${b.buildId}  ${b.status}`).join("\n") || "(no matching Builds on this page)"),
         structured,
       });
     },

@@ -8,6 +8,7 @@ import { isTerminal, RunSchema } from "../schemas.js";
 import { defineTool } from "./register.js";
 import { READ } from "./annotations.js";
 import { ok } from "./result.js";
+import { sanitize, wrap } from "../untrusted.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { within } from "../wait.js";
 
@@ -24,6 +25,7 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
         durationMs: z.number().int().min(1).max(30_000).default(10_000),
       },
       outputSchema: {
+        excerpt: z.string().optional(),
         eventsRead: z.number(), bytesRead: z.number(), done: z.boolean(), truncated: z.boolean(),
         stopReason: z.string(), lastEventId: z.string().optional(), replayRequired: z.boolean(),
         statusVerified: z.boolean(), status: z.string().optional(), terminal: z.boolean().optional(),
@@ -50,7 +52,10 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
         await within(observation, () => scope.assert(args.agentId, { signal }));
         const path = `/v1/agents/${seg(args.agentId)}/runs/${seg(args.runId)}`;
         const tail = await client.tailRun(`${path}/stream`, {
-          durationMs: args.durationMs, maxBytes: Math.max(128, policy.maxResponseBytes - 512),
+          durationMs: args.durationMs,
+          // The stream reader charges the JSON-escaped text, leaving the rest
+          // for the fence, cursor and final run observation.
+          maxBytes: policy.maxResponseBytes - 512,
           deadlineSignal: observation.signal,
           ...(caller === undefined ? {} : { signal: caller }),
           ...(args.lastEventId === undefined ? {} : { lastEventId: args.lastEventId }),
@@ -65,16 +70,39 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
           // its stream status or done event into a terminal-state claim.
         }
         if (observation.stopReason() !== undefined && observation.stopReason() !== "deadline") throw new CursorCancelledError("Run activity read cancelled; the cloud run was not cancelled");
-        const { text, ...metadata } = tail;
-        return ok({
-          source: `run activity ${args.agentId}/${args.runId}`, policy,
-          text: `${status === undefined ? "Run status unverified; use cursor_get_run." : `REST run status: ${status}.`}\n` +
-            `Activity: ${tail.stopReason}; ${tail.truncated ? "incomplete or clipped excerpt" : "stream done"}.\n` +
-            (tail.done && !tail.truncated ? "" : tail.lastEventId
-              ? "Pass lastEventId back to continue.\n" : "No resume cursor; another tail starts a replay.\n") + text,
-          structured: { ...metadata, replayRequired: tail.lastEventId === undefined, statusVerified: status !== undefined,
-            ...(status === undefined ? {} : { status, terminal: isTerminal(status) }) },
-        });
+        const { text, boundaries = [], lastEventId, ...counts } = tail;
+        const source = `run activity ${args.agentId}/${args.runId}`;
+        const render = (excerpt: string, id: string | undefined, limited: boolean, stalled = false) => {
+          const cursor = id && sanitize(id) === id ? id : undefined;
+          const done = tail.done && !limited;
+          const truncated = limited || tail.truncated;
+          const stopReason = limited ? "byte-limit" : tail.stopReason;
+          const note = stalled ? "Increase maxResponseBytes and retry from the same cursor.\n"
+            : done && !truncated ? "" : cursor ? "Pass lastEventId back to continue.\n"
+            : "No resume cursor; another tail starts a replay.\n";
+          const summary = (cursor ? "lastEventId=" + JSON.stringify(cursor) + "\n" : "") +
+            (status === undefined ? "Run status unverified; use cursor_get_run.\n" : `REST run status: ${status}.\n`) +
+            `Activity: ${stopReason}; ${truncated ? "incomplete or clipped excerpt" : "stream done"}.\n` + note;
+          const field = { source: "run activity excerpt", text: excerpt };
+          const result = ok({ source, policy, text: summary + excerpt, fenced: { excerpt: field },
+            structured: { ...counts, done, truncated, stopReason, ...(cursor ? { lastEventId: cursor } : {}),
+              replayRequired: !cursor, statusVerified: status !== undefined,
+              ...(status === undefined ? {} : { status, terminal: isTerminal(status) }) } });
+          const fits = Buffer.byteLength(sanitize(summary + excerpt)) <= policy.maxResponseBytes &&
+            result.structuredContent?.excerpt === wrap(field.source, excerpt, policy.maxResponseBytes);
+          return { result, fits };
+        };
+        const full = render(text, lastEventId, false);
+        if (full.fits) return full.result;
+        // Variable-length cursor and status fields can consume the space left for
+        // delivery. Resume after a whole group that fit in both representations.
+        for (let i = boundaries.length - 1; i >= 0; i--) {
+          const boundary = boundaries[i]!;
+          if (sanitize(boundary.id) !== boundary.id) continue;
+          const page = render(text.slice(0, boundary.end), boundary.id, true);
+          if (page.fits) return page.result;
+        }
+        return render(text, args.lastEventId, true, true).result;
       }); } finally { observation.dispose(); }
     },
   });

@@ -44,6 +44,25 @@ describe("public environment reads", () => {
     const { result } = await invoke("cursor_list_environments", {}, { "/v1/environments": { items: [], nextCursor: "more" } });
     expect(result.structuredContent).toMatchObject({ environments: [], nextCursor: "more", catalog: { complete: false } });
   });
+  it("walks every matching identity using only text continuations at 1 KiB", async () => {
+    const expected = Array.from({ length: 22 }, (_, i) => ({ ...environment, id: "env-row-" + i,
+      name: i === 5 ? "a".repeat(1500) : environment.name }));
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let attempt = 0; attempt <= expected.length; attempt++) {
+      const { result } = await invoke("cursor_list_environments", { cursor }, { "/v1/environments": { items: expected } },
+        { ...policy, maxResponseBytes: 1024 });
+      expect(result.isError).toBeFalsy();
+      const text = (result.content as { text: string }[])[0]!.text;
+      seen.push(...Array.from(text.matchAll(/\benv-row-\d+\b/g), match => match[0]));
+      const next = /^nextCursor=(.+)$/m.exec(text)?.[1];
+      cursor = next ? JSON.parse(next) as string : undefined;
+      expect(cursor).toBe((result.structuredContent as { nextCursor?: string }).nextCursor);
+      if (!cursor) break;
+    }
+    expect(seen).toEqual(expected.map(e => e.id));
+  });
+
   it("marks out-of-profile records without exposing configuration", async () => {
     const { result } = await invoke("cursor_list_environments", {}, { "/v1/environments": { items: [{ ...environment, id: "other", environmentJson: "private-script" }] } });
     expect(result.structuredContent).toMatchObject({ environments: [{ inProfile: false }] });

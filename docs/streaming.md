@@ -26,6 +26,11 @@ The response includes `eventsRead`, `bytesRead`, `done`, `truncated`, `stopReaso
 Use `cursor_get_run` for the final reply and branch/PR details. Stream `done` means
 only that the stream ended; it never proves success.
 
+The text response includes the actual `lastEventId`, and structured clients receive the
+sanitized activity in the fenced `excerpt` field. If either representation clips the
+excerpt at delivery, the response uses the last whole event group that fits both
+representations. When no complete group fits, it retains the starting position.
+
 Pass the returned cursor into the next call. Partial results conservatively resume
 before the final event-ID group because Cursor can give several events the same
 ID. Expect replayed events; IDs cannot deduplicate them. If no safe cursor exists,

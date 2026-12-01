@@ -1,6 +1,6 @@
 /** Bounded SSE consumption. Transport and policy remain with their existing owners. */
 import { SseParser, type SseEvent } from "./sse.js";
-import { capBytes, sanitize } from "./untrusted.js";
+import { sanitize } from "./untrusted.js";
 import { currentRequestScope } from "./request-context.js";
 import { createWaitScope, within } from "./wait.js";
 
@@ -9,6 +9,8 @@ export const RESUME_ID = /^[\x21-\x7e]{1,256}$/;
 export type TailStop = "done" | "eof" | "time-limit" | "byte-limit" | "event-limit" | "interrupted" | "expired" | "resume-rejected";
 export interface StreamTail {
   text: string;
+  /** Completed event-ID groups usable when the final response envelope needs less text. */
+  boundaries?: { id: string; end: number }[];
   eventsRead: number;
   bytesRead: number;
   lastEventId?: string;
@@ -25,6 +27,21 @@ export interface StreamTail {
  */
 export type StreamCounts = (counts: { eventsRead: number; bytesRead: number }) => void;
 
+/** Fit the actual JSON string payload, preserving code points at the boundary. */
+function fitEventLine(line: string, room: number) {
+  const size = Buffer.byteLength(JSON.stringify(line)) - 2;
+  if (size <= room) return { text: line, size, truncated: false };
+  let end = 0;
+  let used = 0;
+  for (const character of line) {
+    const bytes = Buffer.byteLength(JSON.stringify(character)) - 2;
+    if (used + bytes > room) break;
+    used += bytes;
+    end += character.length;
+  }
+  return { text: line.slice(0, end), size: used, truncated: true };
+}
+
 export async function consumeRunStream(
   response: Response,
   signal: AbortSignal,
@@ -37,8 +54,9 @@ export async function consumeRunStream(
   signal = observation.signal;
   const reader = response.body.getReader();
   const parser = new SseParser(lastEventId);
+  const boundaries: { id: string; end: number }[] = [];
   const result: StreamTail = {
-    text: "", eventsRead: 0, bytesRead: 0, done: false, truncated: false, stopReason: "eof",
+    boundaries, text: "", eventsRead: 0, bytesRead: 0, done: false, truncated: false, stopReason: "eof",
     ...(lastEventId === undefined ? {} : { lastEventId }),
   };
   let stopped = false;
@@ -54,11 +72,14 @@ export async function consumeRunStream(
       if (result.eventsRead >= 200) { result.stopReason = "event-limit"; result.truncated = true; stopped = true; break; }
       const line = `${sanitize(event.type)}: ${sanitize(event.data)}\n`;
       const room = Math.max(0, maxBytes - outputBytes);
-      const clipped = capBytes(line, room);
+      const clipped = fitEventLine(line, room);
       // An oversized event is explicitly clipped. A partial result resumes
       // before its last ID group, since multiple events can share one ID.
+      if (groupId && groupId !== lastEventId && event.lastEventId !== groupId && RESUME_ID.test(event.lastEventId)) {
+        boundaries.push({ id: groupId, end: result.text.length });
+      }
       result.text += clipped.text;
-      outputBytes += Buffer.byteLength(clipped.text);
+      outputBytes += clipped.size;
       result.eventsRead += 1;
       if (RESUME_ID.test(event.lastEventId)) {
         if (event.lastEventId !== groupId) { previousGroupId = groupId; groupId = event.lastEventId; }

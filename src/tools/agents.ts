@@ -20,6 +20,7 @@
  *     omit `repos` on the wire and enforce both allowlists on readback.
  */
 
+import { fitInventoryPage, inventoryPosition, type InventoryRow } from "./inventory-page.js";
 import { ModelInputSchema, modelSelection, type ModelInput } from "../model-selection.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { WaitStoppedError, within, sleep as boundedSleep, delay } from "../wait.js";
@@ -466,6 +467,7 @@ export function registerAgentTools(
             followUp: FollowUpSchema,
             name: z.string().optional(),
             latestRunId: z.string().optional(),
+            compact: z.literal(true).optional(),
             environment: z.string().optional(),
           }),
         ),
@@ -497,21 +499,24 @@ export function registerAgentTools(
       const caller = currentRequestSignal();
       const signal = observation.signal;
       try { return await withWaitScope(observation, async () => {
+        const position = inventoryPosition("agents", args.cursor);
         const payload = await client.get("/v1/agents", AgentListSchema, {
-          query: { limit: args.limit, cursor: args.cursor, includeArchived: args.includeArchived, prUrl },
+          query: { limit: args.limit, cursor: position[0] ?? undefined, includeArchived: args.includeArchived, prUrl },
           signal,
         });
         const decided: Array<Agent | undefined> = new Array(payload.items.length);
         const pending: number[] = [];
         let unresolved = 0;
+        let end = payload.items.length;
         // Classify every sighting first, including entries beyond the lookup cap,
         // so stale cached grants are invalidated even when no detail read follows.
         for (const [index, agent] of payload.items.entries()) {
           const verdict = scope.classify(agent);
+          if (index < position[1]) continue;
           if (verdict === "allowed") decided[index] = agent;
           else if (verdict === "unresolved") {
             if (pending.length < MAX_SCOPE_LOOKUPS) pending.push(index);
-            else unresolved += 1;
+            else { end = Math.min(end, index); unresolved += 1; }
           }
         }
         let next = 0;
@@ -530,56 +535,30 @@ export function registerAgentTools(
         };
         await Promise.all(Array.from({ length: Math.min(SCOPE_CONCURRENCY, pending.length) }, worker));
         if (observation.stopReason() !== undefined && observation.stopReason() !== "deadline") throw new CursorCancelledError("Agent list cancelled");
-        const agents = decided.filter((agent): agent is Agent => agent !== undefined);
-        const lines = agents.map(agentLine);
-        if (unresolved > 0) {
-          lines.push(
-            `(${unresolved} listed agent${unresolved === 1 ? "" : "s"} could not be checked ` +
-              "against the profile and stayed hidden; retry, or narrow the page with `limit`)",
-          );
-        }
-        // A filtered page is one page of Cursor's answer, not a census. Saying so
-        // matters most when it is empty: "no agents" would otherwise read as "no
-        // agent ever worked on this pull request", which neither pagination nor a
-        // hidden unresolved item supports.
-        if (prUrl !== undefined) {
-          lines.push(
-            "(" +
-              (agents.length === 0
-                ? "no agents on this page matched that pull request; "
-                : "") +
-              `filtered by prUrl=${prUrl}; this is one page of Cursor's matches, not proof ` +
-              "of what else exists" +
-              (payload.nextCursor === undefined
-                ? ""
-                : "; more pages remain -- pass the same prUrl with `cursor` to continue") +
-              ")",
-          );
-        }
-        return ok({
-          source: "GET /v1/agents",
-          text: lines.join("\n") || "(no agents in profile)",
-          structured: {
-            agents: agents.map((a) => {
-              const environment = a.env?.name?.trim();
-              return {
-                id: a.id,
-                status: a.status,
-                followUp: followUpAcceptance(a.status),
-                ...(a.name === undefined ? {} : { name: a.name }),
-                ...(a.latestRunId === undefined
-                  ? {}
-                  : { latestRunId: a.latestRunId }),
-                ...(environment ? { environment } : {}),
-              };
-            }),
-            ...(unresolved === 0 ? {} : { unresolved }),
-            ...(payload.nextCursor === undefined
-              ? {}
-              : { nextCursor: payload.nextCursor }),
-          },
-          policy,
+        const rows = Array.from(decided, (a): InventoryRow | undefined => {
+          if (!a) return undefined;
+          const identity = { id: a.id, status: a.status, followUp: followUpAcceptance(a.status) };
+          const environment = a.env?.name?.trim();
+          return { data: { ...identity, ...(a.name === undefined ? {} : { name: a.name }),
+            ...(a.latestRunId === undefined ? {} : { latestRunId: a.latestRunId }), ...(environment ? { environment } : {}) },
+            text: agentLine(a), compact: { data: { ...identity, compact: true }, text: `${a.id}  ${a.status} (compact)` } };
         });
+        const page = fitInventoryPage({
+          tool: "agents", position, identity: [args.limit, args.includeArchived, prUrl, payload.items.map(a => a.id)],
+          rows, end, next: payload.nextCursor, maxBytes: policy.maxResponseBytes,
+          render: (items, hasMore) => {
+            const lines = items.map(row => row.text);
+            if (unresolved) lines.push(`(${unresolved} listed agents could not be checked against the profile; retry, or narrow the page with limit)`);
+            if (prUrl !== undefined) {
+              lines.push("(" + (items.length === 0 ? "no agents on this page matched that pull request; " : "") +
+                `filtered by prUrl=${prUrl}; this is one page of Cursor's matches, not proof of what else exists` +
+                (hasMore ? "; more pages remain -- pass the same prUrl with \`cursor\` to continue)" : ")"));
+            }
+            return { structured: { agents: items.map(row => row.data), ...(unresolved ? { unresolved } : {}) },
+              text: lines.join("\n") || "(no agents in profile)" };
+          },
+        });
+        return ok({ source: "GET /v1/agents", policy, ...page });
       }); } catch (error) {
         if (observation.stopReason() === "deadline")
           throw new CursorTransportError(`Agent list exceeded the ${MAX_BATCH_MS}ms total deadline`);
@@ -646,6 +625,7 @@ export function registerAgentTools(
             id: z.string(),
             status: z.string(),
             terminal: z.boolean(),
+            compact: z.literal(true).optional(),
             durationMs: z.number().optional(),
           }),
         ),
@@ -659,27 +639,22 @@ export function registerAgentTools(
       cursor?: string;
     }) => {
       await scope.assert(args.agentId);
+      const position = inventoryPosition("runs", args.cursor);
       const payload = await client.get(
-        `/v1/agents/${seg(args.agentId)}/runs`,
-        RunListSchema,
-        { query: { limit: args.limit, cursor: args.cursor } },
+        `/v1/agents/${seg(args.agentId)}/runs`, RunListSchema,
+        { query: { limit: args.limit, cursor: position[0] ?? undefined } },
       );
-      return ok({
-        source: `GET /v1/agents/${args.agentId}/runs`,
-        text: payload.items.map(runLine).join("\n") || "(no runs)",
-        structured: {
-          runs: payload.items.map((r) => ({
-            id: r.id,
-            status: r.status,
-            terminal: isTerminal(r.status),
-            ...(r.durationMs === undefined ? {} : { durationMs: r.durationMs }),
-          })),
-          ...(payload.nextCursor === undefined
-            ? {}
-            : { nextCursor: payload.nextCursor }),
-        },
-        policy,
+      const rows = payload.items.map(run => {
+        const identity = { id: run.id, status: run.status, terminal: isTerminal(run.status) };
+        return { data: { ...identity, ...(run.durationMs === undefined ? {} : { durationMs: run.durationMs }) },
+          text: runLine(run), compact: { data: { ...identity, compact: true }, text: `${run.id}  ${run.status} (compact)` } };
       });
+      const page = fitInventoryPage({
+        tool: "runs", position, identity: [args.agentId, args.limit, payload.items.map(r => r.id)], rows,
+        next: payload.nextCursor, maxBytes: policy.maxResponseBytes,
+        render: items => ({ structured: { runs: items.map(r => r.data) }, text: items.map(r => r.text).join("\n") || "(no runs)" }),
+      });
+      return ok({ source: `GET /v1/agents/${args.agentId}/runs`, policy, ...page });
     },
   });
 

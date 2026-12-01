@@ -795,6 +795,7 @@ describe("the cursor_list_agents pull request filter", () => {
     expect(message).toContain(`filtered by prUrl=${PR}`);
     expect(message).toContain("not proof");
     expect(message).toContain("more pages remain");
+    expect(message).toContain('nextCursor="bc-next"');
     expect(result.structuredContent).toEqual({ agents: [], nextCursor: "bc-next" });
   });
 
@@ -2221,6 +2222,28 @@ describe("run state", () => {
         (r) => r.terminal,
       ),
     ).toEqual([false, true]);
+  });
+
+  it.each(["cursor_list_agents", "cursor_list_runs"])("paginates %s by the cursor shown in text", async name => {
+    const listingAgents = name === "cursor_list_agents";
+    const rows = Array.from({ length: 30 }, (_, i) => listingAgents
+      ? { ...createdPayload().agent, id: `bc-page-${i}` }
+      : { ...createdPayload().run, id: `run-page-${i}` });
+    fetchImpl.mockImplementation(async () => json({ items: rows }));
+    const client = await connect(fetchImpl, { ...policy(["read:*"]), maxResponseBytes: 1024 });
+    let cursor: string | undefined;
+    const seen: string[] = [];
+    for (let i = 0; i <= rows.length; i++) {
+      const result = await client.callTool({ name, arguments: { ...(!listingAgents && { agentId: "bc-1" }), cursor } });
+      expect(result.isError).toBeFalsy();
+      const page = text(result);
+      seen.push(...Array.from(page.matchAll(/(?:bc|run)-page-\d+/g), m => m[0]));
+      const encoded = /^nextCursor=(.+)$/m.exec(page)?.[1];
+      cursor = encoded ? JSON.parse(encoded) as string : undefined;
+      if (!cursor) break;
+    }
+    expect(seen).toEqual(rows.map(row => row.id));
+    await client.close();
   });
 
   it("reports an unknown future status as non-terminal rather than failing", async () => {

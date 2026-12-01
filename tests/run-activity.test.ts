@@ -137,8 +137,80 @@ describe("cursor_tail_run", () => {
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({ done: true, status: "CANCELLED", terminal: true, statusVerified: true });
       expect(result.structuredContent).not.toHaveProperty("text");
+      expect(result.structuredContent).toHaveProperty("excerpt", expect.stringContaining("CURSOR_UNTRUSTED"));
       expect(JSON.stringify(result.content)).toContain("CURSOR_UNTRUSTED");
       expect(JSON.stringify(result.content)).not.toContain("Pass lastEventId back to continue");
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("advances past complete groups with a long escaped cursor at 1 KiB", async () => {
+    const ids = Array.from({ length: 12 }, (_, n) => '"'.repeat(165) + n);
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/stream")) {
+        const last = new Headers(init?.headers).get("Last-Event-ID");
+        const remaining = last ? ids.slice(ids.indexOf(last) + 1) : ids;
+        return stream(remaining.map(id => frame(id, "assistant", "x".repeat(72))).join("") + frame("end", "done", "{}"));
+      }
+      return json(String(url).endsWith("/runs/run-1") ? run : agent);
+    };
+    const { client, server } = await connect(fetchImpl);
+    try {
+      let lastEventId: string | undefined;
+      let done = false;
+      for (let n = 0; n <= ids.length && !done; n++) {
+        const result = await client.callTool({ name: "cursor_tail_run", arguments: { agentId: "bc-1", runId: "run-1", lastEventId } });
+        const data = result.structuredContent as { done: boolean; lastEventId: string; excerpt: string };
+        expect(data.lastEventId).toBeTruthy();
+        expect(data.lastEventId).not.toBe(lastEventId);
+        expect(data.excerpt).not.toContain("[truncated: showing");
+        done = data.done;
+        lastEventId = data.lastEventId;
+      }
+      expect(done).toBe(true);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("delivers a 24 KiB plain-text event without replay", async () => {
+    const text = "x".repeat(24 * 1024);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(stream(frame("1", "assistant", text) + frame("2", "done", "{}")))
+      .mockResolvedValueOnce(json(run));
+    const { client, server } = await connect(fetchImpl, { ...policy, maxResponseBytes: 32768 });
+    try {
+      const result = await client.callTool({ name: "cursor_tail_run", arguments: { agentId: "bc-1", runId: "run-1" } });
+      expect(result.structuredContent).toMatchObject({ done: true, truncated: false, lastEventId: "2",
+        excerpt: expect.stringContaining(text) });
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("advances through quote-heavy activity from a text-only cursor", async () => {
+    const events = Array.from({ length: 160 }, (_, i) => frame(String(i + 1), "assistant",
+      JSON.stringify({ message: `row-${i + 1}:` + '"'.repeat(160) })));
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/stream")) {
+        const last = Number(new Headers(init?.headers).get("Last-Event-ID") ?? 0);
+        return stream(events.slice(last).join("") + frame("161", "done", "{}"));
+      }
+      return json(String(url).endsWith("/runs/run-1") ? run : agent);
+    };
+    const { client, server } = await connect(fetchImpl, { ...policy, maxResponseBytes: 32768 });
+    try {
+      let cursor = "0";
+      let complete = false;
+      for (let page = 0; page < 10 && !complete; page++) {
+        const result = await client.callTool({ name: "cursor_tail_run",
+          arguments: { agentId: "bc-1", runId: "run-1", lastEventId: cursor } });
+        expect(result.isError).toBeFalsy();
+        const body = (result.content as { text: string }[])[0]!.text;
+        const next = JSON.parse(/^lastEventId=(.+)$/m.exec(body)![1]!) as string;
+        expect(Number(next)).toBeGreaterThan(Number(cursor));
+        const data = result.structuredContent as { lastEventId: string; excerpt: string; done: boolean };
+        expect(data.lastEventId).toBe(next);
+        expect(data.excerpt).not.toContain("[truncated: showing");
+        complete = data.done;
+        cursor = next;
+      }
+      expect(complete).toBe(true);
     } finally { await client.close(); await server.close(); }
   });
 
