@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { seg, type CursorClient } from "./client.js";
 import type { Profile } from "./config.js";
-import { EnvironmentSchema, type Environment } from "./environment-api.js";
+import { environmentRepositoryVisibility, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { isTerminalBuild } from "./environment-operations.js";
 import { CursorApiError, PolicyError } from "./errors.js";
 import { assertEnvironmentIdentity, assertEnvironmentReposAllowed } from "./policy.js";
@@ -105,6 +105,7 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
   const scope = requestScope(Math.min(call.waitMs ?? 45_000, 45_000));
   const limit = call.monitorAttempts ?? 1;
   let attempts = 0;
+  const visible = environmentRepositoryVisibility(profile, environment);
   let build: ReturnType<typeof publicBuildView> | undefined;
   let reason = "The accepted Build has no exact readback yet.";
   let stale = false;
@@ -119,7 +120,7 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
             reason = "The exact read returned a different identity. Reconcile the accepted Build.";
             break;
           }
-          build = publicBuildView(row, environment, profile);
+          build = publicBuildView(row, environment, visible);
           stale = call.previousStatus !== undefined && isTerminalBuild(call.previousStatus) && call.previousStatus !== build.status;
           reason = stale ? "The exact read conflicts with the previous terminal status." : `Exact Build read returned ${build.status}.`;
           if (stale || build.terminal || !build.isDraft || (build.source !== undefined && build.source !== "API")) break;

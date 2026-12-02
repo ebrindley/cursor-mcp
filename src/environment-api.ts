@@ -3,7 +3,7 @@ import type { CursorClient } from "./client.js";
 import { seg } from "./client.js";
 import type { Profile } from "./config.js";
 import { PolicyError } from "./errors.js";
-import { assertEnvironmentIdentity, assertEnvironmentReposAllowed, assertAgentReposAllowed, resolveEnvironmentBinding } from "./policy.js";
+import { allowsAnyRepo, repoKey, assertEnvironmentIdentity, assertEnvironmentReposAllowed, assertAgentReposAllowed, resolveEnvironmentBinding } from "./policy.js";
 import { normalizeEnvironmentConfiguration } from "./cursor-cli-environments.js";
 
 export const EnvironmentSchema = z.object({
@@ -36,18 +36,48 @@ export const EnvironmentHistorySchema = z.object({
   nextCursor: z.string().min(1).optional(),
 });
 
-export function assertEnvironmentRead(profile: Profile | undefined, environment: Environment): void {
+function readBinding(profile: Profile | undefined, environment: Environment) {
   const pinned = profile?.environments?.find(e => typeof e !== "string" && e.publicId === environment.id);
   const name = typeof pinned === "object" ? pinned.name : environment.name;
   if (name === undefined) {
     if (profile?.environmentAccess !== "account") throw new PolicyError("unnamed environment is not in the active profile");
-    assertAgentReposAllowed(profile, environment.repos.map(r => r.url));
-    return;
+    return undefined;
   }
   const binding = assertEnvironmentIdentity(profile, name, environment.id);
   if (binding.scope !== undefined && binding.scope !== environment.owner)
     throw new PolicyError("environment ownership does not match the active profile");
-  assertEnvironmentReposAllowed(profile, name, environment.repos.map(r => r.url));
+  return binding;
+}
+
+export function assertEnvironmentRead(profile: Profile | undefined, environment: Environment): void {
+  const binding = readBinding(profile, environment);
+  const repos = environment.repos.map(r => r.url);
+  if (binding) assertEnvironmentReposAllowed(profile, binding.name, repos);
+  else assertAgentReposAllowed(profile, repos);
+}
+
+/** Use one effective policy for every historical repository in this response. */
+export function environmentRepositoryVisibility(profile: Profile | undefined, environment: Environment): (url: string) => boolean {
+  const binding = readBinding(profile, environment);
+  const repos = binding?.repos ?? profile?.repos ?? [];
+  const wildcard = allowsAnyRepo(repos);
+  let allowed: Set<string>;
+  try {
+    allowed = new Set(wildcard ? [] : repos.map(repoKey));
+  } catch (error) {
+    if (!(error instanceof PolicyError)) throw error;
+    // Preserve the existing decision for partially malformed legacy profile lists.
+    return url => canReadEnvironmentRepository(profile, environment, url);
+  }
+  return url => {
+    try {
+      const key = repoKey(url);
+      return wildcard || allowed.has(key);
+    } catch (error) {
+      if (error instanceof PolicyError) return false;
+      throw error;
+    }
+  };
 }
 
 /** Historical builds may mention repositories the current profile cannot read. */

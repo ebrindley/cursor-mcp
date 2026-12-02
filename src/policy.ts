@@ -201,7 +201,7 @@ function resolveEntry(
   // canonicalizable repository is inside the profile, so a binding's own list
   // stands as written and a binding without one inherits the wildcard.
   const wildcard = allowsAnyRepo(profile.repos);
-  const profileKeys = canonicalizableKeys(profile.repos);
+  const profileKeys = new Set(canonicalizableKeys(profile.repos));
   return {
     name: entry.name,
     publicId: entry.publicId,
@@ -209,7 +209,7 @@ function resolveEntry(
     repos: (entry.repos ?? profile.repos).filter((repo) => {
       if (repo === REPO_WILDCARD) return wildcard;
       try {
-        return wildcard || profileKeys.includes(repoKey(repo));
+        return wildcard || profileKeys.has(repoKey(repo));
       } catch {
         return false;
       }

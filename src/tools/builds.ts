@@ -5,7 +5,7 @@ import { CursorCancelledError, seg, type CursorClient } from "../client.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { within, sleep, WaitStoppedError } from "../wait.js";
 import { activeProfile, type Policy } from "../config.js";
-import { resolveEnvironmentTarget } from "../environment-api.js";
+import { environmentRepositoryVisibility, resolveEnvironmentTarget } from "../environment-api.js";
 import { PolicyError, CursorTransportError } from "../errors.js";
 import { isTerminalBuild } from "../environment-operations.js";
 import { defineTool } from "./register.js";
@@ -74,7 +74,8 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       const environment = await target(args);
       const [upstream, offset, expectedPage] = readBuildCursor(args.cursor);
       const page = await client.get(`/v1/environments/${seg(environment.id)}/builds`, BuildPageSchema, { query: { cursor: upstream ?? undefined } });
-      const builds = page.items.map(b => publicBuildView(b, environment, profile)).filter(b => !args.statuses?.length || args.statuses.includes(b.status));
+      const visible = environmentRepositoryVisibility(profile, environment);
+      const builds = page.items.map(b => publicBuildView(b, environment, visible)).filter(b => !args.statuses?.length || args.statuses.includes(b.status));
       const fingerprint = createHash("sha256").update(JSON.stringify([
         environment.id, builds.map(row => row.buildId),
       ])).digest("base64url");
@@ -135,6 +136,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       const signal = observation.signal;
       try { return await withWaitScope(observation, async () => {
         const environment = await within(observation, () => target(args));
+        const visible = environmentRepositoryVisibility(profile, environment);
         let attempts = 0;
         let build: ReturnType<typeof publicBuildView> | undefined;
         for (; attempts < args.monitorAttempts;) {
@@ -149,7 +151,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
             throw error;
           }
           if (row.id !== args.buildId) throw new PolicyError("Build response identifies a different Build");
-          build = publicBuildView(row, environment, profile); attempts++;
+          build = publicBuildView(row, environment, visible); attempts++;
           if (build.terminal || (args.previousStatus && isTerminalBuild(args.previousStatus)) || attempts >= args.monitorAttempts) break;
           try { await sleep(observation, args.monitorIntervalSeconds * 1000); }
           catch (error) { if (!(error instanceof WaitStoppedError) || error.reason !== "deadline") throw error; break; }

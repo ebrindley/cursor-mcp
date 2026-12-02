@@ -176,6 +176,23 @@ describe("public Build reads", () => {
     expect(JSON.stringify(result)).not.toContain(hidden);
   });
 
+  it("uses the stable environment grant for historical refs and commits after a rename", async () => {
+    const historical = "https://github.com/acme/previous";
+    const hidden = "https://github.com/acme/other";
+    const config: Policy = { ...policy, profiles: { p: { ...policy.profiles.p!, environmentAccess: "account",
+      repos: ["*"], environments: [{ name: "alpha", publicId: environment.id, scope: "personal", repos: ["acme/app", "acme/previous"] }] } } };
+    const repoUrls = [historical, hidden];
+    const { result } = await invoke("cursor_get_build", { environmentPublicId: environment.id, buildId: build.id }, {
+      "/v1/environments/env-alpha": { ...environment, name: "renamed" },
+      "/v1/environments/env-alpha/builds/bld-1": { ...build, requestedRefs: repoUrls.map(repoUrl => ({ repoUrl, ref: "main" })),
+        repoCommits: repoUrls.map(repoUrl => ({ repoUrl, commitSha: "abc" })) },
+    }, config);
+    expect(result.structuredContent).toMatchObject({ build: {
+      requestedRefs: [{ repoUrl: historical, ref: "main" }], repoCommits: [{ repoUrl: historical, commitSha: "abc" }],
+    } });
+    expect(JSON.stringify(result)).not.toContain(hidden);
+  });
+
   it("reports a terminal-status regression as stale", async () => {
     const { result } = await invoke("cursor_get_build", { environment: "alpha", buildId: "bld-1", previousStatus: "SUCCEEDED" }, {
       ...base, "/v1/environments/env-alpha/builds/bld-1": { ...build, status: "IN_PROGRESS" },

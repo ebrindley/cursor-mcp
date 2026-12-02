@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { Profile } from "./config.js";
-import { canReadEnvironmentRepository, type Environment } from "./environment-api.js";
+import type { Environment } from "./environment-api.js";
 import { PolicyError } from "./errors.js";
 import { buildOutcome, isTerminalBuild } from "./environment-operations.js";
 
@@ -23,12 +22,12 @@ export const ActiveBuildSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("universal_image") }),
 ]);
 
-export function publicBuildView(build: z.infer<typeof BuildSchema>, environment: Environment, profile: Profile | undefined) {
+export function publicBuildView(build: z.infer<typeof BuildSchema>, environment: Environment, canReadRepo: (url: string) => boolean) {
   const id = environment.id;
   if (build.environmentId !== id) throw new PolicyError("Build belongs to a different environment");
   const createdAtMs = Date.parse(build.createdAt);
   const completedAtMs = build.completedAt ? Date.parse(build.completedAt) : NaN;
-  const visible = (entry: { repoUrl: string }) => canReadEnvironmentRepository(profile, environment, entry.repoUrl);
+  const visible = (entry: { repoUrl: string }) => canReadRepo(entry.repoUrl);
   const requestedRefs = build.requestedRefs?.filter(visible);
   const repoCommits = build.repoCommits?.filter(visible);
   return { buildId: build.id, environmentPublicId: id, environmentPublicIdSource: "row",
