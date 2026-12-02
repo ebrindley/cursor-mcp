@@ -23,6 +23,11 @@ the cloud run.
 The response includes `eventsRead`, `bytesRead`, `done`, `truncated`, `stopReason`,
 `lastEventId` when usable, `replayRequired`, and `statusVerified`. `status` and
 `terminal` are present only when REST readback verifies the requested run identity.
+When no complete new event group fits, `pagingBlocked: true` and `nextStep` explain why
+the same request cannot advance. The starting position is preserved. Terminal runs
+can use `cursor_export_run` when that tool is registered; other callers can inspect
+the run in Cursor.
+
 Use `cursor_get_run` for the final reply and branch/PR details. Stream `done` means
 only that the stream ended; it never proves success.
 

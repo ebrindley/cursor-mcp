@@ -35,6 +35,12 @@ describe("bounded stream consumer", () => {
     expect(result).toMatchObject({ eventsRead: 200, lastEventId: "1", truncated: true, stopReason: "event-limit" });
   });
 
+  it("acknowledges a complete 200-event group when the next parsed event starts a different group", async () => {
+    const data = frame("2").repeat(200) + frame("3");
+    const result = await consumeRunStream(stream(data), new AbortController().signal, 100_000, "1");
+    expect(result).toMatchObject({ eventsRead: 200, lastEventId: "2", stopReason: "event-limit", truncated: true });
+  });
+
   it("caps a huge partial line and a huge output event", async () => {
     const partial = await consumeRunStream(stream("data: " + "x".repeat(MAX_STREAM_BYTES + 10)), new AbortController().signal, 256);
     expect(partial).toMatchObject({ bytesRead: MAX_STREAM_BYTES, truncated: true, stopReason: "byte-limit" });
@@ -116,10 +122,10 @@ describe("stream transport", () => {
   });
 });
 
-async function connect(fetchImpl: typeof fetch, p = policy) {
+async function connect(fetchImpl: typeof fetch, p = policy, exportAvailable = false) {
   const server = new McpServer({ name: "test", version: "1" });
   const cursor = new CursorClient({ apiKey: "dummy", fetchImpl, sleepImpl: async () => {} });
-  registerRunActivityTool(server, cursor, p, new AgentScope(cursor, activeProfile(p)));
+  registerRunActivityTool(server, cursor, p, new AgentScope(cursor, activeProfile(p)), exportAvailable);
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(a), server.connect(b)]);
@@ -211,6 +217,29 @@ describe("cursor_tail_run", () => {
         cursor = next;
       }
       expect(complete).toBe(true);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it.each([
+    { start: undefined, exportAvailable: false, status: "FINISHED", offersExport: false },
+    { start: "previous", exportAvailable: true, status: "RUNNING", offersExport: false },
+    { start: "previous", exportAvailable: true, status: "FINISHED", offersExport: true },
+  ])("reports an unpageable first JSON group without skipping it", async test => {
+    const data = JSON.stringify({ items: Array.from({ length: 6500 }, () => "x") });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(stream(frame("next", "assistant", data) + frame("done", "done", "{}")))
+      .mockResolvedValueOnce(json({ ...run, status: test.status }));
+    const { client, server } = await connect(fetchImpl, { ...policy, maxResponseBytes: 32768 }, test.exportAvailable);
+    try {
+      const result = await client.callTool({ name: "cursor_tail_run", arguments:
+        { agentId: "bc-1", runId: "run-1", lastEventId: test.start } });
+      const d = result.structuredContent as { lastEventId?: string; nextStep: string };
+      expect(result.isError).toBeFalsy();
+      expect(d).toMatchObject({ pagingBlocked: true, truncated: true, done: false });
+      expect(d.lastEventId).toBe(test.start);
+      expect(d.nextStep).toContain("cannot advance");
+      expect(d.nextStep.includes("cursor_export_run")).toBe(test.offersExport);
+      expect((result.content as { text: string }[])[0]!.text).toContain(d.nextStep);
     } finally { await client.close(); await server.close(); }
   });
 

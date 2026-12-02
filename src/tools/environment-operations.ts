@@ -230,14 +230,14 @@ const MonitorArgs = {
     .min(1)
     .max(MAX_MONITOR_ATTEMPTS)
     .optional()
-    .describe("List readbacks the delegate may make while the Build is IN_PROGRESS."),
+    .describe("Opt into at most this many exact Build reads after submission. The default returns the receipt immediately."),
   monitorIntervalSeconds: z
     .number()
     .int()
     .min(1)
     .max(300)
     .optional()
-    .describe("Seconds the delegate waits between readbacks."),
+    .describe("Seconds between requested exact Build reads."),
   previousStatus: z
     .string()
     .min(1)
@@ -910,12 +910,12 @@ export function registerEnvironmentOperationTools(
           .enum(["draft", "manual"])
           .optional()
           .describe(
-            "draft (default) is the supported agent-requested Build. manual is a host-wide Build and returns TRIGGER_BUILD.",
+            "draft (default) submits a draft with the API key. manual returns TRIGGER_BUILD owner guidance.",
           ),
         confirm: ConfirmArg,
         ...MonitorArgs,
         resume: ResumeArg,
-        waitMs: WaitArg.describe("Exact Build observation budget in milliseconds, up to 45000. Zero returns just the receipt. A legacy resume waits on the existing run."),
+        waitMs: WaitArg.describe("A positive value requests exact Build readback for up to 45000 ms. Zero suppresses readback even when monitorAttempts is set. A legacy resume waits on its existing run."),
       },
       outputSchema: {
         ...RESULT_OUT,

@@ -130,7 +130,7 @@ export const DelegatedBuildRowSchema = z.looseObject({
   ),
   userFacingSnapshotId: z.string().nullish(),
   createdAtMs: z.number().optional(),
-  completedAtMs: z.number().optional(),
+  completedAtMs: z.preprocess(value => value === null ? undefined : value, z.number().optional()),
   isDraft: z.boolean().optional(),
 });
 

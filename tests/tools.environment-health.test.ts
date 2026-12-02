@@ -418,28 +418,53 @@ describe("cursor_refresh_environment_toolchain", () => {
     expect(result.nextSteps).toEqual(nextSteps);
     expect(result.refresh).toMatchObject({ nextSteps });
   }
-  it("submits one REST draft for confirmed drift and retains the freshness assessment", async () => {
+  it("returns an accepted refresh receipt without exact readback by default", async () => {
     const { api, result } = await refresh();
+    expect(api.writes()).toEqual(write);
+    expect(api.calls.at(-1)?.route).toBe(`POST ${buildPath}`);
+    expect(result.structured).toMatchObject({ status: "ADOPTED", state: "STALE_TOOLCHAIN", trigger: {
+      buildId: draftRow.id, requestedDraft: true, draftVerification: "unverified",
+    }, monitor: { status: "NOT_REQUESTED" } });
+    expect(result.structured).not.toHaveProperty("refreshBuild");
+  });
+
+  it("submits one REST draft for confirmed drift and retains the monitored freshness assessment", async () => {
+    const { api, result } = await refresh({}, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
     expect(result.isError).toBe(false);
     expect(result.structured).toMatchObject({ status: "ADOPTED", authority: "api-key", state: "STALE_TOOLCHAIN",
       trigger: { buildId: draftRow.id, isDraft: true }, refresh: { dispatched: true, priorActiveBuild: "unverified" },
+      evidence: { assessment: "caller-supplied", receipt: "api-key", buildReadback: "api-key" },
       refreshBuild: { buildId: draftRow.id }, activeBuild: { readable: false } });
     expectReadbackSteps(result.structured, "cursor_get_build");
   });
 
   it("returns the accepted id when the draft flag is not yet visible", async () => {
-    const { api, result } = await refresh({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) });
+    const { api, result } = await refresh({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) }, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
     expect(result.structured).toMatchObject({ status: "DRAFT_STATUS_UNVERIFIED",
       trigger: { status: "ADOPTED", buildId: draftRow.id }, refresh: { dispatched: true } });
     expectReadbackSteps(result.structured, "cursor_get_build");
   });
 
+  it("distinguishes a non-draft refresh and gives a write-only caller scoped recovery", async () => {
+    const api = draftApi({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, draft: false } });
+    const config = policy(["cursor_refresh_environment_toolchain"]);
+    const result = await invoke(config, idleRunner(), "cursor_refresh_environment_toolchain", {
+      environment: ENV_NAME, ...DRIFTED_ARGS, confirm: true, monitorAttempts: 1,
+    }, api.client);
+    expect(api.writes()).toEqual(write);
+    expect(result.structured).toMatchObject({ status: "DRAFT_STATUS_CONTRADICTED",
+      trigger: { buildId: draftRow.id, isDraft: false }, activeBuild: { readable: false } });
+    expect(JSON.stringify(result.structured)).not.toMatch(/cursor_(get_build|get_active_build|list_builds)/);
+    expect(result.text).toContain("authorized operator to read the active boot selection");
+  });
+
   it("reports unknown acceptance after a lost receipt without a second write", async () => {
     const { api, result } = await refresh({ [`POST ${buildPath}`]: new Error("connection lost") });
     expect(api.writes()).toEqual(write);
     expect(result.structured).toMatchObject({ status: "NOT_ACCEPTED_UNKNOWN", refresh: { dispatched: null } });
+    expect(result.structured.evidence).toEqual({ assessment: "caller-supplied" });
     expect(result.text).toContain("cursor_list_builds");
     expectReadbackSteps(result.structured, "cursor_list_builds");
   });
@@ -466,6 +491,7 @@ describe("cursor_refresh_environment_toolchain", () => {
     const args = { environment: ENV_NAME, ...DRIFTED_ARGS, resume: { agentId: "bc-1", runId: "run-1" } };
     const result = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", args, api.client);
     expect(result.structured.trigger).toMatchObject({ buildId: "bld-refresh" });
+    expect(result.structured.evidence).toEqual({ assessment: "caller-supplied", triggerReport: "delegated-untrusted" });
     const stale = await invoke(WRITE, runner, "cursor_refresh_environment_toolchain", { ...args, confirm: true }, api.client);
     expect(stale.isError).toBe(true);
     expect(stale.text).toContain("cursor_list_builds");

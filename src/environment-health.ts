@@ -36,7 +36,6 @@
 
 import {
   CONFIG_CHANGE_TRIGGER,
-  DELEGATED_TRUST,
   buildOutcome,
   isTerminalBuild,
   type BuildOutcome,
@@ -112,7 +111,7 @@ export interface BuildHealthReport {
   /** Boot selection supplied separately from Build history. */
   activeBuild: ActiveBuildRef;
   activeBuildReason: string;
-  trust: typeof DELEGATED_TRUST;
+  trust: "caller-supplied";
 }
 
 /**
@@ -187,7 +186,7 @@ export function assessBuildHealth(args: {
     activeBuildReason: activeBuild.readable
       ? "Boot selection from the supplied cursor_get_active_build readback."
       : "No active Build readback was supplied. Read boot selection with cursor_get_active_build.",
-    trust: DELEGATED_TRUST,
+    trust: "caller-supplied",
   };
 
   if (terminal !== undefined) {
@@ -459,7 +458,7 @@ export interface ToolchainFreshness {
   driftedNames: string[];
   unreportedNames: string[];
   reason: string;
-  trust: typeof DELEGATED_TRUST;
+  trust: "caller-supplied";
 }
 
 /**
@@ -524,7 +523,7 @@ export function assessToolchainFreshness(args: {
     driftedNames,
     unreportedNames,
     reason: toolchainReason(drift, driftedNames, unreportedNames),
-    trust: DELEGATED_TRUST,
+    trust: "caller-supplied",
   };
 }
 
@@ -681,7 +680,7 @@ export interface FreshnessAssessment {
   activeBuildReason: string;
   reason: string;
   nextSteps: string[];
-  trust: typeof DELEGATED_TRUST;
+  trust: "caller-supplied";
 }
 
 /**
@@ -780,7 +779,7 @@ export function assessEnvironmentFreshness(args: {
     activeBuildReason: build.activeBuildReason,
     reason: stateReason(state, build, source, toolchain),
     nextSteps: stateNextSteps(state, build, source, toolchain),
-    trust: DELEGATED_TRUST,
+    trust: "caller-supplied",
   };
 }
 

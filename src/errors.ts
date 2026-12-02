@@ -64,6 +64,14 @@ export class CursorContractError extends Error {
   }
 }
 
+/** A bounded read exceeded the HTTP client's response-body limit. */
+export class CursorResponseTooLargeError extends CursorContractError {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "CursorResponseTooLargeError";
+  }
+}
+
 /** The operator's policy refused this call. Message names what to change. */
 export class PolicyError extends Error {
   constructor(message: string) {

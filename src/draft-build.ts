@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { seg, type CursorClient } from "./client.js";
-import type { Profile } from "./config.js";
-import { environmentRepositoryVisibility, EnvironmentSchema, type Environment } from "./environment-api.js";
+import { isToolAllowed, type Profile } from "./config.js";
+import { environmentRepositoryVisibility, readEnvironment, type Environment } from "./environment-api.js";
 import { isTerminalBuild } from "./environment-operations.js";
-import { CursorApiError, PolicyError } from "./errors.js";
+import { CursorApiError, CursorResponseTooLargeError, PolicyError } from "./errors.js";
 import { assertEnvironmentIdentity, assertEnvironmentReposAllowed } from "./policy.js";
 import { BuildPageSchema, BuildSchema, publicBuildView } from "./public-build.js";
 import { independently, requestScope, withWaitScope } from "./request-context.js";
@@ -11,8 +11,24 @@ import { AgentListSchema, AgentSchema, RunListSchema, RunSchema, isTerminal, typ
 import { sleep } from "./wait.js";
 
 const Receipt = z.object({ id: z.string().min(1).max(200), environmentId: z.string().min(1) });
-const RECONCILE = "Use cursor_list_builds to reconcile the environment. A new list row alone cannot identify this request. Do not trigger another Build.";
-const MONITOR = "Use cursor_get_build with the same environmentPublicId and buildId. Do not trigger another Build.";
+function recoveryReads(profile: Profile | undefined) {
+  const listAllowed = isToolAllowed(profile, "cursor_list_builds", true);
+  const history = listAllowed
+    ? "Use cursor_list_builds to reconcile the environment."
+    : "Ask an authorized operator to read this environment's Build history.";
+  const exact = isToolAllowed(profile, "cursor_get_build", true)
+    ? "Use cursor_get_build with the same environmentPublicId and buildId. Set monitorAttempts to 2 or more to wait for visibility."
+    : listAllowed ? "Use cursor_list_builds and match the exact buildId in this environment."
+    : "Ask an authorized operator to read the exact buildId in this environment.";
+  const active = isToolAllowed(profile, "cursor_get_active_build", true)
+    ? "Use cursor_get_active_build for the same environment to check new-agent boot selection."
+    : "Ask an authorized operator to read the active boot selection for this environment.";
+  return {
+    reconcile: history + " A new list row alone cannot identify this request. Do not trigger another Build.",
+    monitor: exact + " Do not trigger another Build.",
+    active,
+  };
+}
 
 export interface DraftBuildCall {
   environment: string;
@@ -65,15 +81,41 @@ async function permitsDraft(client: CursorClient, summary: Agent, environment: s
   return run ? run.agentId === agent.id && isTerminal(run.status) : latest.nextCursor === undefined;
 }
 
-async function baseline(client: CursorClient, path: string, environmentId: string, name: string) {
-  const recent = await client.get(path, BuildPageSchema, { query: { limit: 100 } });
+async function recentBuildIds(client: CursorClient, path: string, environmentId: string) {
   const ids = new Set<string>();
-  for (const row of recent.items) {
-    if (row.environmentId !== environmentId || !isTerminalBuild(row.status)) {
-      throw new PolicyError("The Build history contains an unverified or nonterminal Build. No Build was requested.");
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  let limit = 100;
+  let paginating = false;
+  for (;;) {
+    let page: z.infer<typeof BuildPageSchema>;
+    try {
+      page = await client.get(path, BuildPageSchema, { query: { limit, cursor } });
+    } catch (error) {
+      if (!(error instanceof CursorResponseTooLargeError) || error.status !== 200 || limit === 1) throw error;
+      // Smaller pages must cover the same window before the write can proceed.
+      limit = Math.max(1, Math.floor(limit / 2));
+      paginating = true;
+      continue;
     }
-    ids.add(row.id);
+    if (page.items.length > limit) throw new PolicyError("Build history exceeded the requested page size. No Build was requested.");
+    for (const row of page.items) {
+      if (row.environmentId !== environmentId || !isTerminalBuild(row.status)) {
+        throw new PolicyError("The Build history contains an unverified or nonterminal Build. No Build was requested.");
+      }
+      if (ids.has(row.id)) throw new PolicyError("Build history changed during preflight. No Build was requested.");
+      ids.add(row.id);
+    }
+    if (!paginating || ids.size === 100 || page.nextCursor === undefined) return ids;
+    cursor = page.nextCursor;
+    if (cursors.has(cursor) || cursors.size >= 99) throw new PolicyError("Could not complete the recent Build history. No Build was requested.");
+    cursors.add(cursor);
+    limit = Math.min(limit, 100 - ids.size);
   }
+}
+
+async function baseline(client: CursorClient, path: string, environmentId: string, name: string) {
+  const ids = await recentBuildIds(client, path, environmentId);
   // These account-wide reads answer only a yes/no question. Upstream detail
   // errors can contain private identifiers of unrelated agents.
   let clear = true;
@@ -102,15 +144,21 @@ async function baseline(client: CursorClient, path: string, environmentId: strin
 }
 
 async function observe(client: CursorClient, profile: Profile | undefined, environment: Environment, buildId: string, call: DraftBuildCall) {
+  const requested = call.waitMs !== 0 && (call.waitMs !== undefined || call.monitorAttempts !== undefined ||
+    call.monitorIntervalSeconds !== undefined || call.previousStatus !== undefined);
+  if (!requested) {
+    return { build: undefined, monitor: { status: "NOT_REQUESTED", buildId, environmentPublicId: environment.id,
+      attempts: 0, reason: "The receipt is available. Exact Build readback was not requested." } };
+  }
   const scope = requestScope(Math.min(call.waitMs ?? 45_000, 45_000));
   const limit = call.monitorAttempts ?? 1;
   let attempts = 0;
-  const visible = environmentRepositoryVisibility(profile, environment);
   let build: ReturnType<typeof publicBuildView> | undefined;
   let reason = "The accepted Build has no exact readback yet.";
   let stale = false;
   try {
     await withWaitScope(scope, async () => {
+      const visible = environmentRepositoryVisibility(profile, environment);
       while (attempts < limit && !scope.stopReason()) {
         attempts++;
         try {
@@ -150,9 +198,9 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
   const path = `/v1/environments/${seg(call.environmentPublicId)}/builds`;
   const submitted = await withWaitScope(scope, async () => {
     const binding = assertEnvironmentIdentity(profile, call.environment, call.environmentPublicId);
-    const environment = await client.get(`/v1/environments/${seg(call.environmentPublicId)}`, EnvironmentSchema)
+    const environment = await readEnvironment(client, profile, call.environmentPublicId)
       .catch(preflightFailure);
-    if (environment.id !== call.environmentPublicId || environment.name !== binding.name ||
+    if (environment.name !== binding.name ||
         (binding.scope !== undefined && binding.scope !== environment.owner)) {
       throw new PolicyError("The requested environment identity and ownership could not be verified.");
     }
@@ -174,25 +222,31 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
   const { environment, ids, receipt } = submitted;
   const target = { environmentPublicId: environment.id,
     ...(environment.versionId ? { environmentVersionPublicId: environment.versionId } : {}) };
+  const reads = recoveryReads(profile);
   const common = { authority: "api-key", environment: target, evidence: { trust: "api-key" },
-    activeBuild: { readable: false, reason: "This call did not read active state. Use cursor_get_active_build for new-agent boot selection." } };
+    activeBuild: { readable: false, reason: "This call did not read active state. " + reads.active } };
   const base = { trust: "api-key", requestedDraft: true };
   if (!receipt || receipt.environmentId !== environment.id || ids.has(receipt.id)) {
     const reason = "The draft request did not return a new Build id bound to the requested environment. Its outcome is unknown.";
     return { status: "NOT_ACCEPTED_UNKNOWN", trigger: { ...base, status: "NOT_ACCEPTED_UNKNOWN",
-      source: "none", dispatched: null, reason, nextSteps: [RECONCILE] }, ...common, text: `${reason} ${RECONCILE}` };
+      source: "none", dispatched: null, reason, nextSteps: [reads.reconcile] }, ...common, text: `${reason} ${reads.reconcile}` };
   }
   const { build, monitor } = await observe(client, profile, environment, receipt.id, call);
   const sourceVerification = build?.source === undefined ? "unverified" : build.source === "API" ? "verified" : "mismatch";
-  const status = sourceVerification === "mismatch" ? "READBACK_MISMATCH"
-    : build?.isDraft === false ? "DRAFT_STATUS_UNVERIFIED" : "ADOPTED";
+  const draftVerification = !build ? "unverified" : build.isDraft ? "verified" : "mismatch";
+  const status = draftVerification === "mismatch" ? "DRAFT_STATUS_CONTRADICTED"
+    : sourceVerification === "mismatch" ? "READBACK_MISMATCH" : "ADOPTED";
   let reason = "Cursor accepted the draft request and returned this exact Build id.";
   if (sourceVerification === "mismatch") reason += " The exact row's source conflicts with the API submission.";
   if (sourceVerification === "unverified") reason += " The API source has not been independently observed.";
-  if (build?.isDraft === false) reason += " The exact row conflicts with the requested draft setting.";
+  const nextSteps = [reads.monitor];
+  if (draftVerification === "mismatch") {
+    reason += " The exact row reports draft:false. A successful non-draft Build can change what new agents boot from.";
+    nextSteps.push(reads.active);
+  }
   return { status, trigger: { buildId: receipt.id, ...base, status, dispatched: true,
-    source: "trigger-result", sourceVerification, ...(build ? { isDraft: build.isDraft } : {}), reason, nextSteps: [MONITOR] },
-    ...common, monitor, ...(build ? { build } : {}), text: `${status}  build=${receipt.id}\n${reason} ${monitor.reason} ${MONITOR}` };
+    source: "trigger-result", sourceVerification, draftVerification, ...(build ? { isDraft: build.isDraft } : {}), reason, nextSteps },
+    ...common, monitor, ...(build ? { build } : {}), text: `${status}  build=${receipt.id}\n${reason} ${monitor.reason} ${nextSteps.join(" ")}` };
 }
 
 function preflightFailure(error: unknown): never {

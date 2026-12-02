@@ -142,10 +142,14 @@ most one Build. Every one of these stops it before a VM exists:
 Refresh uses the same direct REST draft submission as `cursor_trigger_build`.
 It checks target identity, repository scope, recent Builds, the in-progress
 Build queue, and active runs on agents visible to the API key,
-then sends one draft POST. If Cursor returns an exact id but its readback is
-delayed, the response preserves that id and reports unverified draft status.
-Use `cursor_get_build` to continue reading. An unknown submission outcome
-requires reconciliation with `cursor_list_builds`. After submission,
+then sends one draft POST. The refresh returns the accepted id immediately by
+default. `ADOPTED` confirms the receipt. Check `trigger.draftVerification` for
+the draft flag. If explicitly requested observation yields no exact row, refresh
+returns `DRAFT_STATUS_UNVERIFIED`. Delayed readback
+preserves the id and leaves draft status unverified. An observed `draft: false`
+returns `DRAFT_STATUS_CONTRADICTED` and calls for a read of active boot selection
+for that environment. An unknown submission outcome requires reconciliation
+against Build history. Recovery names permitted reads or an authorized operator. After submission,
 `nextSteps` and `refresh.nextSteps` carry those same readback instructions.
 Neither case retries or starts a delegate.
 

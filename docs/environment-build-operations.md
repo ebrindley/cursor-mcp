@@ -42,7 +42,8 @@ appeared.
 public id, and `confirm: true`. It checks the saved environment's name, id, bound
 ownership scope, and every attached repository against the active profile. It
 checks the newest 100 Build rows for nonterminal or unrecognized status and
-records their ids. It checks execution status on visible nonarchived agents
+records their ids. When a history response exceeds the HTTP body limit, it retries that read
+with smaller pages covering the same recent window. It checks execution status on visible nonarchived agents
 that could match this environment. Immediately before submission it queries
 the environment's in-progress Build queue, including older in-progress Builds.
 The agent inventory and queue lookup follow at most 100 pages. An incomplete
@@ -50,11 +51,20 @@ check, cancellation, or the 45-second preflight deadline stops admission.
 
 The adapter submits `{"draft":true}` once to `POST /v1/environments/{id}/builds`.
 The admitted POST gets its own bounded HTTP wait to receive the receipt.
-A valid receipt identifies the new Build and its environment. Default monitoring
-makes one exact GET. A brief 404 or an expired observation budget preserves the
-accepted id. Use `cursor_get_build` to continue monitoring. An ambiguous
-submission returns `NOT_ACCEPTED_UNKNOWN` with read-only reconciliation through
-`cursor_list_builds`. The exact read reports `draft` and `source` independently.
+A valid receipt identifies the new Build and its environment. The tool returns it
+immediately by default. Supplying `monitorAttempts`, `monitorIntervalSeconds`,
+a positive `waitMs`, or a previous status for the explicit trigger requests exact Build reads. `waitMs: 0` always returns the receipt without observation.
+A brief 404 or an expired observation budget preserves the accepted id.
+`requestedDraft` describes the submission. Until an exact row is read,
+`draftVerification` stays `unverified`.
+
+An ambiguous submission returns `NOT_ACCEPTED_UNKNOWN`. Recovery points to
+permitted read tools or an authorized operator. With an exact id, read
+`cursor_get_build`, or match the id through `cursor_list_builds` if only the
+list tool is available. Without an id, reconcile the environment's Build history.
+The exact read reports `draft` and `source` independently. An observed
+`draft: false` returns `DRAFT_STATUS_CONTRADICTED`. Check the same environment's
+active boot selection because a successful non-draft Build can change it.
 A source other than `API` raises `READBACK_MISMATCH` and preserves the receipt.
 An omitted source leaves `trigger.sourceVerification` unverified.
 A failed inventory stops before submission. An HTTP 429 refusal at submission
@@ -108,6 +118,9 @@ grammar.
 ## Monitoring
 
 `cursor_get_build` reads an exact Build through REST and optionally polls it.
+Its configured attempt and time limits include 404 reads. If the exact id stays
+invisible, `READBACK_UNAVAILABLE` preserves both requested ids and reports an
+unknown outcome. The Build may be newly issued, absent, or inaccessible.
 `cursor_list_builds` returns as many Builds from an API page as fit the response budget.
 Follow `nextCursor` even when a status filter leaves the page empty. See [Public Build reads](reference.md#public-build-reads).
 

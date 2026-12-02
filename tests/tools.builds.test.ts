@@ -19,6 +19,7 @@ async function invoke(name: string, args: Record<string, unknown>, responses: Re
     const url = new URL(String(input)); calls.push(url.pathname + url.search);
     const response = responses[url.pathname + url.search] ?? responses[url.pathname];
     const body = typeof response === "function" ? await response(init) : response;
+    if (body instanceof Response) return body.clone();
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   } });
   const server = new McpServer({ name: "test", version: "test" });
@@ -39,6 +40,45 @@ const provenance = { source: "API", snapshotState: "ACTIVE",
 const build = { ...provenance, id: "bld-1", environmentId: "env-alpha", status: "SUCCEEDED", trigger: "MANUAL", draft: true, createdAt: "yesterday", updatedAt: "now" };
 const base = { "/v1/environments/env-alpha": environment };
 describe("public Build reads", () => {
+  it.each([
+    { code: "not_found", recovers: true },
+    { code: "build_not_found", recovers: true },
+    { code: "build_not_found", recovers: false },
+  ])("bounds exact monitoring after 404 $code with recovery=$recovers", async ({ code, recovers }) => {
+    vi.useFakeTimers();
+    try {
+      const path = "/v1/environments/env-alpha/builds/bld-1";
+      let reads = 0;
+      const pending = invoke("cursor_get_build", { environmentPublicId: environment.id, buildId: build.id,
+        monitorAttempts: 2, monitorIntervalSeconds: 1 }, {
+        ...base, [path]: () => ++reads === 2 && recovers ? build
+          : Response.json({ error: { code } }, { status: 404 }),
+      });
+      await vi.waitFor(() => expect(reads).toBe(1));
+      await vi.advanceTimersByTimeAsync(1000);
+      const { result, calls } = await pending;
+      expect(calls.filter(call => call === path)).toHaveLength(2);
+      expect(result.isError).not.toBe(true);
+      if (recovers) {
+        expect(result.structuredContent).toMatchObject({ status: "TERMINAL", build: { buildId: build.id },
+          monitor: { attempts: 2 } });
+      } else {
+        expect(result.structuredContent).toMatchObject({ status: "READBACK_UNAVAILABLE", buildId: build.id,
+          environmentPublicId: environment.id, monitor: { attempts: 2, httpStatus: 404, outcome: "unknown" } });
+        expect(result.structuredContent).not.toHaveProperty("build");
+        expect(JSON.stringify(result.content)).toContain("absent, or inaccessible");
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("surfaces a 404 explicitly identifying an inaccessible environment without polling the Build", async () => {
+    const path = "/v1/environments/env-alpha/builds/bld-1";
+    const { calls, result } = await invoke("cursor_get_build", {
+      environmentPublicId: environment.id, buildId: build.id, monitorAttempts: 3,
+    }, { ...base, [path]: Response.json({ error: { code: "environment_not_found" } }, { status: 404 }) });
+    expect(result.isError).toBe(true);
+    expect(calls.filter(call => call === path)).toHaveLength(1);
+  });
   it("preserves millisecond timestamps and failure fields used by health and lifecycle consumers", async () => {
     const before = Date.now();
     const { result } = await invoke("cursor_get_build", { environmentPublicId: "env-alpha", buildId: "bld-1" }, {

@@ -1227,7 +1227,7 @@ describe("delegated report extraction", () => {
             environmentPublicId: ENV,
             builds: [
               { buildId: "bld-1", status: "SUCCEEDED", environmentVersionId: "123456" },
-              { buildId: "bld-2", status: "SKIPPED", environmentVersionId: null },
+              { buildId: "bld-2", status: "IN_PROGRESS", environmentVersionId: null, completedAtMs: null },
             ],
           },
         }),
@@ -1240,6 +1240,7 @@ describe("delegated report extraction", () => {
     expect(result.report.builds?.environmentPublicId).toBe(ENV);
     expect(result.report.builds?.builds[0]?.environmentVersionId).toBe(123456);
     expect(result.report.builds?.builds[1]?.environmentVersionId).toBeUndefined();
+    expect(result.report.builds?.builds[1]?.completedAtMs).toBeUndefined();
   });
 
   it("takes the marked region and ignores the prose around it", () => {

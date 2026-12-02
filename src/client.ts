@@ -16,6 +16,7 @@ export { currentRequestScope, currentRequestSignal, currentRequestProgress, with
 import {
   CursorApiError,
   CursorContractError,
+  CursorResponseTooLargeError,
   CursorTransportError,
 } from "./errors.js";
 import { USAGE_LIMITED_CLASS, classifyApiError, parseApiError } from "./api-errors.js";
@@ -556,9 +557,9 @@ export class CursorClient {
       // Release the connection rather than leaving an unread body pinning a
       // keep-alive socket until the agent times it out.
       void response.body?.cancel().catch(() => undefined);
-      throw new CursorContractError(
+      throw new CursorResponseTooLargeError(
         `${method} ${path} declared ${declared} response bytes, over the ` +
-          `${MAX_BODY_BYTES} limit`,
+          `${MAX_BODY_BYTES} limit`, response.status,
       );
     }
     if (response.body === null) return "";
@@ -575,8 +576,8 @@ export class CursorClient {
       bytes += value.byteLength;
       if (bytes > MAX_BODY_BYTES) {
         cancel();
-        throw new CursorContractError(
-          `${method} ${path} exceeded the ${MAX_BODY_BYTES} response-byte limit`,
+        throw new CursorResponseTooLargeError(
+          `${method} ${path} exceeded the ${MAX_BODY_BYTES} response-byte limit`, response.status,
         );
       }
       chunks.push(value);

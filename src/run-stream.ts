@@ -68,16 +68,21 @@ export async function consumeRunStream(
   if (signal.aborted) onAbort();
   const accept = (events: SseEvent[]) => {
     for (const event of events) {
-      // Limit even empty events: their framing and metadata also cost memory.
-      if (result.eventsRead >= 200) { result.stopReason = "event-limit"; result.truncated = true; stopped = true; break; }
+      const nextGroup = RESUME_ID.test(event.lastEventId) && event.lastEventId !== groupId;
+      if (groupId && groupId !== lastEventId && nextGroup) {
+        boundaries.push({ id: groupId, end: result.text.length });
+      }
+      // Seeing the next ID proves the preceding group ended, even when this
+      // event lies just beyond the event-count limit.
+      if (result.eventsRead >= 200) {
+        if (nextGroup) previousGroupId = groupId;
+        result.stopReason = "event-limit"; result.truncated = true; stopped = true; break;
+      }
       const line = `${sanitize(event.type)}: ${sanitize(event.data)}\n`;
       const room = Math.max(0, maxBytes - outputBytes);
       const clipped = fitEventLine(line, room);
       // An oversized event is explicitly clipped. A partial result resumes
       // before its last ID group, since multiple events can share one ID.
-      if (groupId && groupId !== lastEventId && event.lastEventId !== groupId && RESUME_ID.test(event.lastEventId)) {
-        boundaries.push({ id: groupId, end: result.text.length });
-      }
       result.text += clipped.text;
       outputBytes += clipped.size;
       result.eventsRead += 1;

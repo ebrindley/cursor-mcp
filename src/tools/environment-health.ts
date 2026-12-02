@@ -56,7 +56,6 @@ import {
 import { PolicyError } from "../errors.js";
 import { CREATE, LOCAL_READ } from "./annotations.js";
 import {
-  EVIDENCE,
   collectMission,
   delegationResult,
   pagesOf,
@@ -196,7 +195,7 @@ const MonitorArgs = {
     .min(1)
     .max(MAX_MONITOR_ATTEMPTS)
     .optional()
-    .describe("Maximum exact read attempts after an accepted draft Build."),
+    .describe("Opt into at most this many exact Build reads after submission. The default returns the receipt immediately."),
   monitorIntervalSeconds: z
     .number()
     .int()
@@ -224,7 +223,7 @@ const WaitArg = z
   .max(MAX_WAIT_MS)
   .optional()
   .describe(
-    "Exact Build observation budget in milliseconds, up to 45000. Zero returns just the receipt. A legacy resume waits on the existing run.",
+    "A positive value requests exact Build readback for up to 45000 ms. Zero suppresses readback even when monitorAttempts is set. A legacy resume waits on its existing run.",
   );
 
 /**
@@ -304,16 +303,17 @@ function assess(
 }
 
 /** The assessment as structured output, identifiers and verdict first. */
-function assessmentFields(assessment: FreshnessAssessment): Record<string, unknown> {
+function assessmentFields(assessment: FreshnessAssessment, unreadReason = assessment.activeBuildReason): Record<string, unknown> {
+  const activeBuildReason = assessment.activeBuild.readable ? assessment.activeBuildReason : unreadReason;
   return {
     state: assessment.state,
     exitCode: assessment.exitCode,
     environmentPublicId: assessment.environmentPublicId,
-    build: { ...assessment.build },
+    build: { ...assessment.build, activeBuildReason },
     source: { ...assessment.source },
     toolchain: { ...assessment.toolchain },
     refresh: { ...assessment.refresh },
-    activeBuild: { ...assessment.activeBuild, reason: assessment.activeBuildReason },
+    activeBuild: { ...assessment.activeBuild, reason: activeBuildReason },
     reason: assessment.reason,
     nextSteps: [...assessment.nextSteps],
   };
@@ -376,12 +376,12 @@ export function registerEnvironmentHealthTools(
       // as something this tool was about to do.
       const assessment = assess(call, false, now);
       return ok({
-        source: "caller-supplied readback of a delegated read",
+        source: "caller-supplied freshness observations",
         text: assessmentLines(assessment).join("\n"),
         structured: {
           status: assessment.state,
           ...assessmentFields(assessment),
-          evidence: EVIDENCE,
+          evidence: { assessment: "caller-supplied" },
         },
         policy,
       });
@@ -445,7 +445,7 @@ export function registerEnvironmentHealthTools(
             ? "REFRESH_NOT_NEEDED"
             : "REFRESH_WITHHELD";
         return ok({
-          source: "caller-supplied readback of a delegated read",
+          source: "caller-supplied freshness observations",
           text: [
             `${status}  ${assessment.state}  exitCode=${assessment.exitCode}`,
             assessment.refresh.reason,
@@ -454,7 +454,7 @@ export function registerEnvironmentHealthTools(
           structured: {
             status,
             ...assessmentFields(assessment),
-            evidence: EVIDENCE,
+            evidence: { assessment: "caller-supplied" },
           },
           policy,
         });
@@ -473,7 +473,8 @@ export function registerEnvironmentHealthTools(
       if (!call.resume) {
         const draft = await startDraftBuild(client, profile, call);
         const refreshBuild = "build" in draft ? draft.build : undefined;
-        const awaitingDraftReadback = draft.status === "ADOPTED" && !refreshBuild;
+        const awaitingDraftReadback = draft.status === "ADOPTED" && !refreshBuild &&
+          "monitor" in draft && draft.monitor?.status !== "NOT_REQUESTED";
         const status = awaitingDraftReadback ? "DRAFT_STATUS_UNVERIFIED" : draft.status;
         return ok({
           source: "POST /v1/environments/{id}/builds",
@@ -484,7 +485,10 @@ export function registerEnvironmentHealthTools(
             status,
             trigger: draft.trigger,
             authority: draft.authority,
-            ...assessmentFields(assessment),
+            evidence: { assessment: "caller-supplied",
+              ...(draft.trigger.dispatched === true ? { receipt: "api-key" } : {}),
+              ...(refreshBuild ? { buildReadback: "api-key" } : {}) },
+            ...assessmentFields(assessment, draft.activeBuild.reason),
             nextSteps: draft.trigger.nextSteps,
             refresh: {
               ...assessment.refresh,
@@ -494,7 +498,6 @@ export function registerEnvironmentHealthTools(
             },
             ...("monitor" in draft ? { monitor: draft.monitor } : {}),
             ...(refreshBuild ? { refreshBuild } : {}),
-            evidence: draft.evidence,
           },
         });
       }
@@ -593,7 +596,7 @@ export function registerEnvironmentHealthTools(
           ...(monitoredBuild === undefined
             ? {}
             : { refreshBuild: { ...monitoredBuild } }),
-          evidence: EVIDENCE,
+          evidence: { assessment: "caller-supplied", triggerReport: "delegated-untrusted" },
         },
         policy,
       });

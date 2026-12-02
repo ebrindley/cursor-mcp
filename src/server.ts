@@ -34,17 +34,18 @@ export function registerTools(server: McpServer, client: CursorClient, policy: A
   // Filled by the terminal tools and read by cursor_keep_awake, so the one
   // terminal status read is shared and the terminal policy gates apply to it.
   const terminalProbe: TerminalStatusProbe = {};
+  const runExports = registerRunExportTool(server, client, policy, scope);
   return [
     ...registerTerminalTools(server, policy, apiKey, undefined, scope, terminalProbe),
     // Workspace Controls: identity, models, repositories, and the settings
     // catalog. Unproven controls stay addressable as capability results.
     ...registerAccountTools(server, client, policy),
     ...registerAgentTools(server, client, policy, scope, undefined, terminalProbe),
-    ...registerRunActivityTool(server, client, policy, scope),
+    ...registerRunActivityTool(server, client, policy, scope, runExports.length > 0),
     // Disk-bound replay export. Registered only when an operator has both granted
     // the tool and configured a storage root, because it is the one tool that
     // creates files on this machine.
-    ...registerRunExportTool(server, client, policy, scope),
+    ...runExports,
     ...registerArtifactTools(server, client, policy, scope),
     ...registerLifecycleTools(server, client, policy, scope),
     // Bulk archive/unarchive: a paced background job, because one call cannot

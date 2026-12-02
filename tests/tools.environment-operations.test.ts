@@ -562,8 +562,18 @@ describe("cursor_trigger_build", () => {
   }
 
   const write = [{ route: `POST ${buildPath}`, body: { draft: true } }];
-  it("submits one draft from default branches and monitors its exact id", async () => {
-    const { result, api } = await direct();
+  it.each([{}, { waitMs: 0, monitorAttempts: 5 }])("returns the accepted id without exact readback %j", async args => {
+    const { result, api } = await direct({}, args);
+    expect(api.writes()).toEqual(write);
+    expect(api.calls.at(-1)?.route).toBe(`POST ${buildPath}`);
+    expect(result.structuredContent).toMatchObject({ status: "ADOPTED", trigger: {
+      buildId: draftRow.id, requestedDraft: true, dispatched: true, draftVerification: "unverified",
+    }, monitor: { status: "NOT_REQUESTED", attempts: 0 } });
+    expect(result.structuredContent).not.toHaveProperty("trigger.isDraft");
+  });
+
+  it("submits one draft from default branches and monitors its exact id on request", async () => {
+    const { result, api } = await direct({}, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
     expect(result.structuredContent).toMatchObject({ status: "ADOPTED", authority: "api-key",
       trigger: { buildId: draftRow.id, source: "trigger-result", sourceVerification: "verified", isDraft: true },
@@ -572,7 +582,7 @@ describe("cursor_trigger_build", () => {
   });
 
   it("keeps the exact accepted id after an immediate 404", async () => {
-    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) });
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: Response.json({}, { status: 404 }) }, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
     expect(result.structuredContent).toMatchObject({ status: "ADOPTED", trigger: { buildId: draftRow.id, dispatched: true },
       monitor: { status: "READBACK_UNAVAILABLE", attempts: 1 } });
@@ -583,7 +593,7 @@ describe("cursor_trigger_build", () => {
     ["WEBSITE", "READBACK_MISMATCH", "mismatch"],
     [undefined, "ADOPTED", "unverified"],
   ])("retains the accepted id and reports the exact row's source %s", async (source, status, sourceVerification) => {
-    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, source } });
+    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, source } }, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
     expect(result.structuredContent).toMatchObject({ status, trigger: {
       buildId: draftRow.id, dispatched: true, isDraft: true, sourceVerification,
@@ -591,10 +601,29 @@ describe("cursor_trigger_build", () => {
   });
 
   it("identifies a non-draft readback separately from API source verification", async () => {
-    const { result, api } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, draft: false } });
+    const { result, api, text } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, draft: false } }, { monitorAttempts: 1 });
     expect(api.writes()).toEqual(write);
-    expect(result.structuredContent).toMatchObject({ status: "DRAFT_STATUS_UNVERIFIED",
-      trigger: { buildId: draftRow.id, isDraft: false, sourceVerification: "verified" } });
+    expect(result.structuredContent).toMatchObject({ status: "DRAFT_STATUS_CONTRADICTED",
+      trigger: { buildId: draftRow.id, isDraft: false, draftVerification: "mismatch", sourceVerification: "verified" } });
+    expect(text).toContain("cursor_get_active_build");
+  });
+
+  it.each([
+    { reads: [], expected: "authorized operator" },
+    { reads: ["cursor_list_builds"], expected: "Use cursor_list_builds" },
+    { reads: ["cursor_get_build"], expected: "Use cursor_get_build" },
+  ])("only recommends recovery reads granted by the calling profile: $reads", async ({ reads, expected }) => {
+    const config = policy(["cursor_trigger_build", ...reads]);
+    const { result, text } = await direct({ [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, draft: false } },
+      { monitorAttempts: 1 }, config);
+    expect(result.structuredContent).toMatchObject({ trigger: { nextSteps: [
+      expect.stringContaining(expected), expect.stringContaining("authorized operator"),
+    ] } });
+    expect(text).not.toContain("cursor_get_active_build");
+    const uncertain = await direct({ [`POST ${buildPath}`]: {} }, {}, config);
+    expect(uncertain.result.structuredContent).toMatchObject({ trigger: { nextSteps: [
+      expect.stringContaining(reads.includes("cursor_list_builds") ? "cursor_list_builds" : "authorized operator"),
+    ] } });
   });
 
   it("returns an accepted receipt when the next poll exceeds the observation budget", async () => {
@@ -639,6 +668,38 @@ describe("cursor_trigger_build", () => {
       expect(result.isError).toBe(true);
       expect(api.writes()).toEqual([]);
     });
+
+  it.each(["SUCCEEDED", "IN_PROGRESS"])("checks the entire recent window after a size-limited GET (%s)", async lastStatus => {
+    const page = (start: number) => Array.from({ length: 50 }, (_, i) => ({
+      ...draftRow, id: "bld-history-" + (start + i), status: start + i === 99 ? lastStatus : "SUCCEEDED",
+    }));
+    const { result, api } = await direct({
+      [`GET ${buildPath}?limit=100`]: new Response("{}", { headers: { "content-length": "6402201" } }),
+      [`GET ${buildPath}?limit=50`]: { items: page(0), nextCursor: "second" },
+      [`GET ${buildPath}?limit=50&cursor=second`]: { items: page(50), nextCursor: "older" },
+    });
+    expect(api.calls.some(call => call.route.includes("cursor=older"))).toBe(false);
+    expect(api.writes()).toEqual(lastStatus === "SUCCEEDED" ? write : []);
+    expect(Boolean(result.isError)).toBe(lastStatus !== "SUCCEEDED");
+  });
+
+  it.each([
+    { owner: "team" },
+    { repos: [{ url: "https://github.com/ExampleOrg/OtherRepo" }] },
+  ])("enforces the stable ID grant after an account-wide environment rename", async changed => {
+    const renamed = "renamed-environment";
+    const config: Policy = { ...WRITE, profiles: { p: { ...WRITE.profiles.p!,
+      environmentAccess: "account", repos: ["*"],
+      environments: [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal", repos: ["ExampleOrg/ExampleRepo"] }],
+    } } };
+    const key = "GET /v1/environments/env-public";
+    const allowed = await direct({ [key]: { ...draftEnvironment, name: renamed } }, { environment: renamed }, config);
+    expect(allowed.api.writes()).toEqual(write);
+    const denied = await direct({ [key]: { ...draftEnvironment, name: renamed, ...changed } },
+      { environment: renamed }, config);
+    expect(denied.result.isError).toBe(true);
+    expect(denied.api.writes()).toEqual([]);
+  });
 
   it("checks the filtered queue past empty pages without traversing terminal history", async () => {
     const { result, api, text } = await direct({
@@ -687,9 +748,10 @@ describe("cursor_trigger_build", () => {
     });
     try {
       const result = await withWaitScope(scope, () => startDraftBuild(api.client, WRITE.profiles.p, {
-        environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true,
+        environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true, monitorAttempts: 1,
       }));
-      expect(result).toMatchObject({ status: "ADOPTED", trigger: { buildId: draftRow.id }, monitor: { attempts: 0 } });
+      expect(result).toMatchObject({ status: "ADOPTED", trigger: { buildId: draftRow.id },
+        monitor: { attempts: 0, status: "READBACK_UNAVAILABLE" } });
       expect(api.writes()).toEqual(write);
       expect(api.calls.map(c => c.route)).not.toContain(`GET ${buildPath}?limit=100&cursor=history`);
     } finally { scope.dispose(); }

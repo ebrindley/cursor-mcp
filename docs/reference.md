@@ -412,9 +412,11 @@ logs come back without their body unless you pass `includeText: true`: install s
 print what they print, tokens included. A confirmed `cursor_trigger_build` call checks
 the environment, recent Builds, the in-progress Build queue, and active runs on
 agents visible to the API key using REST, then submits one draft.
-Its receipt survives a brief 404 or polling timeout. Continue with `cursor_get_build`
-for that exact id. A request with an unknown outcome needs reconciliation through
-`cursor_list_builds`. A repository-limited key can receive `key_not_supported`.
+The default response returns the accepted id immediately. Set `monitorAttempts`
+or a positive `waitMs` to observe the Build in that call. The receipt survives a
+brief 404 or polling timeout. Recovery directs callers to permitted reads or
+to an authorized operator. An exact row with `draft: false` warrants checking
+boot selection for that environment. A repository-limited key can receive `key_not_supported`.
 The operations no supported
 authority performs — Build cancellation, activation, deactivation, rollback, and
 environment-version Restore — are not verbs. `cursor_list_owner_actions` returns each one
@@ -811,6 +813,29 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.19.0
+
+A confirmed `cursor_trigger_build` or eligible `cursor_refresh_environment_toolchain`
+returns the accepted draft Build ID immediately. A positive `waitMs` or explicit
+monitor settings opt into exact readback. A trigger can also supply `previousStatus`.
+Refresh `ADOPTED` confirms acceptance; check `trigger.draftVerification` for draft
+verification. If requested observation yields no Build row, refresh reports
+`DRAFT_STATUS_UNVERIFIED`. Use `cursor_get_build` to follow a
+receipt after the tool returns. Grant this read separately to callers that need it.
+A repository-limited Cursor API key cannot start a Build through this endpoint.
+Uncertain submissions require read-only reconciliation. No write is retried.
+
+An exact row with `draft: false` produces `DRAFT_STATUS_CONTRADICTED` and guidance
+for checking the active boot selection. A refresh identifies the caller as the
+source of its freshness inputs and labels API receipts and exact reads separately.
+Draft admission enforces an existing environment restriction by stable ID, including
+after a rename. Oversized history reads use smaller pages within the recent window.
+Historical repository permissions are resolved once per request.
+
+Delegated reports accept a null completion timestamp for a pending Build.
+`cursor_tail_run` reports `pagingBlocked` and a recovery action when a complete
+event group cannot fit. Reconnect existing MCP clients to load the new tool schemas.
+
 ### No-repository VMs by default
 
 In a profile permitting `cursor_create_agent` (including `tools: ["*"]`), call
@@ -922,8 +947,11 @@ Follow `nextCursor` using the same target and filters even when a filtered page 
 If full Build rows exceed `maxResponseBytes`, the cursor resumes within the page. A
 changed page requires restarting the list. A row marked `compact: true` gives the
 Build and environment IDs, status, draft and trigger information, and available timestamps for health assessment. Exact reads use `buildId`;
-optional `monitorAttempts` and `monitorIntervalSeconds` bound polling to 45 seconds
-after environment resolution. `previousStatus` detects terminal-status regression.
+optional `monitorAttempts` and `monitorIntervalSeconds` bound polling within a
+45-second deadline that includes environment resolution. A 404 on an exact id
+can occur during initial visibility. If it persists, the response reports
+`READBACK_UNAVAILABLE` with the requested ids and an unknown outcome.
+`previousStatus` detects terminal-status regression.
 These public reads replace delegated list/get missions; delegation resume handles,
 page-count requests, and delegated wait parameters do not apply.
 

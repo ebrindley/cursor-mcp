@@ -8,11 +8,11 @@ import { isTerminal, RunSchema } from "../schemas.js";
 import { defineTool } from "./register.js";
 import { READ } from "./annotations.js";
 import { ok } from "./result.js";
-import { sanitize, wrap } from "../untrusted.js";
+import { capBytes, sanitize, wrap } from "../untrusted.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { within } from "../wait.js";
 
-export function registerRunActivityTool(server: McpServer, client: CursorClient, policy: Policy, scope: AgentScope): string[] {
+export function registerRunActivityTool(server: McpServer, client: CursorClient, policy: Policy, scope: AgentScope, exportAvailable = false): string[] {
   const registered = defineTool(server, policy, activeProfile(policy), {
     name: "cursor_tail_run",
     waitBudgetMs: null,
@@ -25,7 +25,7 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
         durationMs: z.number().int().min(1).max(30_000).default(10_000),
       },
       outputSchema: {
-        excerpt: z.string().optional(),
+        excerpt: z.string().optional(), pagingBlocked: z.literal(true).optional(), nextStep: z.string().optional(),
         eventsRead: z.number(), bytesRead: z.number(), done: z.boolean(), truncated: z.boolean(),
         stopReason: z.string(), lastEventId: z.string().optional(), replayRequired: z.boolean(),
         statusVerified: z.boolean(), status: z.string().optional(), terminal: z.boolean().optional(),
@@ -73,11 +73,19 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
         const { text, boundaries = [], lastEventId, ...counts } = tail;
         const source = `run activity ${args.agentId}/${args.runId}`;
         const render = (excerpt: string, id: string | undefined, limited: boolean, stalled = false) => {
-          const cursor = id && sanitize(id) === id ? id : undefined;
-          const done = tail.done && !limited;
-          const truncated = limited || tail.truncated;
+          const usable = id && sanitize(id) === id ? id : undefined;
           const stopReason = limited ? "byte-limit" : tail.stopReason;
-          const note = stalled ? "Increase maxResponseBytes and retry from the same cursor.\n"
+          const atLimit = stopReason === "byte-limit" || stopReason === "event-limit";
+          const blocked = stalled || (atLimit && (!usable || usable === args.lastEventId));
+          const start = args.lastEventId && sanitize(args.lastEventId) === args.lastEventId ? args.lastEventId : undefined;
+          const cursor = blocked ? start : usable;
+          const done = tail.done && !limited && !blocked;
+          const truncated = limited || tail.truncated;
+          const nextStep = blocked ? "No complete event group fits this page. Repeating the same tail cannot advance its cursor. " +
+            (exportAvailable && status !== undefined && isTerminal(status)
+              ? "Use cursor_export_run for the terminal run's full replay."
+              : "Inspect the run in Cursor for more activity.") : undefined;
+          const note = nextStep ? nextStep + "\n"
             : done && !truncated ? "" : cursor ? "Pass lastEventId back to continue.\n"
             : "No resume cursor; another tail starts a replay.\n";
           const summary = (cursor ? "lastEventId=" + JSON.stringify(cursor) + "\n" : "") +
@@ -85,7 +93,8 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
             `Activity: ${stopReason}; ${truncated ? "incomplete or clipped excerpt" : "stream done"}.\n` + note;
           const field = { source: "run activity excerpt", text: excerpt };
           const result = ok({ source, policy, text: summary + excerpt, fenced: { excerpt: field },
-            structured: { ...counts, done, truncated, stopReason, ...(cursor ? { lastEventId: cursor } : {}),
+            structured: { ...(cursor ? { lastEventId: cursor } : {}), ...(blocked ? { pagingBlocked: true, nextStep } : {}),
+              ...counts, done, truncated, stopReason,
               replayRequired: !cursor, statusVerified: status !== undefined,
               ...(status === undefined ? {} : { status, terminal: isTerminal(status) }) } });
           const fits = Buffer.byteLength(sanitize(summary + excerpt)) <= policy.maxResponseBytes &&
@@ -102,7 +111,17 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
           const page = render(text.slice(0, boundary.end), boundary.id, true);
           if (page.fits) return page.result;
         }
-        return render(text, args.lastEventId, true, true).result;
+        // Reserve the recovery message and starting cursor before fitting a
+        // partial preview. Neither client representation acknowledges these bytes.
+        let low = 0, high = Buffer.byteLength(text);
+        let page = render("", args.lastEventId, true, true);
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          const candidate = render(capBytes(text, mid).text, args.lastEventId, true, true);
+          if (candidate.fits) { low = mid; page = candidate; }
+          else high = mid - 1;
+        }
+        return page.result;
       }); } finally { observation.dispose(); }
     },
   });

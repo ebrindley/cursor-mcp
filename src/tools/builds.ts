@@ -6,7 +6,7 @@ import { requestScope, withWaitScope } from "../request-context.js";
 import { within, sleep, WaitStoppedError } from "../wait.js";
 import { activeProfile, type Policy } from "../config.js";
 import { environmentRepositoryVisibility, resolveEnvironmentTarget } from "../environment-api.js";
-import { PolicyError, CursorTransportError } from "../errors.js";
+import { CursorApiError, PolicyError, CursorTransportError } from "../errors.js";
 import { isTerminalBuild } from "../environment-operations.js";
 import { defineTool } from "./register.js";
 import { BuildSchema, BuildPageSchema, ActiveBuildSchema, buildProvenance, publicBuildView } from "../public-build.js";
@@ -124,11 +124,12 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
     waitBudgetMs: null,
     config: {
       title: "Cursor Cloud: get Build",
-      description: "Read an exact Build through the public API. Optional bounded monitoring stops at terminal status; success does not imply activation.",
+      description: "Read an exact Build through the public API. Bounded monitoring retries a not-yet-visible Build and stops at terminal status. Boot selection is reported separately.",
       inputSchema: { ...Target, buildId: Id, previousStatus: z.string().optional(),
         monitorAttempts: z.number().int().min(1).max(10).default(1),
         monitorIntervalSeconds: z.number().int().min(1).max(30).default(5) },
-      outputSchema: { status: z.string(), authority: z.string(), build: Block, monitor: Block },
+      outputSchema: { status: z.string(), authority: z.string(), build: Block.optional(), monitor: Block,
+        buildId: z.string().optional(), environmentPublicId: z.string().optional() },
       annotations: READ,
     },
     handler: async (args: TargetArgs & { buildId: string; previousStatus?: string; monitorAttempts: number; monitorIntervalSeconds: number }) => {
@@ -139,28 +140,45 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
         const visible = environmentRepositoryVisibility(profile, environment);
         let attempts = 0;
         let build: ReturnType<typeof publicBuildView> | undefined;
+        let missing = false;
         for (; attempts < args.monitorAttempts;) {
-          let row: z.infer<typeof BuildSchema>;
+          let row: z.infer<typeof BuildSchema> | undefined;
           try {
             row = await within(observation, () => client.get(`/v1/environments/${seg(environment.id)}/builds/${seg(args.buildId)}`, BuildSchema, { signal }));
           } catch (error) {
-            if (error instanceof WaitStoppedError && error.reason === "deadline") {
-              if (build) break;
+            if (error instanceof CursorApiError && error.status === 404 &&
+                (!error.code || error.code === "not_found" || error.code === "build_not_found")) {
+              missing = true;
+            } else if (error instanceof WaitStoppedError && error.reason === "deadline") {
+              if (build || missing) break;
               throw new CursorTransportError("Build read exceeded the 45000ms total deadline");
-            }
-            throw error;
+            } else throw error;
           }
-          if (row.id !== args.buildId) throw new PolicyError("Build response identifies a different Build");
-          build = publicBuildView(row, environment, visible); attempts++;
-          if (build.terminal || (args.previousStatus && isTerminalBuild(args.previousStatus)) || attempts >= args.monitorAttempts) break;
+          attempts++;
+          if (row) {
+            if (row.id !== args.buildId) throw new PolicyError("Build response identifies a different Build");
+            build = publicBuildView(row, environment, visible);
+            missing = false;
+            if (build.terminal || (args.previousStatus && isTerminalBuild(args.previousStatus))) break;
+          }
+          if (attempts >= args.monitorAttempts) break;
           try { await sleep(observation, args.monitorIntervalSeconds * 1000); }
           catch (error) { if (!(error instanceof WaitStoppedError) || error.reason !== "deadline") throw error; break; }
+        }
+        const timing = { attempts, elapsedMs: Math.round(observation.clock.now() - started),
+          deadlineExceeded: observation.stopReason() === "deadline" };
+        if (missing) {
+          const reason = "The exact Build read returned HTTP 404. The id may be newly issued, absent, or inaccessible. Its current status is unknown.";
+          return ok({ source: "GET /v1/environments/{id}/builds/{buildId}", policy,
+            text: `${args.buildId}  READBACK_UNAVAILABLE. ${reason}`,
+            structured: { status: "READBACK_UNAVAILABLE", authority: "api-key", buildId: args.buildId,
+              environmentPublicId: environment.id, monitor: { status: "READBACK_UNAVAILABLE", outcome: "unknown",
+                httpStatus: 404, reason, ...timing, ...(build ? { lastObservedStatus: build.status } : {}) } } });
         }
         if (!build) throw new Error("Build was not read");
         const stale = args.previousStatus !== undefined && isTerminalBuild(args.previousStatus) && args.previousStatus !== build.status;
         const status = stale ? "READBACK_STALE" : build.terminal ? "TERMINAL" : "PENDING";
-        const monitor = { status, outcome: build.outcome, terminal: build.terminal, attempts,
-          elapsedMs: Math.round(observation.clock.now() - started), deadlineExceeded: observation.stopReason() === "deadline" };
+        const monitor = { status, outcome: build.outcome, terminal: build.terminal, ...timing };
         const header = { status, authority: "api-key", monitor };
         const structured = { ...header, build };
         if (!fitsStructuredResponse(structured, policy.maxResponseBytes)) {
