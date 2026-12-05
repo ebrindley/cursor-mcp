@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -61,5 +61,18 @@ describe("readTrustedFile", () => {
     await writeFile(join(root, "big.bin"), Buffer.alloc(11));
     expect(await readTrustedFile(root, "missing.txt", 10)).toEqual({ kind: "absent" });
     expect(await readTrustedFile(root, "big.bin", 10)).toEqual({ kind: "tooLarge", sizeBytes: 11 });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a file reached through a directory swapped for a link after the path was checked", async () => {
+    const root = await tempRoot();
+    const outside = await tempRoot();
+    await mkdir(join(root, "shots"));
+    await writeFile(join(root, "shots", "a.txt"), "inside");
+    await writeFile(join(outside, "a.txt"), "outside");
+    const read = await readTrustedFile(root, "shots/a.txt", 100, undefined, async () => {
+      await rename(join(root, "shots"), join(root, "shots.bak"));
+      await symlink(outside, join(root, "shots"));
+    });
+    expect(read).toEqual({ kind: "outside" });
   });
 });

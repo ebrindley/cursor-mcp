@@ -23,6 +23,8 @@ type Command = {
   expectedFingerprint?: string;
   /** Woken on new output, a machine check, or a state change, for callers waiting on this command. */
   watchers: Set<() => void>;
+  /** A server-owned file-transfer command: kept out of the public result store, so no read or cancel can reach its output. */
+  internal?: true;
 };
 /** How an attachment ended before PtyExited: its transport code plus the failed method and HTTP status, when known. */
 type Loss = { code: string } & ReturnType<typeof failureFields>;
@@ -30,7 +32,15 @@ type Loss = { code: string } & ReturnType<typeof failureFields>;
 type Released = { digest: string; commandOutcome: Command['commandOutcome']; exitCode: number | null; signal: number | null;
   machineFingerprint: string | null };
 
-const MAX_COMMAND_BYTES = 16384;
+/** What `runPinned` observed. The machine is reported only as its fingerprint, never the raw gateway identity. */
+export type PinnedRun =
+  | { admitted: false; refusal: string }
+  | { admitted: true; finished: false; settled: false; stopped: string }
+  | { admitted: true; finished: true; settled: boolean; machineFingerprint: string | undefined; commandOutcome: Command['commandOutcome'];
+    exitCode: number | null; reason: string | null; cleanup: string; outputComplete: boolean; outputTruncated: boolean;
+    outputReadFailed: boolean; text: string };
+
+export const MAX_COMMAND_BYTES = 16384;
 const MAX_REATTACHMENTS = 3;
 /** Released command IDs kept per session; once full, nothing more is released and capacity refuses as before. */
 const MAX_RELEASED = 4096;
@@ -52,6 +62,7 @@ export class TerminalService {
   sessionId = randomUUID();
   private readonly results = new Map<string, Command>();
   private readonly released = new Map<string, Released>();
+  private readonly internals = new Map<string, Command>();
   private active: Command | undefined;
   private closed = false;
   private readonly shutdown = new AbortController();
@@ -60,12 +71,24 @@ export class TerminalService {
 
   // A finished observer can still own a process on this machine.
   private get blockingCommand() {
-    return this.active ?? [...this.results.values()].find(op =>
+    this.reclaimInternals();
+    return this.active ?? [...this.results.values(), ...this.internals.values()].find(op =>
       op.cleanup === 'termination_unconfirmed' || op.cleanup === 'identity_unknown');
   }
+  /** The blocking command a caller may name; an internal one is only ever reported as a transfer in progress. */
+  private get publicBlocking() { const op = this.blockingCommand; return op?.internal ? undefined : op; }
 
-  get canRetire() { return !this.active && this.results.size === 0; }
-  get retention() { return { retainedResults: this.results.size, activeCommandId: this.blockingCommand?.commandId ?? null }; }
+  /** Drop settled internal records, and retry cleanup that never resolved, so a cancelled transfer cannot hold a slot. */
+  private reclaimInternals() {
+    for (const [id, op] of this.internals) {
+      if (this.settled(op)) this.internals.delete(id);
+      else if (op.state === 'finished' && !this.closed && (op.cleanup === 'termination_unconfirmed' || op.cleanup === 'identity_unknown'))
+        void independently(() => this.retryCleanup(op));
+    }
+  }
+
+  get canRetire() { return !this.blockingCommand && this.results.size === 0; }
+  get retention() { return { retainedResults: this.results.size, activeCommandId: this.publicBlocking?.commandId ?? null }; }
 
   private async probe(scope: WaitScope): Promise<{ status: string; machineId: string | undefined } & ReturnType<typeof failureFields>> {
     let peer: TerminalPeer | undefined, machineId: string | undefined;
@@ -191,10 +214,11 @@ export class TerminalService {
     finally { scope.dispose(); signal?.removeEventListener('abort', cancel); }
   }
 
-  private async dispatch(request: TerminalRequest, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  private async dispatch(request: TerminalRequest, signal?: AbortSignal, internal = false): Promise<Record<string, unknown>> {
     if (signal?.aborted) return { status: 'request_cancelled', ...(request.operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) };
     if (request.operation === 'status') {
-      const base = { sessionId: this.sessionId, agentId: this.agentId, activeCommandId: this.blockingCommand?.commandId ?? null,
+      const base = { sessionId: this.sessionId, agentId: this.agentId, activeCommandId: this.publicBlocking?.commandId ?? null,
+        ...(this.blockingCommand?.internal ? { transferActive: true } : {}),
         retainedResults: this.results.size, releasedResults: this.released.size, maxOutputBytes: this.maxOutputBytes, maxResults: this.maxResults };
       if (this.closed) return { ...base, status: 'closed' };
       const scope = requestScope(30000);
@@ -250,14 +274,15 @@ export class TerminalService {
     if (gone) return gone.digest === digest ? this.releasedResult(commandId, gone) : { status: 'command_id_conflict' };
     if (this.closed) return { status: 'closed', commandOutcome: 'not_submitted' };
     const blocking = this.blockingCommand;
-    if (blocking) return { status: 'busy', commandOutcome: 'not_submitted', activeCommandId: blocking.commandId };
-    if (this.results.size >= this.maxResults && !this.releaseOldest()) return { status: 'session_capacity', commandOutcome: 'not_submitted' };
+    if (blocking) return { status: 'busy', commandOutcome: 'not_submitted', activeCommandId: blocking.internal ? null : blocking.commandId,
+      ...(blocking.internal ? { reason: 'file_transfer_in_progress' } : {}) };
+    if (!internal && this.results.size >= this.maxResults && !this.releaseOldest()) return { status: 'session_capacity', commandOutcome: 'not_submitted' };
     const op: Command = { commandId, digest, state: 'starting', commandOutcome: 'not_submitted', exitCode: null, signal: null,
       executionEnded: false, outputComplete: false, outputReadFailed: false,
       cancelRequested: false, cleanup: 'pending', reason: null, reattachments: 0, continuityUncertain: false,
       resumable: true, gapCheck: false, seen: new Set(), output: new HeadTailOutput(this.maxOutputBytes), deliveredTo: 0, fullyRead: false,
-      watchers: new Set(), ...(expected !== undefined ? { expectedFingerprint: expected } : {}) };
-    this.results.set(commandId, op); this.active = op;
+      watchers: new Set(), ...(expected !== undefined ? { expectedFingerprint: expected } : {}), ...(internal ? { internal: true as const } : {}) };
+    (internal ? this.internals : this.results).set(commandId, op); this.active = op;
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
     return this.observeStart(op, wait, true);
@@ -297,6 +322,25 @@ export class TerminalService {
 
   /** No more output will arrive: the process ended or the command left running. */
   private settledForWait(op: Command) { return op.executionEnded || (op.state !== 'starting' && op.state !== 'running'); }
+
+  /** Run one server-owned command and return its whole retained output. `expectedFingerprint` is a `machineFingerprint`:
+   *  the command is refused before submission unless the connected machine matches it, which pins a transfer to the
+   *  machine its first command reached. The record stays private: it is never listed, readable, cancellable or released
+   *  by ID, takes no result slot, and is reclaimed once its cleanup settles. */
+  async runPinned(command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope): Promise<PinnedRun> {
+    const commandId = `internal-${randomUUID()}`;
+    const started = await this.dispatch({ operation: 'execute', sessionId: this.sessionId, commandId, command, timeoutMs,
+      ...(expectedFingerprint ? { expectedMachineFingerprint: expectedFingerprint } : {}) }, scope.signal, true);
+    const op = this.internals.get(commandId);
+    if (!op) return { admitted: false, refusal: String(started.status) };
+    while (op.state !== 'finished' && !scope.stopReason()) { try { await sleep(scope, 20); } catch { break; } }
+    if (op.state !== 'finished') { op.cancelRequested = true; op.wake?.('cancel_requested'); return { admitted: true, finished: false, settled: false, stopped: scope.stopReason() ?? 'cancelled' }; }
+    const settled = this.settled(op);
+    this.reclaimInternals();
+    return { admitted: true, finished: true, settled, machineFingerprint: op.machineId === undefined ? undefined : machineFingerprint(op.machineId),
+      commandOutcome: op.commandOutcome, exitCode: op.exitCode, reason: op.reason, cleanup: op.cleanup, outputComplete: op.outputComplete,
+      outputTruncated: op.output.gap > 0, outputReadFailed: op.outputReadFailed, text: op.output.page(0, op.output.length).text.replaceAll('\r', '') };
+  }
 
   /** Record a page delivered after response fitting. Only contiguous pages from offset zero count, so a skipped or
    *  out-of-range read never makes a finished result releasable. */

@@ -1,13 +1,14 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { activeProfile, type Policy } from '../config.js';
+import { activeProfile, resolveExportRoot, type Policy } from '../config.js';
 import type { AgentScope } from '../agent-scope.js';
 import { TerminalTargets } from '../terminal-targets.js';
-import { currentRequestSignal, independently, requestScope, withWaitScope } from '../request-context.js';
+import { currentRequestProgress, currentRequestSignal, independently, requestScope, withWaitScope } from '../request-context.js';
 import { createWaitScope, within, WaitStoppedError } from '../wait.js';
 import { CursorTerminalConnector } from '../terminal-gateway.js';
 import { TerminalSessions } from '../terminal-sessions.js';
 import { TerminalService } from '../terminal.js';
+import { getFile, MAX_TRANSFER_BYTES, MAX_TRANSFER_MS, putFile } from '../terminal-transfer.js';
 import { defineTool } from './register.js';
 import { fitTerminalPage, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS, terminalCost, terminalText } from '../terminal-output.js';
 import { ok } from './result.js';
@@ -62,6 +63,44 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     }
     finally { budget.dispose(); }
   };
+  /** Target resolution shared by every operation. */
+  const admit = async (operation: string, args: Record<string, unknown>, signal?: AbortSignal):
+    Promise<{ agentId: string } | { refusal: Record<string, unknown> }> => {
+    const agentId = typeof args.agentId === 'string' ? args.agentId : config.agentId;
+    if (!agentId) return { refusal: { status: 'agent_required' } };
+    if (config.targets !== 'profile' && agentId !== config.agentId) return { refusal: { status: 'target_mismatch', agentId } };
+    if (config.targets === 'profile' && !scope) return { refusal: { status: 'scope_unavailable', agentId } };
+    // Recheck discovery/new work. Owned handles stay usable for output, input and
+    // cleanup during an account-API outage; the registry cannot admit them.
+    if (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create', 'put_file', 'get_file'].includes(operation)) {
+      const admission = requestScope(ADMISSION_MS);
+      try { await withWaitScope(admission, () => within(admission, () => scope!.assert(agentId, { signal: admission.signal }))); }
+      catch (error) {
+        if (!(error instanceof WaitStoppedError)) throw error;
+        // Nothing has been submitted when admission itself runs out.
+        return { refusal: { status: error.reason === 'deadline' ? 'deadline' : 'request_cancelled', agentId,
+          ...(operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) } };
+      } finally { admission.dispose(); }
+    }
+    return { agentId };
+  };
+  /** A transfer runs many internal commands, so it has its own ceiling instead of the 45 s foreground budget. */
+  const transfer = async (operation: 'put_file' | 'get_file', args: Record<string, unknown>) => {
+    const admitted = await admit(operation, args, currentRequestSignal());
+    if ('refusal' in admitted) return render(admitted.refusal);
+    const budget = requestScope(MAX_TRANSFER_MS);
+    const progress = currentRequestProgress();
+    try {
+      const result = await targets.withTerminal(admitted.agentId, terminal => {
+        const env = { runner: terminal, scope: budget, agentId: admitted.agentId, progress: (message: string) => progress?.report(message, 1000) };
+        return operation === 'put_file'
+          ? putFile(env, { inputRoot: config.inputRoot, localPath: String(args.localPath), remotePath: String(args.remotePath), overwrite: args.overwrite === true })
+          : getFile(env, { exportRoot: resolveExportRoot(policy), remotePath: String(args.remotePath),
+            ...(typeof args.localName === 'string' ? { localName: args.localName } : {}) });
+      });
+      return render({ ...result, agentId: admitted.agentId });
+    } finally { budget.dispose(); }
+  };
   const invokeBounded = async (operation: string, args: Record<string, unknown>) => {
     const started = performance.now();
     const signal = currentRequestSignal();
@@ -77,26 +116,8 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
         raw = { status: 'response_budget_too_small' };
       }
     } else {
-      const agentId = typeof args.agentId === 'string' ? args.agentId : config.agentId;
-      if (!agentId) raw = { status: 'agent_required' };
-      else if (config.targets !== 'profile' && agentId !== config.agentId) raw = { status: 'target_mismatch', agentId };
-      else if (config.targets === 'profile' && !scope) raw = { status: 'scope_unavailable', agentId };
-      else {
-        // Recheck discovery/new work. Owned handles stay usable for output, input and
-        // cleanup during an account-API outage; the registry cannot admit them.
-        let refused: Record<string, unknown> | undefined;
-        if (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create'].includes(operation)) {
-          const admission = requestScope(ADMISSION_MS);
-          try { await withWaitScope(admission, () => within(admission, () => scope!.assert(agentId, { signal: admission.signal }))); }
-          catch (error) {
-            if (!(error instanceof WaitStoppedError)) throw error;
-            // Nothing has been submitted when admission itself runs out.
-            refused = { status: error.reason === 'deadline' ? 'deadline' : 'request_cancelled', agentId,
-              ...(operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) };
-          } finally { admission.dispose(); }
-        }
-        raw = refused ?? await targets.handle(agentId, operation, args, signal);
-      }
+      const admitted = await admit(operation, args, signal);
+      raw = 'refusal' in admitted ? admitted.refusal : await targets.handle(admitted.agentId, operation, args, signal);
     }
     // Admission exceptions retain the shared error path. Timed terminal results
     // include successful admission, but exclude MCP transport and client time.
@@ -117,11 +138,13 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   };
   const render = (result: Record<string, unknown>) =>
     ok({ source: 'Cursor direct VM terminal', text: terminalText(result), structured: result, policy });
-  const add = (operation: string, description: string, schema: z.ZodRawShape, annotations: typeof READ | typeof CANCEL | typeof DESTRUCTIVE | typeof REVERSIBLE) => {
+  const add = (operation: string, description: string, schema: z.ZodRawShape,
+    annotations: typeof READ | typeof CANCEL | typeof DESTRUCTIVE | typeof REVERSIBLE,
+    handler: (args: Record<string, unknown>) => Promise<ReturnType<typeof render>> = args => invoke(operation, args)) => {
     if (!annotations.readOnlyHint && !config.executeEnabled) return;
     const name = `cursor_terminal_${operation}`;
-    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: VM terminal ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
-      handler: (args: Record<string, unknown>) => invoke(operation, args) })) names.push(name);
+    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' || operation.endsWith('_file') ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: VM terminal ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
+      handler })) names.push(name);
   };
   add('status', 'Check VM availability and get its command sessionId and machineFingerprint (opaque); does not intentionally request a wake. agentId defaults to the configured target. overview lists retained targets; follow targetNextOffset.', { overview: z.boolean().default(false), targetOffset: z.number().int().min(0).max(128).default(0), targetLimit: z.number().int().min(1).max(128).default(10) }, READ);
   add('wake', 'Explicitly request VM wake once if discovery succeeds but its gateway is unavailable. Restores a dropped terminal connection on a running VM; does not resume a suspended VM (an agent run does). No agent prompt or command replay. wakeOutcome is acknowledgement, not readiness; unknown must not be automatically retried. waitMs bounds readiness checks after submission (0 skips); precheck up to 30s, each HTTP request up to 10s.',
@@ -136,6 +159,11 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
       waitMs: z.number().int().min(0).max(MAX_TERMINAL_WAIT_MS).default(0) }, READ);
   add('cancel', 'Terminate an owned command and verify PTY absence on its original machine. Unknown cleanup can be retried; absence does not prove descendant exit. MCP cancellation is separate. forget=true only releases a finished command stuck in cleanup identity_unknown or machine_changed: it makes no remote call, reports remoteOutcome unknown, frees the slot and keeps the ID deduplicated.', { sessionId, commandId: id, forget: z.boolean().default(false) }, CANCEL);
   add('reset', 'Release settled command results and rotate command sessionId. Active or unresolved results carry into the new session. Old session IDs fail; interactive terminals are unaffected.', { sessionId }, CANCEL);
+  const remotePath = z.string().min(1).max(1024);
+  add('put_file', `Upload one local file to an absolute path on the selected Cursor Cloud Agent VM. localPath must be inside the operator-configured terminal.inputRoot, otherwise the call is refused. Up to ${MAX_TRANSFER_BYTES} bytes. Chunks are positioned writes into a .part file beside the destination, verified by sha256 on the VM, then renamed; an existing destination is refused unless overwrite is true. Pinned to the machine seen at the start: a change stops with status unfinished and the steps done. Rerunning the same call is safe. Results carry counts and digests, never file bytes. Call status first, as for execute.`,
+    { localPath: z.string().min(1).max(4096), remotePath, overwrite: z.boolean().default(false) }, DESTRUCTIVE, args => transfer('put_file', args));
+  add('get_file', `Download one regular file from the selected Cursor Cloud Agent VM into the configured export root (exportRoot or CURSOR_MCP_EXPORT_ROOT), under <agentId>/files/<localName>. Up to ${MAX_TRANSFER_BYTES} bytes, verified by sha256 locally, never overwriting an existing local file. localName defaults to the remote file name. Pinned to the machine seen at the start. Results carry counts and digests, never file bytes. Call status first, as for execute.`,
+    { remotePath, localName: z.string().min(1).max(128).optional() }, DESTRUCTIVE, args => transfer('get_file', args));
   const owned = { sessionId, terminalId: z.string().uuid() };
   const sequence = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);
   const dimensions = { cols: z.number().int().min(2).max(500), rows: z.number().int().min(2).max(300) };

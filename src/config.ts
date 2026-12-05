@@ -241,6 +241,8 @@ export const PolicySchema = z.strictObject({
     targets: z.enum(['pinned', 'profile']).default('pinned'),
     maxTargets: z.number().int().min(1).max(128).default(16),
     executeEnabled: z.boolean().default(false),
+    /** Folder `cursor_terminal_put_file` may read local files from. Absent means uploads are refused. */
+    inputRoot: z.string().trim().min(1).refine(isAbsolute, 'inputRoot must be an absolute path').optional(),
   }).refine(value => value.targets !== 'pinned' || value.agentId !== undefined,
     { message: 'agentId is required for pinned terminal targets', path: ['agentId'] }).optional(),
   /**

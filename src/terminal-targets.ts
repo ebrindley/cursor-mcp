@@ -83,6 +83,15 @@ export class TerminalTargets {
     } finally { target.inFlight--; }
   }
 
+  /** Run `work` against a retained target's command service, counted in flight so the context cannot retire under it. */
+  async withTerminal<T>(agentId: string, work: (terminal: TerminalService) => Promise<T>): Promise<T | { status: string; agentId: string }> {
+    if (this.closed) return { status: 'closed', agentId };
+    const target = this.targets.get(agentId);
+    if (!target) return { status: 'not_retained', agentId };
+    target.inFlight++;
+    try { return await work(target.terminal); } finally { target.inFlight--; }
+  }
+
   markDelivered(agentId: string, commandId: string, from: number, to: number, length: number) {
     this.targets.get(agentId)?.terminal.markDelivered(commandId, from, to, length);
   }

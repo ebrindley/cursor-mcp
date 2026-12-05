@@ -55,6 +55,8 @@ export async function readTrustedFile(
   path: string,
   maxBytes: number,
   scope?: WaitScope,
+  /** Test seam: runs between resolving the path and opening it, where a directory swap would matter. */
+  afterResolve?: () => Promise<void> | void,
 ): Promise<TrustedRead> {
   if (root.includes(NUL) || path.includes(NUL)) {
     throw new Error("path contains a NUL byte");
@@ -70,6 +72,7 @@ export async function readTrustedFile(
     }
     scope?.throwIfStopped();
     if (!(await stat(realFile)).isFile()) return { kind: "notFile" };
+    await afterResolve?.();
 
     const handle = await open(
       realFile,
@@ -78,6 +81,13 @@ export async function readTrustedFile(
     try {
       const info = await handle.stat();
       if (!info.isFile()) return { kind: "notFile" };
+      // O_NOFOLLOW covers only the last component. If a parent directory was swapped for a link after the check above,
+      // the open followed it, so the opened file must still be the one the path names inside the root.
+      const now = await realpath(realFile).catch(() => undefined);
+      const rel = now === undefined ? ".." : relative(realRoot, now);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return { kind: "outside" };
+      const named = await stat(now as string);
+      if (named.dev !== info.dev || named.ino !== info.ino) return { kind: "outside" };
       if (info.size > maxBytes) return { kind: "tooLarge", sizeBytes: info.size };
       // Read at most one byte past the limit. A file that grows after `stat`
       // cannot make this operation allocate or return an unbounded payload.

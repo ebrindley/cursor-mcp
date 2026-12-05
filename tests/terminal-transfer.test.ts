@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { PolicySchema } from '../src/config.js';
+import { MAX_COMMAND_BYTES, TerminalService } from '../src/terminal.js';
+import { TerminalFailure, type TerminalConnector, type TerminalPeer } from '../src/terminal-gateway.js';
+import { DOWNLOAD_CHUNK_BYTES, getFile, MAX_TRANSFER_BYTES, putFile, UPLOAD_CHUNK_BYTES, writeLocalFile, type TransferEnv } from '../src/terminal-transfer.js';
+import { registerTerminalTools } from '../src/tools/terminal.js';
+import { createWaitScope } from '../src/wait.js';
+
+const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+let dir: string;
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'cursor-mcp-transfer-')); });
+afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+/** A VM whose commands run in a real bash, with the PTY's CR translation applied to their output. */
+function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
+  const root = join(dir, 'vm');
+  mkdirSync(join(root, 'dst'), { recursive: true });
+  // The host running these tests may have a BSD mv. This stands in for the GNU one a Linux VM has: it answers
+  // --version and implements -T by refusing a destination that is a directory.
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'mv'), [
+    '#!/bin/bash',
+    options.gnuMv === false ? 'if [ "$1" = --version ]; then echo "mv: illegal option" >&2; exit 1; fi' : 'if [ "$1" = --version ]; then echo "mv (GNU coreutils) 9.4"; exit 0; fi',
+    'args=(); T=0; for a in "$@"; do if [ "$a" = -T ]; then T=1; else args+=("$a"); fi; done',
+    'if [ $T = 1 ] && [ -d "${args[${#args[@]}-1]}" ]; then echo "mv: cannot overwrite directory" >&2; exit 1; fi',
+    'exec /bin/mv "${args[@]}"', ''].join('\n'));
+  chmodSync(join(bin, 'mv'), 0o755);
+  const commands: string[] = [];
+  const hooks: { beforeRun?: (command: string) => void; lose?: (command: string) => boolean; hang?: (command: string) => boolean;
+    holdExit?: (command: string) => Promise<void> | undefined } = {};
+  let machine = 'machine-1';
+  let connects = 0, switchAfter = Infinity, ptys = 0;
+  const peer = (): TerminalPeer => {
+    let emit: ((event: Record<string, unknown>) => void) | undefined;
+    const buffered: Record<string, unknown>[] = [];
+    let end: (() => void) | undefined, lost = false;
+    const deliver = (event: Record<string, unknown>) => emit ? emit(event) : buffered.push(event);
+    return {
+      async unary(method, input, submitted) {
+        if (method !== 'SpawnPty') return method === 'ListPtys' ? { ptys: [] } : {};
+        submitted?.();
+        const command = (input.process as { args: string[] }).args[3]!;
+        commands.push(command);
+        hooks.beforeRun?.(command);
+        const drop = hooks.lose?.(command) ?? false;
+        // A command that never starts and never ends, until the caller gives up on it.
+        if (hooks.hang?.(command)) return { ptyId: `pty-${++ptys}` };
+        execFile('/bin/bash', ['--noprofile', '--norc', '-c', command], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}:/sbin:/usr/sbin:/usr/bin:/bin` }, maxBuffer: 1 << 24 },
+          async (error, stdout) => {
+            // A lost result: the command's effects are applied but no output or exit is ever seen.
+            if (drop) { lost = true; end?.(); return; }
+            deliver({ ptyData: { data: Buffer.from(stdout.replaceAll('\n', '\r\n')).toString('base64') } });
+            await hooks.holdExit?.(command);
+            const code = typeof error?.code === 'number' ? error.code : 0;
+            deliver({ ptyExited: code ? { exitCode: code } : {} });
+          });
+        return { ptyId: `pty-${++ptys}` };
+      },
+      stream(_method, _input, event, signal) {
+        emit = event;
+        for (const queued of buffered.splice(0)) event(queued);
+        return new Promise<void>((resolve, reject) => {
+          end = resolve;
+          if (lost) resolve();
+          signal.addEventListener('abort', () => reject(new TerminalFailure('request_cancelled')), { once: true });
+        });
+      },
+      close() {},
+    };
+  };
+  const connector: TerminalConnector = { async connect(expected) {
+    if (++connects > switchAfter) machine = 'machine-2';
+    if (expected !== undefined && expected !== machine) throw new TerminalFailure('machine_changed');
+    return { machineId: machine, peer: peer() };
+  } };
+  const service = new TerminalService('bc-test', connector, 65536, options.maxResults ?? 32);
+  const env = (): TransferEnv => ({ runner: service, scope: createWaitScope({ timeoutMs: 60000 }), agentId: 'bc-test' });
+  return { root, commands, hooks, service, env, remote: (name: string) => join(root, 'dst', name),
+    switchMachineAfter: (count: number) => { switchAfter = count; }, switchMachineNow: () => { machine = 'machine-2'; } };
+}
+
+function localFile(name: string, bytes: Buffer) {
+  const input = join(dir, 'input');
+  mkdirSync(input, { recursive: true });
+  writeFileSync(join(input, name), bytes);
+  return input;
+}
+const noPayload = (result: unknown, ...secrets: (Buffer | string)[]) => {
+  const text = JSON.stringify(result);
+  for (const secret of secrets) expect(text).not.toContain(typeof secret === 'string' ? secret : secret.toString('base64').slice(0, 64));
+};
+
+test('uploads in positioned chunks, verifies on the VM, and keeps payload, local paths and raw machine id out of the result', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES * 2 + 100), input = localFile('data.bin', bytes);
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(result).toMatchObject({ status: 'transferred', operation: 'put_file', bytes: bytes.length, sha256: sha(bytes), chunksTotal: 3,
+    chunksConfirmed: 3, chunksResent: 0, destinationVerified: true, stepsCompleted: ['preflight', 'chunks', 'verify', 'rename'] });
+  expect(result.machine).toMatch(/^[0-9a-f]{16}$/);
+  expect(typeof result.durationMs).toBe('number');
+  expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
+  expect(readdirSync(join(f.root, 'dst'))).toEqual(['data.bin']);
+  expect(f.commands.every(command => Buffer.byteLength(command) < MAX_COMMAND_BYTES)).toBe(true);
+  expect(Math.max(...f.commands.map(command => Buffer.byteLength(command)))).toBeLessThan(12000);
+  noPayload(result, bytes, 'machine-1', input);
+});
+
+test('a chunk whose result was lost is resent and lands once, in place', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES * 3), input = localFile('data.bin', bytes);
+  let lost = false;
+  // Chunk 1 is applied on the VM, then its output and exit are never observed.
+  f.hooks.lose = command => { if (!lost && command.includes('XFER chunk 1 ok')) { lost = true; return true; } return false; };
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(lost).toBe(true);
+  expect(result).toMatchObject({ status: 'transferred', chunksTotal: 3, chunksConfirmed: 3, chunksResent: 1 });
+  const stored = readFileSync(f.remote('data.bin'));
+  expect(stored.length).toBe(bytes.length);
+  expect(stored.equals(bytes)).toBe(true);
+});
+
+test('a machine change mid-transfer stops with what was done and leaves no destination', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES * 3), input = localFile('data.bin', bytes);
+  // Connects: preflight, chunk 0, chunk 1; the next one is on another machine.
+  f.switchMachineAfter(3);
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', chunksTotal: 3, chunksConfirmed: 2, stepsCompleted: ['preflight'], failedChunk: 2 });
+  expect(String(result.partPath)).toMatch(/\.part$/);
+  expect(existsSync(f.remote('data.bin'))).toBe(false);
+  expect(f.commands).toHaveLength(3);
+  noPayload(result, 'machine-1', 'machine-2');
+});
+
+test('refuses an existing destination unless overwrite is set', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(500), input = localFile('data.bin', bytes);
+  writeFileSync(f.remote('data.bin'), 'original');
+  const refused = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(refused).toMatchObject({ status: 'refused', reason: 'destination_exists', chunksConfirmed: 0 });
+  expect(readFileSync(f.remote('data.bin'), 'utf8')).toBe('original');
+  expect(readdirSync(join(f.root, 'dst'))).toEqual(['data.bin']);
+  const replaced = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: true });
+  expect(replaced).toMatchObject({ status: 'transferred', overwrite: true });
+  expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
+  mkdirSync(f.remote('folder'));
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('folder'), overwrite: true }))
+    .toMatchObject({ status: 'refused', reason: 'destination_is_directory' });
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: join(f.root, 'missing', 'x'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'directory_missing' });
+});
+
+test('a whole-file digest mismatch on the VM is never renamed into place', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES + 10), input = localFile('data.bin', bytes);
+  f.hooks.beforeRun = command => {
+    if (!command.includes('XFER verify')) return;
+    appendFileSync(readdirSync(join(f.root, 'dst')).map(name => join(f.root, 'dst', name)).find(path => path.endsWith('.part'))!, 'x');
+  };
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(result).toMatchObject({ status: 'unfinished', reason: 'digest_mismatch', chunksConfirmed: 2, stepsCompleted: ['preflight', 'chunks'] });
+  expect(existsSync(f.remote('data.bin'))).toBe(false);
+});
+
+test('an unacknowledged rename is judged by the destination digest', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(300), input = localFile('data.bin', bytes);
+  let lost = false;
+  f.hooks.lose = command => { if (!lost && command.includes('XFER mv done')) { lost = true; return true; } return false; };
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(lost).toBe(true);
+  expect(result).toMatchObject({ status: 'transferred', finalStepWasUncertain: true, destinationVerified: true });
+  expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
+});
+
+test('enforces the size cap in both directions before moving any chunk', { timeout: 60000 }, async () => {
+  const f = vm(), input = localFile('big.bin', Buffer.alloc(MAX_TRANSFER_BYTES + 1, 1));
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'big.bin', remotePath: f.remote('big.bin'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_file_too_large', maxBytes: MAX_TRANSFER_BYTES });
+  expect(f.commands).toHaveLength(0);
+  writeFileSync(f.remote('big.bin'), Buffer.alloc(MAX_TRANSFER_BYTES + 1, 2));
+  const exportRoot = join(dir, 'exports');
+  expect(await getFile(f.env(), { exportRoot, remotePath: f.remote('big.bin') }))
+    .toMatchObject({ status: 'refused', reason: 'remote_file_too_large', maxBytes: MAX_TRANSFER_BYTES });
+  expect(f.commands).toHaveLength(1);
+});
+
+test('uploads only from the configured input root', async () => {
+  const f = vm(), input = localFile('data.bin', randomBytes(10));
+  writeFileSync(join(dir, 'secret.txt'), 'outside');
+  expect(await putFile(f.env(), { inputRoot: undefined, localPath: 'data.bin', remotePath: f.remote('a'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'input_root_not_configured' });
+  expect(await putFile(f.env(), { inputRoot: input, localPath: join(dir, 'secret.txt'), remotePath: f.remote('a'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_path_outside_input_root' });
+  expect(await putFile(f.env(), { inputRoot: input, localPath: '../secret.txt', remotePath: f.remote('a'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_path_outside_input_root' });
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'absent.bin', remotePath: f.remote('a'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_file_absent' });
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: 'relative/a', overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'remote_path_invalid' });
+  expect(f.commands).toHaveLength(0);
+});
+
+test('downloads through CR translation, verifies locally, and never overwrites a local file', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = Buffer.concat([randomBytes(DOWNLOAD_CHUNK_BYTES), Buffer.from('\r\n\n\r'), randomBytes(500)]);
+  writeFileSync(f.remote('out.bin'), bytes);
+  const exportRoot = join(dir, 'exports');
+  mkdirSync(exportRoot);
+  const result = await getFile(f.env(), { exportRoot, remotePath: f.remote('out.bin') });
+  expect(result).toMatchObject({ status: 'transferred', operation: 'get_file', bytes: bytes.length, sha256: sha(bytes), chunksTotal: 2,
+    chunksConfirmed: 2, localFile: 'bc-test/files/out.bin', localDigestVerified: true });
+  expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'out.bin')).equals(bytes)).toBe(true);
+  noPayload(result, bytes, exportRoot, 'machine-1');
+  const again = await getFile(f.env(), { exportRoot, remotePath: f.remote('out.bin') });
+  expect(again).toMatchObject({ status: 'refused', reason: 'local_file_exists' });
+  expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'out.bin')).equals(bytes)).toBe(true);
+  expect(readdirSync(join(exportRoot, 'bc-test', 'files'))).toEqual(['out.bin']);
+  expect(await getFile(f.env(), { exportRoot: undefined, remotePath: f.remote('out.bin') })).toMatchObject({ reason: 'export_root_not_configured' });
+  expect(await getFile(f.env(), { exportRoot, remotePath: f.remote('out.bin'), localName: '../escape' })).toMatchObject({ reason: 'local_name_invalid' });
+});
+
+test('a download whose content changes mid-transfer fails the digest and writes nothing', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(DOWNLOAD_CHUNK_BYTES + 100);
+  writeFileSync(f.remote('out.bin'), bytes);
+  f.hooks.beforeRun = command => {
+    if (command.includes('XFER data 1')) writeFileSync(f.remote('out.bin'), Buffer.concat([bytes.subarray(0, DOWNLOAD_CHUNK_BYTES), randomBytes(100)]));
+  };
+  const exportRoot = join(dir, 'exports');
+  mkdirSync(exportRoot);
+  expect(await getFile(f.env(), { exportRoot, remotePath: f.remote('out.bin') })).toMatchObject({ status: 'unfinished', reason: 'digest_mismatch' });
+  expect(readdirSync(join(exportRoot, 'bc-test', 'files'))).toEqual([]);
+});
+
+test('tools register only with the grants execute needs, and put and get run through the MCP surface', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES + 7), input = localFile('data.bin', bytes), exportRoot = join(dir, 'exports');
+  mkdirSync(exportRoot);
+  const names = (policy: Record<string, unknown>) =>
+    registerTerminalTools(new McpServer({ name: 'fixture', version: '1' }), PolicySchema.parse(policy), '', f.service).filter(name => name.endsWith('_file'));
+  const terminal = { agentId: 'bc-test', executeEnabled: true }, profile = { terminal: { tools: ['*'] } };
+  expect(names({ terminal, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile }))
+    .toEqual(['cursor_terminal_put_file', 'cursor_terminal_get_file']);
+  // Both directions need the destructive grant, like execute.
+  expect(names({ terminal, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
+  expect(names({ terminal: { agentId: 'bc-test' }, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
+  expect(names({ terminal, deleteEnabled: true, defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_get_file'] } } }))
+    .toEqual(['cursor_terminal_get_file']);
+  expect(names({ deleteEnabled: true })).toEqual([]);
+
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, exportRoot, terminal: { ...terminal, inputRoot: input },
+    defaultProfile: 'terminal', profiles: profile }), '', f.service);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    expect((await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } })).structuredContent)
+      .toMatchObject({ status: 'not_retained' });
+    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    const put = await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } });
+    expect(put.structuredContent).toMatchObject({ status: 'transferred', agentId: 'bc-test', bytes: bytes.length });
+    expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
+    const get = await client.callTool({ name: 'cursor_terminal_get_file', arguments: { remotePath: f.remote('data.bin'), localName: 'copy.bin' } });
+    expect(get.structuredContent).toMatchObject({ status: 'transferred', localFile: 'bc-test/files/copy.bin' });
+    expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'copy.bin')).equals(bytes)).toBe(true);
+    const text = (get.content as Array<{ text: string }>)[0]!.text;
+    expect(text).toContain('"status":"transferred"');
+    expect(text).not.toContain(bytes.toString('base64').slice(0, 64));
+  } finally { await client.close(); await server.close(); f.service.close(); }
+});
+
+test('transfer output stays private: status, read and cancel never expose an in-flight transfer command, even with its exit held open', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(300), exportRoot = join(dir, 'exports');
+  writeFileSync(f.remote('out.bin'), bytes);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  f.hooks.holdExit = command => command.includes('XFER data 0') ? gate : undefined;
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, exportRoot, terminal: { agentId: 'bc-test', executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    const first = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent as { sessionId: string };
+    const pending = client.callTool({ name: 'cursor_terminal_get_file', arguments: { remotePath: f.remote('out.bin') } });
+    const internals = (f.service as unknown as { internals: Map<string, { bytes: Buffer }> }).internals;
+    // Chunk 0's data line has been delivered; only its exit event is withheld.
+    await vi.waitFor(() => expect([...internals.values()].some(op => op.bytes.length > 0)).toBe(true));
+    const id = [...internals.keys()][0]!;
+    const status = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent;
+    expect(status).toMatchObject({ activeCommandId: null, retainedResults: 0, transferActive: true });
+    expect(JSON.stringify(status)).not.toContain(id);
+    for (const name of ['cursor_terminal_read', 'cursor_terminal_cancel']) {
+      const result = await client.callTool({ name, arguments: { sessionId: first.sessionId, commandId: id } });
+      expect(result.structuredContent).toMatchObject({ status: 'not_retained' });
+      expect(JSON.stringify(result)).not.toMatch(/XFER|internal-/);
+    }
+    // The cancel attempt did not touch the transfer, and a second command is told why it waits.
+    const busy = await f.service.handle({ operation: 'execute', sessionId: first.sessionId, commandId: 'other', command: 'true', timeoutMs: 1000 });
+    expect(busy).toMatchObject({ status: 'busy', activeCommandId: null, reason: 'file_transfer_in_progress' });
+    release();
+    expect((await pending).structuredContent).toMatchObject({ status: 'transferred' });
+    expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'out.bin')).equals(bytes)).toBe(true);
+  } finally { release(); await client.close(); await server.close(); f.service.close(); }
+});
+
+test('two uploads to one path stage privately, so an interleaved upload cannot empty the other', { timeout: 60000 }, async () => {
+  const f = vm(), a = randomBytes(UPLOAD_CHUNK_BYTES + 5), b = randomBytes(700);
+  const input = localFile('a.bin', a); localFile('b.bin', b);
+  const env = f.env(), real = env.runner;
+  let second: Record<string, unknown> | undefined;
+  // The first upload's slot is free between its verify and its rename; the second runs completely in that gap.
+  env.runner = { async runPinned(command, timeoutMs, machine, scope) {
+    if (command.includes('XFER mv') && !second)
+      second = await putFile(f.env(), { inputRoot: input, localPath: 'b.bin', remotePath: f.remote('data.bin'), overwrite: true });
+    return real.runPinned(command, timeoutMs, machine, scope);
+  } };
+  const first = await putFile(env, { inputRoot: input, localPath: 'a.bin', remotePath: f.remote('data.bin'), overwrite: true });
+  expect(second).toMatchObject({ status: 'transferred' });
+  expect(first).toMatchObject({ status: 'transferred', destinationVerified: true });
+  expect(readFileSync(f.remote('data.bin')).equals(a)).toBe(true);
+  expect(readdirSync(join(f.root, 'dst'))).toEqual(['data.bin']);
+});
+
+test('the rename targets exactly the destination path, so a directory that appears there receives nothing', { timeout: 60000 }, async () => {
+  for (const overwrite of [false, true]) {
+    const f = vm(), input = localFile('data.bin', randomBytes(300));
+    f.hooks.beforeRun = command => { if (command.includes('XFER mv')) mkdirSync(f.remote('data.bin')); };
+    const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite });
+    expect(result).toMatchObject({ status: 'unfinished', reason: 'rename_destination_is_directory' });
+    expect(readdirSync(f.remote('data.bin'))).toEqual([]);
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);
+  }
+});
+
+test('a VM without GNU mv is refused before anything is staged', { timeout: 60000 }, async () => {
+  const f = vm({ gnuMv: false }), input = localFile('data.bin', randomBytes(10));
+  expect(await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'tool_missing' });
+  expect(readdirSync(join(f.root, 'dst'))).toEqual([]);
+});
+
+test('a machine replaced during a chunk is reported as a machine change, not an output failure', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES * 2), input = localFile('data.bin', bytes);
+  f.hooks.lose = command => { if (command.includes('XFER chunk 1 ok')) { f.switchMachineNow(); return true; } return false; };
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', failedChunk: 1, chunksConfirmed: 1, chunksResent: 0 });
+});
+
+test('a machine replaced after an unacknowledged rename keeps the fact that the rename may have run', { timeout: 60000 }, async () => {
+  const f = vm(), input = localFile('data.bin', randomBytes(300));
+  f.hooks.lose = command => command.includes('XFER mv done');
+  // Connects: preflight, chunk, verify, rename, cleanup of the lost rename; the destination check is the next.
+  f.switchMachineAfter(5);
+  const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });
+  expect(existsSync(f.remote('data.bin'))).toBe(true);
+});
+
+test('cancelled transfers leave no result slot behind, so ordinary execute is never refused for capacity', { timeout: 60000 }, async () => {
+  const f = vm({ maxResults: 1 }), input = localFile('data.bin', randomBytes(10));
+  f.hooks.hang = () => true;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const env = { ...f.env(), scope: createWaitScope({ timeoutMs: 150 }) };
+    expect(await putFile(env, { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false }))
+      .toMatchObject({ status: 'unfinished', reason: 'deadline' });
+    await vi.waitFor(() => expect(f.service.canRetire).toBe(true));
+    expect(f.service.retention.retainedResults).toBe(0);
+  }
+  delete f.hooks.hang;
+  const started = await f.service.handle({ operation: 'execute', sessionId: f.service.sessionId, commandId: 'ordinary', command: 'true', timeoutMs: 5000 });
+  expect(started.status).toBe('command');
+  await vi.waitFor(async () => expect(await f.service.handle({ operation: 'read', sessionId: f.service.sessionId, commandId: 'ordinary' })).toMatchObject({ state: 'finished' }));
+});
+
+test('a download never publishes after cancellation or beside a swapped directory', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(300), exportRoot = join(dir, 'exports'), outside = join(dir, 'outside');
+  mkdirSync(outside);
+  writeFileSync(f.remote('out.bin'), bytes);
+  // Cancelled once the last chunk has arrived: nothing may be opened or linked locally.
+  const env = f.env(), real = env.runner;
+  env.runner = { async runPinned(command, timeoutMs, machine, scope) {
+    const run = await real.runPinned(command, timeoutMs, machine, scope);
+    if (command.includes('XFER data 0')) scope.stop('caller_cancelled');
+    return run;
+  } };
+  expect(await getFile(env, { exportRoot, remotePath: f.remote('out.bin') })).toMatchObject({ status: 'unfinished', reason: 'cancelled' });
+  expect(readdirSync(join(exportRoot, 'bc-test', 'files'))).toEqual([]);
+
+  // Cancelled between the partial and the link: the partial is removed and no final file appears.
+  const files = join(dir, 'guarded');
+  mkdirSync(files);
+  let calls = 0;
+  expect(await writeLocalFile(join(files, 'x.bin'), bytes, { stop: () => (++calls > 1 ? 'caller_cancelled' : undefined), valid: async () => true })).toBe('cancelled');
+  expect(readdirSync(files)).toEqual([]);
+
+  // A files directory swapped for a link mid-transfer: refused, and nothing lands where the link points.
+  const swapped = vm(), big = randomBytes(DOWNLOAD_CHUNK_BYTES + 10);
+  writeFileSync(swapped.remote('big.bin'), big);
+  swapped.hooks.beforeRun = command => {
+    if (!command.includes('XFER data 1')) return;
+    renameSync(join(exportRoot, 'bc-test', 'files'), join(exportRoot, 'bc-test', 'files.moved'));
+    symlinkSync(outside, join(exportRoot, 'bc-test', 'files'));
+  };
+  expect(await getFile(swapped.env(), { exportRoot, remotePath: swapped.remote('big.bin') })).toMatchObject({ status: 'unfinished', reason: 'export_directory_unsafe' });
+  expect(readdirSync(outside)).toEqual([]);
+});
+
+test('a symlinked agent directory in the export root is never followed or filled', { timeout: 60000 }, async () => {
+  const f = vm(), exportRoot = join(dir, 'exports'), outside = join(dir, 'outside');
+  mkdirSync(exportRoot); mkdirSync(outside);
+  symlinkSync(outside, join(exportRoot, 'bc-test'));
+  writeFileSync(f.remote('out.bin'), randomBytes(50));
+  expect(await getFile(f.env(), { exportRoot, remotePath: f.remote('out.bin') })).toMatchObject({ status: 'refused', reason: 'export_directory_unsafe' });
+  expect(readdirSync(outside)).toEqual([]);
+  expect(f.commands).toHaveLength(0);
+});
