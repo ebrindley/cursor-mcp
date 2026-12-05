@@ -7,20 +7,23 @@
  *   (never appends), so a resent chunk rewrites the same bytes at the same offset and cannot duplicate or shift data.
  * - Each command is its own PTY and the gateway can move between machines. The machine observed by the first command
  *   is pinned for every later one; a change stops the transfer and reports what was done.
- * - Results carry counts, digests and a machine fingerprint, never payload bytes, raw machine identity or local paths.
+ * - Results carry counts, digests and a machine fingerprint, never payload bytes or raw machine identity. They do carry
+ *   the local destination of a download, which the caller chose or defaulted to and needs because a collision renames it.
+ * - Where files come from and land is settled by `FileSettings` (limits, roots, defaults), never read from the policy here.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
-import { join, posix } from 'node:path';
-import { EXPORT_ID, publish, writeFully } from './export-store.js';
+import { lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { publish, writeFully } from './export-store.js';
 import { PolicyError } from './errors.js';
+import type { FileSettings } from './file-settings.js';
+import { markDownloaded, secretPathReason } from './local-dirs.js';
 import { terminalCost } from './terminal-output.js';
 import { MAX_COMMAND_BYTES, type PinnedRun } from './terminal.js';
 import { readTrustedFile } from './trusted-folder.js';
 import type { WaitScope } from './wait.js';
 
-/** Per-file cap for either direction. */
-export const MAX_TRANSFER_BYTES = 1024 * 1024;
 /** Raw bytes per upload command; about 10.9 KB of base64, well inside MAX_COMMAND_BYTES with the wrapper. */
 export const UPLOAD_CHUNK_BYTES = 8192;
 /** Raw bytes per download command; its base64 output stays well under the 64 KiB a command retains. */
@@ -29,9 +32,8 @@ export const DOWNLOAD_CHUNK_BYTES = 24576;
 const CHUNK_ATTEMPTS = 3;
 const CHUNK_TIMEOUT_MS = 20000;
 const STEP_TIMEOUT_MS = 30000;
-/** Ceiling on one whole transfer call. */
-export const MAX_TRANSFER_MS = 10 * 60 * 1000;
-const LOCAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Highest " (n)" suffix tried when a download's name is taken. */
+const MAX_RENAMES = 999;
 
 export interface TransferEnv {
   runner: { runPinned(command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope): Promise<PinnedRun> };
@@ -40,13 +42,24 @@ export interface TransferEnv {
   progress?: (message: string) => void;
 }
 
+/**
+ * Cursor's gateway can report a command's exit before it has read the command's last output from the PTY, and that
+ * tail is then lost: measured at 6 of 20 download chunks (about 32 KB of output each), 0 of 20 with a 0.3 s pause
+ * before exit. Download chunk commands, the only ones with large output, end with that pause; they change nothing,
+ * and the other steps print one short line whose loss the uncertain-step handling already covers. Mutable only so
+ * the test fixtures, whose simulated VM has no such race, can skip the wait.
+ */
+export const TRANSFER_TUNING = { flushSeconds: 0.3 };
+
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const chunkCount = (size: number, chunk: number) => Math.ceil(size / chunk);
 
+// eslint-disable-next-line no-control-regex
+const unsafeRemoteChars = (path: string) => Buffer.byteLength(path) > 1024 || /[\x00-\x1f\x7f]/.test(path);
+
 function remotePathProblem(path: string): string | undefined {
-  // eslint-disable-next-line no-control-regex
-  if (!path.startsWith('/') || Buffer.byteLength(path) > 1024 || /[\x00-\x1f\x7f]/.test(path)) return 'remote_path_invalid';
+  if (!path.startsWith('/') || unsafeRemoteChars(path)) return 'remote_path_invalid';
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (!name || name === '.' || name === '..' || Buffer.byteLength(name) > 200) return 'remote_path_invalid';
   return undefined;
@@ -120,34 +133,115 @@ async function confirmedChunk(pinned: Pinned, report: Report, command: string, e
   return { ok: false, reason: last };
 }
 
-export interface PutArgs { inputRoot: string | undefined; localPath: string; remotePath: string; overwrite: boolean }
+/** Whole path components: equal, or below. A sibling such as `/x/Downloads-evil` is not inside `/x/Downloads`. */
+function within(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** The first of `roots` whose real path contains `realPath`, as that real path. */
+async function containingRoot(roots: readonly string[], realPath: string): Promise<string | undefined> {
+  for (const root of roots) {
+    const real = await realpath(root).catch(() => undefined);
+    if (real !== undefined && within(real, realPath)) return real;
+  }
+  return undefined;
+}
+
+const trimSlash = (path: string) => path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+const joinRemote = (dir: string, rel: string) => `${dir.endsWith('/') ? dir : `${dir}/`}${rel}`;
+
+/**
+ * Where a VM path points before the VM is asked: `abs` when it is already known, else `rel` against the VM user's home.
+ * `dirIntent` marks a path the caller meant as a folder (omitted, `.`, or a trailing slash).
+ */
+function remoteTarget(raw: string | undefined, remoteDir: string | undefined): { abs?: string; rel?: string; dirIntent: boolean } {
+  // Joined, never normalized: collapsing `..` here would skip a symlink the VM follows before it.
+  const home = (dirIntent: boolean) => remoteDir !== undefined ? { abs: trimSlash(remoteDir), dirIntent } : { rel: '', dirIntent };
+  if (raw === undefined) return home(true);
+  const dirIntent = raw.endsWith('/'), path = trimSlash(raw);
+  if (raw.startsWith('/')) return { abs: path, dirIntent };
+  if (path === '.' || path === './') return home(true);
+  return remoteDir !== undefined ? { abs: joinRemote(remoteDir, path), dirIntent } : { rel: path, dirIntent };
+}
+
+type Probe = { ok: true; path: string; isDir: boolean } | { ok: false; reason: string; uncertain: boolean };
+
+/**
+ * One read-only command that settles a VM path: a relative one resolves against the VM user's home, and the answer says
+ * whether the result already is a directory. The path comes back base64-encoded on the XFER line so spaces survive.
+ */
+async function probeRemote(pinned: Pinned, target: { abs?: string; rel?: string }, remoteDir: string | undefined): Promise<Probe> {
+  const step = await pinned.run([
+    `ABS=${quote(target.abs ?? '')}; REL=${quote(target.rel ?? '')}; B=${quote(remoteDir ?? '')}`,
+    `command -v base64 >/dev/null 2>&1 || { echo "XFER dest tool_missing"; exit 0; }`,
+    `if [ -n "$ABS" ]; then P=$ABS; else`,
+    `  [ -n "$B" ] || { B=\${HOME:-}; [ -n "$B" ] || B=$(cd ~ 2>/dev/null && pwd); }`,
+    `  case "$B" in /*) ;; *) echo "XFER dest home_unknown"; exit 0;; esac`,
+    `  if [ -n "$REL" ]; then P=\${B%/}/$REL; else P=$B; fi`,
+    `fi`,
+    `if [ -d "$P" ]; then d=dir; else d=file; fi`,
+    `echo "XFER dest $(printf '%s' "$P" | base64 | tr -d '\\n\\r') $d"`,
+  ].join('\n'), STEP_TIMEOUT_MS);
+  if (!step.ok) return step;
+  const encoded = step.fields[1] ?? '';
+  if (encoded === '' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded))
+    return { ok: false, reason: encoded || 'probe_failed', uncertain: false };
+  const path = trimSlash(Buffer.from(encoded, 'base64').toString('utf8'));
+  return { ok: true, path, isDir: step.fields[2] === 'dir' };
+}
+
+export interface PutArgs { settings: FileSettings; localPath: string; remotePath?: string; overwrite: boolean }
 
 export async function putFile(env: TransferEnv, args: PutArgs): Promise<Record<string, unknown>> {
+  const { settings } = args;
   const pinned = new Pinned(env);
-  const base = { remotePath: args.remotePath, overwrite: args.overwrite };
+  const base: Record<string, unknown> = { ...(args.remotePath !== undefined ? { remotePath: args.remotePath } : {}), overwrite: args.overwrite };
   const early = (reason: string, extra: Record<string, unknown> = {}) =>
     new Report('put_file', pinned, base, 0, UPLOAD_CHUNK_BYTES).refused(reason, extra);
-  if (args.inputRoot === undefined) return early('input_root_not_configured');
-  const problem = remotePathProblem(args.remotePath);
-  if (problem) return early(problem);
+  if (settings.uploadRoots.length === 0) return early('upload_roots_empty');
+  // A path with no ambiguity is checked before anything is read or asked of the VM.
+  if (args.remotePath !== undefined && (unsafeRemoteChars(args.remotePath) ||
+    (args.remotePath.startsWith('/') && !/(?:^|\/)\.{0,2}$/.test(args.remotePath) && remotePathProblem(args.remotePath)))) return early('remote_path_invalid');
+  const abs = resolve(args.localPath);
   let bytes: Buffer;
   try {
-    const read = await readTrustedFile(args.inputRoot, args.localPath, MAX_TRANSFER_BYTES, env.scope);
-    if (read.kind === 'tooLarge') return early('local_file_too_large', { maxBytes: MAX_TRANSFER_BYTES });
-    if (read.kind !== 'ok') return early(read.kind === 'absent' ? 'local_file_absent' : read.kind === 'outside' ? 'local_path_outside_input_root' : 'local_not_a_file');
+    const real = await realpath(abs);
+    // Both: a harmless-looking link to a secret, and a secret-named link to anything, are refused.
+    const secret = secretPathReason(abs, homedir()) ?? secretPathReason(real, homedir());
+    if (secret !== undefined) return early('local_path_secret', { detail: secret });
+    const root = await containingRoot(settings.uploadRoots, real);
+    if (root === undefined) return early('local_path_outside_upload_roots');
+    const read = await readTrustedFile(root, real, settings.maxFileBytes, env.scope);
+    if (read.kind === 'tooLarge') return early('local_file_too_large', { maxBytes: settings.maxFileBytes });
+    if (read.kind !== 'ok') return early(read.kind === 'absent' ? 'local_file_absent' : read.kind === 'outside' ? 'local_path_outside_upload_roots' : 'local_not_a_file');
     bytes = read.bytes;
-  } catch { return early('local_read_failed'); }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return early(code === 'ENOENT' || code === 'ENOTDIR' ? 'local_file_absent' : 'local_read_failed');
+  }
+
+  // The destination is settled on the VM, where "home" and "already a directory" are known. The preflight below still
+  // guards the race in which the destination changes afterwards.
+  const target = remoteTarget(args.remotePath, settings.remoteDir);
+  const probe = await probeRemote(pinned, target, settings.remoteDir);
+  if (!probe.ok) return probe.uncertain ? new Report('put_file', pinned, base, 0, UPLOAD_CHUNK_BYTES).unfinished(probe.reason) : early(probe.reason);
+  const remotePath = target.dirIntent || probe.isDir ? joinRemote(probe.path, basename(abs)) : probe.path;
+  base.remotePath = remotePath;
+  const problem = remotePathProblem(remotePath);
+  if (problem) return early(problem);
+  const dest = quote(remotePath);
 
   const digest = sha256(bytes);
   const total = chunkCount(bytes.length, UPLOAD_CHUNK_BYTES);
   // Private to this transfer: another upload to the same path stages elsewhere, so neither can clobber the other's file.
-  const part = `${args.remotePath}.cursor-mcp-${randomUUID().replaceAll('-', '').slice(0, 16)}.part`;
+  const part = `${remotePath}.cursor-mcp-${randomUUID().replaceAll('-', '').slice(0, 16)}.part`;
   const report = new Report('put_file', pinned, { ...base, bytes: bytes.length, sha256: digest }, total, UPLOAD_CHUNK_BYTES);
-  const dest = quote(args.remotePath), partQ = quote(part);
+  const partQ = quote(part);
 
   // Step 1 observes the machine. It refuses before touching anything when the destination is unusable.
   const pre = await pinned.run([
-    `D=${dest}; P=${partQ}; OW=${args.overwrite ? 1 : 0}; DIR=${quote(posix.dirname(args.remotePath))}`,
+    `D=${dest}; P=${partQ}; OW=${args.overwrite ? 1 : 0}; DIR=${quote(posix.dirname(remotePath))}`,
     `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
     // mv -T renames onto exactly the destination path; without it a directory that appears there would receive the file.
     `mv --version 2>/dev/null | grep -q 'GNU coreutils' || { echo "XFER pre tool_missing"; exit 0; }`,
@@ -222,23 +316,38 @@ export async function putFile(env: TransferEnv, args: PutArgs): Promise<Record<s
   return report.unfinished('rename_unconfirmed', { partPath: part, renameMayHaveRun: true, destinationChecked: check.ok });
 }
 
-export interface GetArgs { exportRoot: string | undefined; remotePath: string; localName?: string }
+export interface GetArgs { settings: FileSettings; remotePath: string; localPath?: string }
 
 export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<string, unknown>> {
+  const { settings } = args;
   const pinned = new Pinned(env);
-  const base = { remotePath: args.remotePath };
+  const raw = args.remotePath;
+  const base: Record<string, unknown> = { remotePath: raw };
   const early = (reason: string, extra: Record<string, unknown> = {}) =>
     new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).refused(reason, extra);
-  if (args.exportRoot === undefined) return early('export_root_not_configured');
-  const problem = remotePathProblem(args.remotePath);
-  if (problem) return early(problem);
-  const name = args.localName ?? args.remotePath.slice(args.remotePath.lastIndexOf('/') + 1);
-  if (!LOCAL_NAME.test(name) || name.endsWith('.partial')) return early('local_name_invalid');
-  if (!EXPORT_ID.test(env.agentId)) return early('agent_id_invalid');
-  const target = await prepareLocal(args.exportRoot, env.agentId, name);
+  // The file's own name must be sound however the rest of the path is settled.
+  const named = unsafeRemoteChars(raw) ? 'remote_path_invalid' : remotePathProblem(raw.startsWith('/') ? raw : `/${raw}`);
+  if (named) return early(named);
+  // A relative path with no configured folder is settled on the VM, after the local destination has been checked.
+  const needsHome = !raw.startsWith('/') && settings.remoteDir === undefined;
+  let remote = needsHome ? '' : raw.startsWith('/') ? raw : joinRemote(settings.remoteDir!, raw);
+  if (!needsHome) {
+    const problem = remotePathProblem(remote);
+    if (problem) return early(problem);
+  }
+  const target = await planLocal(settings, args.localPath, posix.basename(raw));
   if ('refusal' in target) return early(target.refusal);
 
-  const file = quote(args.remotePath);
+  if (needsHome) {
+    const probe = await probeRemote(pinned, remoteTarget(raw, undefined), undefined);
+    if (!probe.ok) return probe.uncertain ? new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).unfinished(probe.reason) : early(probe.reason);
+    remote = probe.path;
+    const problem = remotePathProblem(remote);
+    if (problem) return early(problem);
+  }
+  base.remotePath = remote;
+
+  const file = quote(remote);
   const pre = await pinned.run([
     `F=${file}`,
     `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
@@ -246,13 +355,13 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
     `[ -f "$F" ] || { echo "XFER pre remote_not_a_file"; exit 0; }`,
     `[ -r "$F" ] || { echo "XFER pre remote_not_readable"; exit 0; }`,
     `n=$(wc -c < "$F" | tr -d ' ')`,
-    `[ "$n" -le ${MAX_TRANSFER_BYTES} ] || { echo "XFER pre remote_file_too_large $n"; exit 0; }`,
+    `[ "$n" -le ${settings.maxFileBytes} ] || { echo "XFER pre remote_file_too_large $n"; exit 0; }`,
     `h=$(sha256sum < "$F" | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (!pre.ok) return new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).unfinished(pre.reason);
-  if (pre.fields[1] !== 'ok') return early(pre.fields[1] ?? 'preflight_failed', pre.fields[1] === 'remote_file_too_large' ? { maxBytes: MAX_TRANSFER_BYTES } : {});
+  if (pre.fields[1] !== 'ok') return early(pre.fields[1] ?? 'preflight_failed', pre.fields[1] === 'remote_file_too_large' ? { maxBytes: settings.maxFileBytes } : {});
   const size = Number(pre.fields[2]), digest = pre.fields[3] ?? '';
-  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_TRANSFER_BYTES || !/^[0-9a-f]{64}$/.test(digest)) return early('preflight_invalid');
+  if (!Number.isSafeInteger(size) || size < 0 || size > settings.maxFileBytes || !/^[0-9a-f]{64}$/.test(digest)) return early('preflight_invalid');
 
   const total = chunkCount(size, DOWNLOAD_CHUNK_BYTES);
   const report = new Report('get_file', pinned, { ...base, bytes: size, sha256: digest }, total, DOWNLOAD_CHUNK_BYTES);
@@ -266,6 +375,8 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
       `printf 'XFER data ${index} '`,
       `dd if="$F" bs=${DOWNLOAD_CHUNK_BYTES} skip=${index} count=1 2>/dev/null | base64 | tr -d '\\n\\r'`,
       `printf '\\n'`,
+      // Best effort: a sleep that takes only whole seconds falls back to one, and the pause never sets the exit status.
+      `sleep ${TRANSFER_TUNING.flushSeconds} 2>/dev/null || sleep 1 2>/dev/null || :`,
     ].join('\n');
     if (env.scope.stopReason()) return report.unfinished(env.scope.stopReason() === 'deadline' ? 'deadline' : 'cancelled');
     let decoded: Buffer | undefined;
@@ -285,77 +396,138 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
   const bytes = Buffer.concat(parts);
   if (bytes.length !== size || sha256(bytes) !== digest) return report.unfinished('digest_mismatch');
   report.steps.push('verify');
-  const written = await writeLocalFile(target.final, bytes, { stop: () => env.scope.stopReason(), valid: target.valid });
-  if (written) return report.unfinished(written);
+  const written = await writeLocalFile(target.destination, bytes, { stop: () => env.scope.stopReason(), valid: target.valid });
+  if (!written.ok) return report.unfinished(written.reason);
   report.steps.push('write');
-  return report.result('transferred', { localFile: `${env.agentId}/files/${name}`, localDigestVerified: true });
+  return report.result('transferred', { localPath: written.path, ...(written.renamed ? { renamed: true } : {}), quarantine: written.quarantine, localDigestVerified: true });
 }
 
 export interface LocalGuard {
   /** A stop reason once the call was cancelled or ran out of time. */
   stop: () => string | undefined;
-  /** Whether the export directories still are the real ones under the root. */
+  /** Whether the destination folder still is the real one, inside the root it was admitted under. */
   valid: () => Promise<boolean>;
 }
 
-/** An existing directory that is not a symlink and resolves to itself. */
-async function realDirectory(path: string): Promise<boolean> {
-  const info = await lstat(path).catch(() => undefined);
-  return info?.isDirectory() === true && await realpath(path).catch(() => undefined) === path;
+export interface LocalDestination {
+  /** Real path of the destination folder. */
+  dir: string;
+  /** The wanted file name, before any " (n)" suffix. */
+  name: string;
+  /** The suffix number to try first; the advisory check already found lower ones taken. */
+  index: number;
+  onCollision: 'rename' | 'fail';
+  quarantine: boolean;
 }
 
-/** One directory level, created only when absent. mkdir never follows a symlink, so a planted link surfaces as EEXIST. */
-async function ensureDirectory(path: string): Promise<boolean> {
-  if (!await lstat(path).catch(() => undefined)) {
-    await mkdir(path, { mode: 0o700 }).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; });
-  }
-  return realDirectory(path);
+export type LocalWrite =
+  | { ok: true; path: string; renamed: boolean; quarantine: 'set' | 'unsupported' | 'failed' | 'off' }
+  | { ok: false; reason: string };
+
+// eslint-disable-next-line no-control-regex
+const badLocalName = (name: string) => !name || name === '.' || name === '..' || name.includes('/') || (process.platform === 'win32' && name.includes('\\')) ||
+  /[\x00-\x1f\x7f-\x9f]/.test(name) || Buffer.byteLength(name) > 255;
+
+/** `name (n).ext`, split at the last dot unless the name starts with its only dot (`.bashrc (1)`). */
+function numbered(name: string, n: number): string {
+  if (n === 0) return name;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
 }
 
-/** `<root>/<agentId>/files/`, each level checked before anything is created under it, and the target must not exist. */
-async function prepareLocal(root: string, agentId: string, name: string):
-  Promise<{ refusal: string } | { final: string; valid: () => Promise<boolean> }> {
+const exists = (path: string) => lstat(path).then(() => true, () => false);
+
+/**
+ * Settles the local destination before the VM is touched: the folder must exist (only the default download folder is
+ * ever created) and, by real path, sit inside a download root. The name check against existing files is advisory;
+ * the link at publish time is the definitive one.
+ */
+async function planLocal(settings: FileSettings, localPath: string | undefined, remoteName: string):
+  Promise<{ refusal: string } | { destination: LocalDestination; valid: () => Promise<boolean> }> {
   try {
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    const realRoot = await realpath(root);
-    const agentDir = join(realRoot, agentId), filesDir = join(agentDir, 'files');
-    if (!await ensureDirectory(agentDir) || !await ensureDirectory(filesDir)) return { refusal: 'export_directory_unsafe' };
-    const final = join(filesDir, name);
-    if (await lstat(final).then(() => true, () => false)) return { refusal: 'local_file_exists' };
-    const valid = async () => await realpath(root).catch(() => undefined) === realRoot && await realDirectory(agentDir) && await realDirectory(filesDir);
-    return { final, valid };
-  } catch { return { refusal: 'export_root_unavailable' }; }
+    const downloadDir = settings.downloadDir;
+    const fromDefault = localPath === undefined || !isAbsolute(localPath);
+    if (fromDefault && downloadDir === undefined) return { refusal: 'download_dir_not_configured' };
+    const wantsFolder = localPath !== undefined && (localPath.endsWith('/') || (process.platform === 'win32' && localPath.endsWith('\\')));
+    const target = localPath === undefined ? downloadDir! : resolve(downloadDir ?? '', localPath);
+    if (downloadDir !== undefined && (fromDefault || target === downloadDir || dirname(target) === downloadDir)) {
+      await mkdir(downloadDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    }
+    const info = await stat(target).catch(() => undefined);
+    if (localPath === undefined && info?.isDirectory() !== true) return { refusal: 'local_directory_missing' };
+    const asFolder = wantsFolder || info?.isDirectory() === true;
+    const dir = asFolder ? target : dirname(target);
+    const name = asFolder ? remoteName : basename(target);
+    if (!((asFolder ? info : await stat(dir).catch(() => undefined))?.isDirectory())) return { refusal: 'local_directory_missing' };
+    if (badLocalName(name)) return { refusal: 'local_name_invalid' };
+    const realDir = await realpath(dir);
+    const root = await containingRoot(settings.downloadRoots, realDir);
+    if (root === undefined) return { refusal: 'local_path_outside_download_roots' };
+    let index = 0;
+    while (index <= MAX_RENAMES && await exists(join(realDir, numbered(name, index)))) {
+      if (settings.onCollision === 'fail' || index === MAX_RENAMES) return { refusal: 'local_file_exists' };
+      index++;
+    }
+    const valid = async () => {
+      const [now, rootNow] = await Promise.all([realpath(dir).catch(() => undefined), realpath(root).catch(() => undefined)]);
+      return now === realDir && rootNow !== undefined && within(rootNow, now);
+    };
+    return { destination: { dir: realDir, name, index, onCollision: settings.onCollision, quarantine: settings.quarantine }, valid };
+  } catch { return { refusal: 'local_directory_missing' }; }
 }
 
 /**
- * Never replaces an existing file: written to a private partial, then published with a non-replacing link.
- * The guard is consulted before the partial is opened and again before the link, so a cancelled call or a swapped
- * directory publishes nothing. An unsafe directory also keeps the cleanup away from whatever the path now resolves to.
+ * Never replaces an existing file: written to a private partial in the destination folder, then published with a
+ * non-replacing link. The guard is consulted before the partial is opened and again before the link, so a cancelled
+ * call or a swapped directory publishes nothing. An unsafe directory also keeps the cleanup away from whatever the
+ * path now resolves to. When another file takes the name meanwhile, rename mode moves on to the next " (n)" name.
  */
-export async function writeLocalFile(final: string, bytes: Buffer, guard: LocalGuard): Promise<string | undefined> {
-  const partial = `${final}.partial`;
+export async function writeLocalFile(dest: LocalDestination, bytes: Buffer, guard: LocalGuard): Promise<LocalWrite> {
+  // Long names must still leave room for the partial's own decoration within the 255-byte limit of one path component.
+  const stem = Buffer.from(dest.name).subarray(0, 180).toString();
+  const partial = join(dest.dir, `.${stem}.cursor-mcp-${randomUUID().replaceAll('-', '').slice(0, 16)}.partial`);
   const refuse = async (): Promise<string | undefined> => {
     const stopped = guard.stop();
     if (stopped !== undefined) return stopped === 'deadline' ? 'deadline' : 'cancelled';
-    return await guard.valid() ? undefined : 'export_directory_unsafe';
+    return await guard.valid() ? undefined : 'local_directory_unsafe';
   };
   const early = await refuse();
-  if (early) return early;
+  if (early) return { ok: false, reason: early };
   let handle;
   try { handle = await open(partial, 'wx', 0o600); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'local_partial_exists' : 'local_write_failed'; }
+  catch (error) { return { ok: false, reason: (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'local_partial_exists' : 'local_write_failed' }; }
   const discard = async () => { if (await guard.valid()) await unlink(partial).catch(() => {}); };
   try {
     await writeFully(handle, bytes);
     await handle.close(); handle = undefined;
+    // The mark is on the partial's inode, so the published hard link carries it. A failed mark never fails the transfer.
+    const quarantine = dest.quarantine ? await markDownloaded(partial).catch(() => 'failed' as const) : 'off' as const;
     const late = await refuse();
-    if (late) { await discard(); return late; }
-    await publish(partial, final);
-    return undefined;
-  } catch (error) {
+    if (late) { await discard(); return { ok: false, reason: late }; }
+    for (let index = dest.index; index <= MAX_RENAMES; index++) {
+      if (index > dest.index && dest.onCollision === 'fail') break;
+      const candidate = numbered(dest.name, index);
+      if (Buffer.byteLength(candidate) > 255) break;
+      const stopped = await refuse();
+      if (stopped) { await discard(); return { ok: false, reason: stopped }; }
+      const path = join(dest.dir, candidate);
+      try {
+        // publish checks the stop reason last, right before the link, so a late cancel publishes nothing.
+        const published = await publish(partial, path, guard.stop);
+        if (!published.linked) { await discard(); return { ok: false, reason: guard.stop() === 'deadline' ? 'deadline' : 'cancelled' }; }
+        // A stop just after the link leaves only the hidden partial behind; the published file is whole.
+        if (!published.partialRemoved) await discard();
+        return { ok: true, path, renamed: index > 0, quarantine };
+      } catch (error) {
+        if (!(error instanceof PolicyError)) throw error;
+      }
+    }
+    await discard();
+    return { ok: false, reason: 'local_file_exists' };
+  } catch {
     await handle?.close().catch(() => {});
     await discard();
-    return error instanceof PolicyError ? 'local_file_exists' : 'local_write_failed';
+    return { ok: false, reason: 'local_write_failed' };
   }
 }
 

@@ -390,7 +390,7 @@ describe("legacy terminal policy", () => {
   it("moves terminal settings into vm and keeps the 0.20 file-tool surface", async () => {
     const legacy = { ...profiles(["*"]), terminal: { agentId: "bc-a", targets: "pinned", maxTargets: 4, executeEnabled: true, inputRoot: "/in" } };
     const both = await load({ ...legacy, deleteEnabled: true });
-    expect(both.vm).toEqual({ agentId: "bc-a", targets: "pinned", maxTargets: 4, files: { enabled: true, inputRoot: "/in" } });
+    expect(both.vm).toEqual({ agentId: "bc-a", targets: "pinned", maxTargets: 4, files: { enabled: true, inputRoot: "/in", maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10 } });
     expect(both.terminal).toEqual({ executeEnabled: true });
     // File tools needed deleteEnabled in 0.20, so a policy without it never had them.
     expect((await load(legacy)).vm?.files.enabled).toBe(false);
@@ -490,4 +490,28 @@ it("loads a parameterized pin and rejects duplicate parameter ids", async () => 
   expect((await loadPolicy(path)).profiles.p!.model).toEqual(model);
   model.params.push({id: "fast", value: "true"});
   await expect(loadPolicy(await policyFile(JSON.stringify(config)))).rejects.toThrow();
+});
+
+describe("vm.files settings", () => {
+  const base = { defaultProfile: "p", profiles: { p: { tools: ["read:*"] } } };
+  const withFiles = (files: object) => policyFile(JSON.stringify({ ...base, vm: { targets: "profile", files } }));
+
+  it("applies the defaults when the block is absent or empty", async () => {
+    const expected = { enabled: false, maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10 };
+    expect((await loadPolicy(await policyFile(JSON.stringify({ ...base, vm: { targets: "profile" } })))).vm?.files).toEqual(expected);
+    expect((await loadPolicy(await withFiles({}))).vm?.files).toEqual(expected);
+  });
+
+  it.each([
+    ["maxFileBytes above 64 MiB", { maxFileBytes: 64 * 1024 * 1024 + 1 }],
+    ["timeoutMinutes above 60", { timeoutMinutes: 61 }],
+    ["a relative downloadDir", { downloadDir: "Downloads" }],
+  ])("rejects %s", async (_name, files) => {
+    await expect(loadPolicy(await withFiles(files))).rejects.toThrow(ConfigError);
+  });
+
+  it("accepts the ceilings themselves", async () => {
+    const files = { maxFileBytes: 64 * 1024 * 1024, timeoutMinutes: 60 };
+    expect((await loadPolicy(await withFiles(files))).vm?.files).toMatchObject(files);
+  });
 });

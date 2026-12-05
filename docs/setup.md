@@ -216,6 +216,14 @@ This requires authentication; setup without a model selection does not.
 Pinned terminal settings, wildcard tool grants, and default-profile deletion tools
 must be resolved before enabling terminal execution. Other profiles are preserved.
 
+Terminal setup, which includes `setup --account`, also sets `vm.files.enabled: true` and
+adds `cursor_vm_get_file` and `cursor_vm_put_file` to the profile. On the VM they do
+nothing terminal execution cannot. On this host they are new reach: downloads write into
+the download folders, and uploads read from the upload folders (by default the Downloads
+folder and the folder the host started the server in). Both are limited to the folders
+described in [Where files go](terminal.md#where-files-go). To keep file transfer off, set
+`vm.files.enabled` to false after setup.
+
 `doctor --offline` checks configuration without contacting Cursor. Missing
 credentials are informational in this mode. Credentials are checked only in the
 process running doctor, not in other clients. Terminal configuration is not proof

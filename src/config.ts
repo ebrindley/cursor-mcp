@@ -241,6 +241,11 @@ function selectProfile(policy: Policy, env: NodeJS.ProcessEnv): Policy {
   return { ...policy, defaultProfile: selected };
 }
 
+/** Defaults for `vm.files`; the ceilings are hard limits no policy can raise. */
+export const FILE_DEFAULTS = { maxFileBytes: 1024 * 1024, timeoutMinutes: 10 } as const;
+export const FILE_CEILINGS = { maxFileBytes: 64 * 1024 * 1024, timeoutMinutes: 60 } as const;
+const localFolder = (key: string) => z.string().trim().min(1).refine(isAbsolute, `${key} must hold absolute paths`);
+
 export const PolicySchema = z.strictObject({
   /** Permanent deletion is off unless the operator turns it on. */
   deleteEnabled: z.boolean().default(false),
@@ -275,8 +280,22 @@ export const PolicySchema = z.strictObject({
     /** File transfer needs `enabled` here and `terminal.executeEnabled`. */
     files: z.strictObject({
       enabled: z.boolean().default(false),
-      /** Folder `cursor_vm_put_file` may read local files from. Absent means uploads are refused. */
-      inputRoot: z.string().trim().min(1).refine(isAbsolute, 'inputRoot must be an absolute path').optional(),
+      /** An extra folder `cursor_vm_put_file` may read from; always joins the upload roots. */
+      inputRoot: localFolder('inputRoot').optional(),
+      /** Where a download lands when the call names no destination. Absent means the OS Downloads folder. */
+      downloadDir: localFolder('downloadDir').optional(),
+      /** Folders a download may land in; replaces the default list. downloadDir is always allowed. */
+      downloadRoots: z.array(localFolder('downloadRoots')).max(32).optional(),
+      /** Folders an upload may read from; replaces the default list. inputRoot is always allowed. */
+      uploadRoots: z.array(localFolder('uploadRoots')).max(32).optional(),
+      /** VM folder for an upload with no destination and for relative VM paths. Absent means the VM user's home. */
+      remoteDir: z.string().trim().min(1).max(1024).refine(value => value.startsWith('/'), 'remoteDir must be an absolute VM path').optional(),
+      maxFileBytes: z.number().int().min(1).max(FILE_CEILINGS.maxFileBytes).default(FILE_DEFAULTS.maxFileBytes),
+      /** What a download does when its destination exists: add " (1)" before the extension, or refuse. */
+      onCollision: z.enum(['rename', 'fail']).default('rename'),
+      /** Mark downloads as coming from elsewhere: the macOS quarantine flag, or Mark of the Web on Windows. */
+      quarantine: z.boolean().default(true),
+      timeoutMinutes: z.number().int().min(1).max(FILE_CEILINGS.timeoutMinutes).default(FILE_DEFAULTS.timeoutMinutes),
     }).prefault({}),
   }).refine(value => value.targets !== 'pinned' || value.agentId !== undefined,
     { message: 'agentId is required for pinned VM targets', path: ['agentId'] }).optional(),
@@ -319,7 +338,7 @@ export function bulkSettings(policy: Policy): BulkSettings {
   return policy.bulk ?? BulkSchema.parse({});
 }
 
-/** Tool names that moved to `cursor_vm_*` in 0.21.0; accepted in profiles with a warning through 0.21.x. */
+/** Tool names that moved to `cursor_vm_*` in 0.21.0; accepted in profiles with a warning through 0.24.x. */
 const LEGACY_TOOL_NAMES: Readonly<Record<string, string>> = {
   cursor_terminal_status: "cursor_vm_status",
   cursor_terminal_wake: "cursor_vm_wake",
@@ -391,7 +410,7 @@ export function normalizeLegacyPolicy(
     else policy.terminal = rest;
     warn(
       `policy: terminal.${present.join(", terminal.")} moved to the vm block in 0.21.0 ` +
-        "(inputRoot is vm.files.inputRoot); the legacy form is accepted through 0.21.x",
+        "(inputRoot is vm.files.inputRoot); the legacy form is accepted through 0.24.x",
     );
   }
 
@@ -415,7 +434,7 @@ export function normalizeLegacyPolicy(
       warn(
         "policy: renamed tools in profiles: " +
           [...renamed].map((old) => `${old} -> ${LEGACY_TOOL_NAMES[old]}`).join(", ") +
-          "; old names are accepted through 0.21.x",
+          "; old names are accepted through 0.24.x",
       );
     }
     policy.profiles = profiles;

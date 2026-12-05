@@ -834,7 +834,7 @@ returns to `cursor_get_artifact_url`. Keep the folder job-specific because the l
 the whole agent, not one run, so it can include files from earlier jobs. Without a
 truncation note, an empty list means only that the API returned none yet. With one, the
 listing may omit the path you want, even when it shows none: raise `maxResponseBytes`
-before treating the file as absent. For other VM files (logs, telemetry, crash
+before treating the file as absent. A file usually appears within seconds of being written, with or without an agent run. On a VM resumed after a long suspension it was seen to appear only after the next agent run finished, so if a file is missing there, one `cursor_vm_keep_awake` run makes it show up. For other VM files (logs, telemetry, crash
 dumps), `cursor_vm_get_file` reads any path when the terminal file grant is configured;
 see [File transfer](terminal.md#file-transfer).
 
@@ -1016,6 +1016,39 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Migration in 0.24.0
+
+File transfer gains destinations, defaults and limits, set by new `vm.files` settings.
+[Where files go](terminal.md#where-files-go) describes them. No policy change is
+required, but these behaviors differ from 0.23:
+
+- `cursor_vm_get_file` no longer takes `localName`. Pass `localPath` instead, which is
+  absolute or relative to the download folder. Results carry the absolute `localPath`
+  in place of `localFile`.
+- With no `localPath`, a download lands in the OS Downloads folder, not in
+  `<exportRoot>/<agentId>/files/`. To keep the old place, set `vm.files.downloadDir` to
+  that folder or pass `localPath`. Downloads no longer need an export root, and the
+  export root stays an allowed download folder when one is configured.
+- A download that finds its destination taken is renamed (`name (1).ext`) instead of
+  refused with `local_file_exists`. Set `onCollision: "fail"` to keep the refusal.
+- Downloads are marked as coming from elsewhere (quarantine flag on macOS, Mark of the
+  Web on Windows). Set `quarantine: false` to turn this off.
+- `cursor_vm_put_file` no longer needs `vm.files.inputRoot`. It reads from the OS
+  Downloads folder and the folder the host started the server in, plus `inputRoot` and
+  `uploadRoots` when set, and always refuses known secret locations. A relative
+  `localPath` now resolves against the folder the host started the server in, not
+  against `inputRoot`: pass absolute paths, or update callers that relied on the old base.
+- New refusal reasons are `download_dir_not_configured`,
+  `local_path_outside_download_roots`, `local_directory_missing`,
+  `local_path_outside_upload_roots`, `upload_roots_empty` and `local_path_secret`.
+  `export_root_not_configured` (get) and `input_root_not_configured` (put) are gone, and
+  so is the artifacts hint that came with the first.
+- `maxFileBytes` defaults to the old 1 MiB and can be raised to 64 MiB. Large files are
+  slow over the terminal channel.
+- `cursor-mcp setup --terminal` now also sets `vm.files.enabled: true` and adds
+  `cursor_vm_get_file` and `cursor_vm_put_file` to the profile, because terminal
+  execution already allows more than they do.
+
 ### Changes in 0.23.0
 
 Bulk jobs can delete. Cursor has no bulk delete endpoint and refuses more than about
@@ -1070,7 +1103,7 @@ longer needs `deleteEnabled`. `cursor_vm_put_file` with `overwrite: true` is ref
 unless `deleteEnabled` is true, and `cursor_vm_get_file` is a local write that `read:*`
 does not grant.
 
-Migration: a 0.20 policy still loads through 0.21.x. `terminal.agentId`, `targets`,
+Migration: a 0.20 policy still loads through 0.24.x. `terminal.agentId`, `targets`,
 `maxTargets` and `inputRoot` are read as the `vm` equivalents, and the old tool names in
 profile `tools` lists are mapped to the new ones, each with a logged warning; the file
 is never rewritten. A legacy-form policy keeps the 0.20 tool surface, with file

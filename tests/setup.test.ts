@@ -133,7 +133,8 @@ describe("capability onboarding", () => {
     const profile = p.profiles[p.defaultProfile!]!;
     expect(profile.tools.filter(n => n.startsWith("cursor_terminal_"))).toHaveLength(11);
     expect(profile.tools).toEqual(expect.arrayContaining(["cursor_vm_status", "cursor_vm_wake"]));
-    expect(profile.tools.filter(n => n.includes("_file"))).toEqual([]);
+    expect(profile.tools.filter(n => n.includes("_file")).sort()).toEqual(["cursor_vm_get_file", "cursor_vm_put_file"]);
+    expect(p.vm?.files.enabled).toBe(true);
     expect(profile.tools).not.toContain("cursor_delete_agent");
     expect(profile.tools).not.toContain("cursor_delete_environment");
     expect(profile.model).toEqual({ id: "example-model", params: [{ id: "fast", value: "false" }] });

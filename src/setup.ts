@@ -36,6 +36,7 @@ export interface SetupOptions {
   yes?: boolean;
 }
 const terminalTools = ["status", "wake", "execute", "read", "cancel", "reset", "session_list", "session_create", "session_input", "session_resize", "session_read", "session_attach", "session_close"].map(n => `cursor_${["status", "wake"].includes(n) ? "vm" : "terminal"}_${n}`);
+const fileTools = ["cursor_vm_get_file", "cursor_vm_put_file"];
 const deletionTools = ["cursor_delete_agent", "cursor_delete_environment"];
 export const CLEANUP_TOOLS = ["cursor_list_agents", "cursor_get_agent", "cursor_list_artifacts", "cursor_plan_agent_cleanup", "cursor_start_bulk_job", "cursor_get_bulk_job", "cursor_cancel_bulk_job", "cursor_delete_agent"];
 const setupCatalog = z.object({ items: z.array(z.object({
@@ -144,9 +145,10 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
     if (deletionTools.some(n => profile.tools.includes(n))) throw new Error("Remove deletion tools from the default profile before enabling terminal execution.");
     if (raw.vm && raw.vm.targets !== "profile") throw new Error("Existing pinned VM configuration conflicts; edit it separately.");
     raw.vm = { ...raw.vm, targets: "profile", maxTargets: raw.vm?.maxTargets ?? 16 };
+    raw.vm.files = { ...raw.vm.files, enabled: true };
     raw.terminal = { ...raw.terminal, executeEnabled: true };
     raw.deleteEnabled = true;
-    profile.tools = [...new Set([...profile.tools, ...terminalTools])];
+    profile.tools = [...new Set([...profile.tools, ...terminalTools, ...fileTools])];
   }
   if (options.fast !== undefined && (!options.model || !["false", "true"].includes(options.fast))) throw new Error("--fast requires --model and false or true.");
   if (options.model) {
