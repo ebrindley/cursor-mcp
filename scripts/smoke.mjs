@@ -527,7 +527,7 @@ async function terminalMain() {
         sequence: shell.inputSequence,
         data: "echo smoke-session-$((6*7))\n",
       }, TERMINAL_CALL_MS);
-      assert(r.status === "terminal_session", `session_input returned ${describe(r)}`);
+      assert(r.status === "input_result", `session_input returned ${describe(r)}`);
       assert(r.inputOutcome === "submitted", `inputOutcome=${r.inputOutcome}`);
       shell.inputSequence = r.nextInputSequence;
       return `nextInputSequence=${r.nextInputSequence}`;
