@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -39,7 +39,7 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 function S(over: Partial<FileSettings> = {}): FileSettings {
   const downloadDir = join(dir, 'downloads');
   return { downloadDir, downloadRoots: [downloadDir], uploadRoots: [join(dir, 'input')], remoteDir: undefined, maxFileBytes: 1024 * 1024,
-    onCollision: 'rename', quarantine: false, timeoutMs: 600000, ...over };
+    onCollision: 'rename', quarantine: false, timeoutMs: 600000, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024, ...over };
 }
 const downloads = () => join(dir, 'downloads');
 
@@ -709,7 +709,8 @@ test('a long destination path never pushes the recovery fields out of a small re
       expect(shown.partPath).toBeUndefined();
       expect(shown).toMatchObject({ remotePathOmitted: true, partPathOmitted: true, partId: expect.stringMatching(/^[0-9a-f]{16}$/) });
     }
-    expect(readdirSync(nested).some(name => name === `data.bin.cursor-mcp-${(put.structuredContent as { partId: string }).partId}.part`)).toBe(false);
+    // The lost rename still runs in the fixture's bash, which may finish after the result.
+    await vi.waitFor(() => expect(readdirSync(nested).some(name => name === `data.bin.cursor-mcp-${(put.structuredContent as { partId: string }).partId}.part`)).toBe(false));
   } finally { await client.close(); await server.close(); f.service.close(); }
 });
 
@@ -797,4 +798,198 @@ test('a download never publishes after cancellation or beside a swapped folder',
   expect(await getFile(swapped.env(), { settings: S(), remotePath: swapped.remote('big.bin'), localPath: 'sub/' }))
     .toMatchObject({ status: 'unfinished', reason: 'local_directory_unsafe' });
   expect(readdirSync(outside)).toEqual([]);
+});
+
+// ---- Folder copies -------------------------------------------------------------------------------------------------
+
+/** A folder as sorted `d <rel>` and `f <rel> <sha>` lines, so a copy is compared by shape and content. */
+function snapshot(root: string, rel = ''): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(join(root, rel)).sort()) {
+    const path = rel ? `${rel}/${name}` : name;
+    if (statSync(join(root, path)).isDirectory()) out.push(`d ${path}`, ...snapshot(root, path));
+    else out.push(`f ${path} ${sha(readFileSync(join(root, path)))}`);
+  }
+  return out;
+}
+
+/** A tree with nesting, a name with spaces, an empty folder and an empty file, under `parent/name`. */
+function sampleFolder(parent: string, name: string) {
+  const root = join(parent, name);
+  mkdirSync(join(root, 'sub', 'deep'), { recursive: true });
+  mkdirSync(join(root, 'empty dir'));
+  writeFileSync(join(root, 'a b.txt'), randomBytes(DOWNLOAD_CHUNK_BYTES + 5));
+  writeFileSync(join(root, 'sub', 'c.bin'), randomBytes(300));
+  writeFileSync(join(root, 'sub', 'deep', 'zero'), '');
+  return root;
+}
+/** The listing files this VM's commands named that still exist; other test runs share /tmp. */
+const listings = (f: { commands: string[] }) =>
+  [...new Set(f.commands.flatMap(command => command.match(/\/tmp\/\.cursor-mcp-list-[0-9a-f]{16}/g) ?? []))].filter(path => existsSync(path));
+
+test('a VM folder downloads whole into the download folder, with a manifest beside it and no listing left on the VM', { timeout: 60000 }, async () => {
+  const f = vm(), source = sampleFolder(join(f.root, 'dst'), 'proj');
+  const bytes = statSync(join(source, 'a b.txt')).size + 300;
+  const result = await getFile(f.env(), { settings: S(), remotePath: source });
+  expect(result).toMatchObject({ status: 'transferred', operation: 'get_file', kind: 'folder', remotePath: source, localPath: join(downloads(), 'proj'),
+    files: 3, directories: 3, bytes, quarantine: 'off', manifestPath: join(downloads(), '.proj.cursor-mcp-manifest.json'), machine: machineFingerprint('machine-1') });
+  expect(result).not.toHaveProperty('renamed');
+  expect(typeof result.durationMs).toBe('number');
+  // A summary: no file names or digests in the result.
+  expect(JSON.stringify(result)).not.toContain('a b.txt');
+  expect(snapshot(join(downloads(), 'proj'))).toEqual(snapshot(source));
+  expect(readdirSync(downloads()).sort()).toEqual(['.proj.cursor-mcp-manifest.json', 'proj']);
+  expect(statSync(join(downloads(), 'proj', 'a b.txt')).mode & 0o777).toBe(0o600);
+  const manifest = JSON.parse(readFileSync(join(downloads(), '.proj.cursor-mcp-manifest.json'), 'utf8'));
+  expect(manifest).toMatchObject({ remotePath: source, machine: machineFingerprint('machine-1'), totals: { files: 3, directories: 3, bytes } });
+  expect(manifest.files).toEqual([
+    { path: 'a b.txt', bytes: statSync(join(source, 'a b.txt')).size, sha256: sha(readFileSync(join(source, 'a b.txt'))) },
+    { path: 'sub/c.bin', bytes: 300, sha256: sha(readFileSync(join(source, 'sub', 'c.bin'))) },
+    { path: 'sub/deep/zero', bytes: 0, sha256: sha(Buffer.alloc(0)) },
+  ]);
+  expect(listings(f)).toEqual([]);
+  // With quarantine on, each downloaded file is marked and the result counts the outcomes.
+  local.mark = async () => 'set';
+  expect(await getFile(f.env(), { settings: S({ quarantine: true }), remotePath: source }))
+    .toMatchObject({ status: 'transferred', localPath: join(downloads(), 'proj (1)'), quarantine: { set: 3, unsupported: 0, failed: 0 } });
+});
+
+test('every file is checked against the listing: a file that changes before its download leaves no folder behind', { timeout: 60000 }, async () => {
+  const f = vm(), source = join(f.root, 'dst', 'proj');
+  mkdirSync(source);
+  writeFileSync(join(source, 'alpha.bin'), randomBytes(100));
+  writeFileSync(join(source, 'beta.bin'), Buffer.alloc(100, 1));
+  f.hooks.beforeRun = command => { if (command.includes('XFER data') && command.includes('beta.bin')) writeFileSync(join(source, 'beta.bin'), Buffer.alloc(100, 2)); };
+  const result = await getFile(f.env(), { settings: S(), remotePath: source });
+  expect(result).toMatchObject({ status: 'unfinished', kind: 'folder', reason: 'digest_mismatch', failedFile: 'beta.bin', files: 2, filesDone: 1 });
+  expect(result).not.toHaveProperty('stagingPath');
+  expect(readdirSync(downloads())).toEqual([]);
+  expect(listings(f)).toEqual([]);
+});
+
+test('a VM folder is refused before anything is created locally when it holds a link, too many files, too many bytes or a file over the limit', { timeout: 60000 }, async () => {
+  const f = vm(), source = join(f.root, 'dst', 'proj');
+  mkdirSync(join(source, 'sub'), { recursive: true });
+  writeFileSync(join(source, 'sub', 'one.txt'), 'x'.repeat(10));
+  writeFileSync(join(source, 'two.txt'), 'y'.repeat(10));
+  writeFileSync(join(source, 'three.txt'), 'z'.repeat(10));
+  expect(await getFile(f.env(), { settings: S({ maxFolderFiles: 2 }), remotePath: source })).toMatchObject({ status: 'refused', reason: 'folder_too_many_files', maxFiles: 2 });
+  expect(await getFile(f.env(), { settings: S({ maxFolderBytes: 25 }), remotePath: source })).toMatchObject({ status: 'refused', reason: 'folder_too_large', maxBytes: 25 });
+  expect(await getFile(f.env(), { settings: S({ maxFileBytes: 5 }), remotePath: source })).toMatchObject({ status: 'refused', reason: 'remote_file_too_large', maxBytes: 5 });
+  symlinkSync('two.txt', join(source, 'sub', 'link'));
+  expect(await getFile(f.env(), { settings: S(), remotePath: source }))
+    .toMatchObject({ status: 'refused', kind: 'folder', reason: 'remote_folder_has_special_files', specialFiles: 1, firstSpecial: 'sub/link' });
+  // The call may have made the download folder itself, but nothing inside it, and no listing stays on the VM.
+  expect(existsSync(downloads()) ? readdirSync(downloads()) : []).toEqual([]);
+  expect(listings(f)).toEqual([]);
+});
+
+test('a taken folder name gets " (1)" without an extension split, and fail mode refuses it before the VM is asked', { timeout: 60000 }, async () => {
+  const f = vm(), source = sampleFolder(join(f.root, 'dst'), 'pkg.v1');
+  const first = await getFile(f.env(), { settings: S(), remotePath: source });
+  expect(first).toMatchObject({ status: 'transferred', localPath: join(downloads(), 'pkg.v1') });
+  const second = await getFile(f.env(), { settings: S(), remotePath: source });
+  expect(second).toMatchObject({ status: 'transferred', localPath: join(downloads(), 'pkg.v1 (1)'), renamed: true,
+    manifestPath: join(downloads(), '.pkg.v1 (1).cursor-mcp-manifest.json') });
+  expect(snapshot(join(downloads(), 'pkg.v1 (1)'))).toEqual(snapshot(source));
+  const before = f.commands.length;
+  expect(await getFile(f.env(), { settings: S({ onCollision: 'fail' }), remotePath: source })).toMatchObject({ status: 'refused', reason: 'local_file_exists' });
+  expect(f.commands.length).toBe(before);
+  // A name taken after the check, before the rename, moves on to the next number; staging is never left behind.
+  rmSync(join(downloads(), 'pkg.v1 (1)'), { recursive: true });
+  f.hooks.beforeRun = command => { if (command.includes('XFER data') && command.includes('c.bin')) mkdirSync(join(downloads(), 'pkg.v1 (1)')); };
+  expect(await getFile(f.env(), { settings: S(), remotePath: source })).toMatchObject({ status: 'transferred', localPath: join(downloads(), 'pkg.v1 (2)'), renamed: true });
+  expect(readdirSync(downloads()).filter(name => name.endsWith('.partial'))).toEqual([]);
+});
+
+test('a local folder uploads whole into the VM home, or into an existing VM folder, verified and with no staging left', { timeout: 60000 }, async () => {
+  const f = vm(), input = join(dir, 'input'), source = sampleFolder(input, 'site');
+  const bytes = statSync(join(source, 'a b.txt')).size + 300;
+  const home = await putFile(f.env(), { settings: S(), localPath: source, overwrite: false });
+  expect(home).toMatchObject({ status: 'transferred', operation: 'put_file', kind: 'folder', remotePath: join(f.home, 'site'), files: 3, directories: 3, bytes,
+    machine: machineFingerprint('machine-1') });
+  expect(typeof home.durationMs).toBe('number');
+  expect(snapshot(join(f.home, 'site'))).toEqual(snapshot(source));
+  expect(readdirSync(f.home)).toEqual(['site']);
+  expect(f.commands.every(command => Buffer.byteLength(command) < MAX_COMMAND_BYTES)).toBe(true);
+  noPayload(home, 'machine-1', input);
+
+  mkdirSync(f.remote('inbox'));
+  const into = await putFile(f.env(), { settings: S(), localPath: source, remotePath: f.remote('inbox'), overwrite: false });
+  expect(into).toMatchObject({ status: 'transferred', remotePath: join(f.remote('inbox'), 'site') });
+  expect(snapshot(join(f.remote('inbox'), 'site'))).toEqual(snapshot(source));
+  expect(readdirSync(f.remote('inbox'))).toEqual(['site']);
+  const named = await putFile(f.env(), { settings: S(), localPath: source, remotePath: f.remote('renamed'), overwrite: false });
+  expect(named).toMatchObject({ status: 'transferred', remotePath: f.remote('renamed') });
+  expect(snapshot(f.remote('renamed'))).toEqual(snapshot(source));
+});
+
+test('a folder upload refuses a taken name, overwrite, a link and a secret file before anything is staged', { timeout: 60000 }, async () => {
+  const f = vm(), input = join(dir, 'input'), source = sampleFolder(input, 'site');
+  mkdirSync(join(f.home, 'site'));
+  expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: false })).toMatchObject({ status: 'refused', kind: 'folder', reason: 'destination_exists' });
+  expect(readdirSync(f.home)).toEqual(['site']);
+  expect(readdirSync(join(f.home, 'site'))).toEqual([]);
+  const before = f.commands.length;
+  expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: true })).toMatchObject({ status: 'refused', reason: 'folder_overwrite_unsupported' });
+  symlinkSync(join(source, 'sub', 'c.bin'), join(source, 'sub', 'link'));
+  expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_folder_has_special_files', specialFiles: 1, firstSpecial: 'sub/link' });
+  rmSync(join(source, 'sub', 'link'));
+  writeFileSync(join(source, 'sub', '.env'), 'TOKEN=1');
+  expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: false }))
+    .toMatchObject({ status: 'refused', reason: 'local_path_secret', detail: 'secret_file', file: 'sub/.env' });
+  rmSync(join(source, 'sub', '.env'));
+  expect(await putFile(f.env(), { settings: S({ maxFolderFiles: 2 }), localPath: source, overwrite: false })).toMatchObject({ status: 'refused', reason: 'folder_too_many_files' });
+  expect(await putFile(f.env(), { settings: S({ maxFolderBytes: 100 }), localPath: source, overwrite: false })).toMatchObject({ status: 'refused', reason: 'folder_too_large' });
+  // None of the local refusals reached the VM.
+  expect(f.commands.length - before).toBe(0);
+});
+
+test('a failed folder upload removes its staging folder; one whose step may have run leaves it and names it', { timeout: 60000 }, async () => {
+  const input = join(dir, 'input'), source = sampleFolder(input, 'site');
+  const f = vm();
+  // A part corrupted on the VM fails its digest: a certain failure, so staging is removed.
+  f.hooks.beforeRun = command => {
+    if (!command.includes('XFER verify')) return;
+    const staging = readdirSync(f.home).find(name => name.endsWith('.partial'))!;
+    for (const name of readdirSync(join(f.home, staging)).filter(entry => entry.endsWith('.part'))) appendFileSync(join(f.home, staging, name), 'x');
+  };
+  const failed = await putFile(f.env(), { settings: S(), localPath: source, overwrite: false });
+  expect(failed).toMatchObject({ status: 'unfinished', kind: 'folder', reason: 'digest_mismatch', failedFile: 'a b.txt', filesDone: 0, files: 3 });
+  expect(failed).not.toHaveProperty('stagingPath');
+  expect(readdirSync(f.home)).toEqual([]);
+
+  // A verify step whose result is lost may have run: staging stays, and its path is reported.
+  const lost = vm();
+  lost.hooks.lose = command => command.includes('XFER verify');
+  const left = await putFile(lost.env(), { settings: S(), localPath: source, overwrite: false });
+  expect(left).toMatchObject({ status: 'unfinished', filesDone: 0 });
+  expect(String(left.stagingPath)).toMatch(/\/\.site\.cursor-mcp-[0-9a-f]{16}\.partial$/);
+  expect(existsSync(String(left.stagingPath))).toBe(true);
+  expect(readdirSync(lost.home)).toEqual([basename(String(left.stagingPath))]);
+});
+
+test('a folder rename whose result was lost is judged by checking the final folder and staging', { timeout: 60000 }, async () => {
+  const f = vm(), source = sampleFolder(join(dir, 'input'), 'site');
+  // The rename is applied here, before the command's own run, so the loss cannot race a slow recount.
+  f.hooks.beforeRun = command => {
+    const paths = command.includes('XFER fin done') ? /S='([^']+)'; D='([^']+)'/.exec(command) : null;
+    if (paths) renameSync(paths[1]!, paths[2]!);
+  };
+  f.hooks.lose = command => command.includes('XFER fin done');
+  const result = await putFile(f.env(), { settings: S(), localPath: source, overwrite: false });
+  expect(result).toMatchObject({ status: 'transferred', kind: 'folder', finalStepWasUncertain: true, files: 3 });
+  expect(snapshot(join(f.home, 'site'))).toEqual(snapshot(source));
+  expect(readdirSync(f.home)).toEqual(['site']);
+});
+
+test('a folder result fits a small response budget and keeps what recovery needs', () => {
+  const staging = `/home/user/.${'n'.repeat(150)}.cursor-mcp-0123456789abcdef.partial`;
+  const full = { status: 'unfinished', operation: 'put_file', kind: 'folder', remotePath: `/home/user/${'n'.repeat(150)}`, reason: 'rename_unconfirmed', files: 3,
+    filesDone: 3, failedFile: 'f'.repeat(300), stagingPath: staging, machine: 'm', durationMs: 1 };
+  const fit = fitTransferResult(full, 600);
+  expect(terminalCost(fit)).toBeLessThanOrEqual(600);
+  expect(fit).toMatchObject({ reason: 'rename_unconfirmed', filesDone: 3 });
+  expect(fit.stagingPath ?? fit.stagingId).toBeDefined();
 });

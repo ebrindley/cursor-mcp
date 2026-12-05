@@ -390,7 +390,7 @@ describe("legacy terminal policy", () => {
   it("moves terminal settings into vm and keeps the 0.20 file-tool surface", async () => {
     const legacy = { ...profiles(["*"]), terminal: { agentId: "bc-a", targets: "pinned", maxTargets: 4, executeEnabled: true, inputRoot: "/in" } };
     const both = await load({ ...legacy, deleteEnabled: true });
-    expect(both.vm).toEqual({ agentId: "bc-a", targets: "pinned", maxTargets: 4, files: { enabled: true, inputRoot: "/in", maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10 } });
+    expect(both.vm).toEqual({ agentId: "bc-a", targets: "pinned", maxTargets: 4, files: { enabled: true, inputRoot: "/in", maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024 } });
     expect(both.terminal).toEqual({ executeEnabled: true });
     // File tools needed deleteEnabled in 0.20, so a policy without it never had them.
     expect((await load(legacy)).vm?.files.enabled).toBe(false);
@@ -497,7 +497,7 @@ describe("vm.files settings", () => {
   const withFiles = (files: object) => policyFile(JSON.stringify({ ...base, vm: { targets: "profile", files } }));
 
   it("applies the defaults when the block is absent or empty", async () => {
-    const expected = { enabled: false, maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10 };
+    const expected = { enabled: false, maxFileBytes: 1024 * 1024, onCollision: "rename", quarantine: true, timeoutMinutes: 10, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024 };
     expect((await loadPolicy(await policyFile(JSON.stringify({ ...base, vm: { targets: "profile" } })))).vm?.files).toEqual(expected);
     expect((await loadPolicy(await withFiles({}))).vm?.files).toEqual(expected);
   });

@@ -242,8 +242,8 @@ function selectProfile(policy: Policy, env: NodeJS.ProcessEnv): Policy {
 }
 
 /** Defaults for `vm.files`; the ceilings are hard limits no policy can raise. */
-export const FILE_DEFAULTS = { maxFileBytes: 1024 * 1024, timeoutMinutes: 10 } as const;
-export const FILE_CEILINGS = { maxFileBytes: 64 * 1024 * 1024, timeoutMinutes: 60 } as const;
+export const FILE_DEFAULTS = { maxFileBytes: 1024 * 1024, timeoutMinutes: 10, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024 } as const;
+export const FILE_CEILINGS = { maxFileBytes: 64 * 1024 * 1024, timeoutMinutes: 60, maxFolderFiles: 10_000, maxFolderBytes: 1024 * 1024 * 1024 } as const;
 const localFolder = (key: string) => z.string().trim().min(1).refine(isAbsolute, `${key} must hold absolute paths`);
 
 export const PolicySchema = z.strictObject({
@@ -296,6 +296,9 @@ export const PolicySchema = z.strictObject({
       /** Mark downloads as coming from elsewhere: the macOS quarantine flag, or Mark of the Web on Windows. */
       quarantine: z.boolean().default(true),
       timeoutMinutes: z.number().int().min(1).max(FILE_CEILINGS.timeoutMinutes).default(FILE_DEFAULTS.timeoutMinutes),
+      /** Limits for copying a whole folder: how many files, and their total size. */
+      maxFolderFiles: z.number().int().min(1).max(FILE_CEILINGS.maxFolderFiles).default(FILE_DEFAULTS.maxFolderFiles),
+      maxFolderBytes: z.number().int().min(1).max(FILE_CEILINGS.maxFolderBytes).default(FILE_DEFAULTS.maxFolderBytes),
     }).prefault({}),
   }).refine(value => value.targets !== 'pinned' || value.agentId !== undefined,
     { message: 'agentId is required for pinned VM targets', path: ['agentId'] }).optional(),

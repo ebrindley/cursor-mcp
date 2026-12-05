@@ -33,7 +33,7 @@ describe('resolveFileSettings', () => {
       maxFileBytes: 1024 * 1024,
       onCollision: 'rename',
       quarantine: true,
-      timeoutMs: 10 * 60_000,
+      timeoutMs: 10 * 60_000, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024,
     });
   });
 
@@ -66,7 +66,7 @@ describe('resolveFileSettings', () => {
     }));
     expect(settings).toEqual({
       downloadDir: '/dl', downloadRoots: ['/dl', '/a', '/b'], uploadRoots: ['/up'], remoteDir: '/work',
-      maxFileBytes: 5000, onCollision: 'fail', quarantine: false, timeoutMs: 180_000,
+      maxFileBytes: 5000, onCollision: 'fail', quarantine: false, timeoutMs: 180_000, maxFolderFiles: 1000, maxFolderBytes: 64 * 1024 * 1024,
     });
   });
 

@@ -74,7 +74,7 @@ This server does not create or manage tmux sessions; the reasoning and the condi
 
 ## File transfer
 
-`cursor_vm_put_file` copies one local file to a path on an existing VM, and `cursor_vm_get_file` copies one VM file to a local folder. Both run internal commands over the same PTY path as execute, so they obey its rules: they are registered only when `vm.files.enabled` is true and `terminal.executeEnabled` is true, and respect the profile tool list and, in profile mode, the same AgentScope target check. Neither needs `deleteEnabled` to register, and neither is marked destructive. `cursor_vm_put_file` with `overwrite: true` is refused with `overwrite_requires_delete_enabled` (before any bytes move or any command runs) unless `deleteEnabled` is true. `cursor_vm_get_file` writes local files, so `read:*` does not grant it; name it in the profile. Neither needs a prior status call: a transfer establishes its own target context, under the same pinned-target, AgentScope and capacity rules as status. Each transfer is capped at `vm.files.maxFileBytes` per file (default 1 MiB), and the call has a ceiling of `vm.files.timeoutMinutes` (default 10) with its own budget instead of the 45-second foreground one. A transfer uses the command slot like any command: while a command is active or unresolved it returns `refused` or `unfinished` with `terminal_busy`, and while a transfer holds the slot execute returns `busy` with `reason: file_transfer_in_progress` and a null `activeCommandId`. Transfer commands are private: they are not listed by status (which adds `transferActive: true`), cannot be read or cancelled by ID, take no result slot, and are dropped once their cleanup settles. A cancelled transfer's unresolved cleanup is retried by later calls. If a transfer command's spawn receipt was lost and the VM always lists some other PTY (an interactive shell, say), the private command's identity can never be shown absent, and every execute and transfer stays `busy` or `terminal_busy`. Neither cancel nor `forget` can name it, so `cursor_terminal_reset` releases it: a transfer command whose cleanup is `identity_unknown` or `machine_changed` is dropped locally, with no remote call, and the reset result adds `transferReleased: true` (omitted otherwise, and never carrying an ID). A running transfer is left alone. This accepts the same uncertainty as `forget`: a command that did start on the VM is not terminated, so confirm the VM's state before relying on it.
+`cursor_vm_put_file` copies a local file or folder to a path on an existing VM, and `cursor_vm_get_file` copies a VM file or folder to a local folder. [Folders](#folders) covers the folder case. Both run internal commands over the same PTY path as execute, so they obey its rules: they are registered only when `vm.files.enabled` is true and `terminal.executeEnabled` is true, and respect the profile tool list and, in profile mode, the same AgentScope target check. Neither needs `deleteEnabled` to register, and neither is marked destructive. `cursor_vm_put_file` with `overwrite: true` is refused with `overwrite_requires_delete_enabled` (before any bytes move or any command runs) unless `deleteEnabled` is true. `cursor_vm_get_file` writes local files, so `read:*` does not grant it; name it in the profile. Neither needs a prior status call: a transfer establishes its own target context, under the same pinned-target, AgentScope and capacity rules as status. Each transfer is capped at `vm.files.maxFileBytes` per file (default 1 MiB), and the call has a ceiling of `vm.files.timeoutMinutes` (default 10) with its own budget instead of the 45-second foreground one. A transfer uses the command slot like any command: while a command is active or unresolved it returns `refused` or `unfinished` with `terminal_busy`, and while a transfer holds the slot execute returns `busy` with `reason: file_transfer_in_progress` and a null `activeCommandId`. Transfer commands are private: they are not listed by status (which adds `transferActive: true`), cannot be read or cancelled by ID, take no result slot, and are dropped once their cleanup settles. A cancelled transfer's unresolved cleanup is retried by later calls. If a transfer command's spawn receipt was lost and the VM always lists some other PTY (an interactive shell, say), the private command's identity can never be shown absent, and every execute and transfer stays `busy` or `terminal_busy`. Neither cancel nor `forget` can name it, so `cursor_terminal_reset` releases it: a transfer command whose cleanup is `identity_unknown` or `machine_changed` is dropped locally, with no remote call, and the reset result adds `transferReleased: true` (omitted otherwise, and never carrying an ID). A running transfer is left alone. This accepts the same uncertainty as `forget`: a command that did start on the VM is not terminated, so confirm the VM's state before relying on it.
 
 When to use which:
 
@@ -102,6 +102,8 @@ When to use which:
 | `inputRoot` | None. Always joins `uploadRoots` | |
 | `remoteDir` | The VM user's home folder | |
 | `maxFileBytes` | 1 MiB (1,048,576) | 64 MiB |
+| `maxFolderFiles` | 1,000 | 10,000 |
+| `maxFolderBytes` | 64 MiB (67,108,864) | 1 GiB |
 | `onCollision` | `rename` | `rename` or `fail` |
 | `quarantine` | `true` | |
 | `timeoutMinutes` | 10 | 60 |
@@ -126,9 +128,33 @@ Upload:
 - Known secret locations are always refused with `local_path_secret`, whatever the roots say: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, the gcloud and `gh` config folders, `.netrc`, `.npmrc`, `.git-credentials`, `.env` files (except `.env.example`, `.env.sample` and `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and similar, but not `.pub`), credentials JSON files, anything inside a folder named `secret`, `secrets` or `.secrets`, and files named `secrets.*` such as `config/secrets.yaml`.
 - With no `remotePath`, the file lands in `remoteDir` under its own name. An existing remote folder, or a trailing `/`, means "inside it". An existing destination is replaced only with `overwrite: true`, which also needs `deleteEnabled`.
 
+### Folders
+
+Both tools copy a whole folder when the source is one. No flag is needed: `cursor_vm_get_file` copies a folder when `remotePath` is a folder on the VM, and `cursor_vm_put_file` uploads a folder when `localPath` is one. A folder lands as one folder named after its source. Only regular files and folders are copied, and each file is sent and sha256-verified the way a single file is. The result is a short summary and never lists the files.
+
+Every folder is built in a hidden staging folder and moved into place in one step, only after every file has verified. A failed or cancelled copy leaves no partial folder at the destination.
+
+Download:
+
+- The destination follows the same rules as a file under [Where files go](#where-files-go): `localPath` names the new folder, or an existing folder or a trailing separator puts it inside, and the parent must exist. The destination must be inside `downloadRoots`.
+- A taken name is renamed (`name (1)`) with `onCollision: "rename"`, or refused with `local_file_exists` with `"fail"`.
+- A VM folder that holds a symlink, device, fifo or socket is refused with `remote_folder_has_special_files`, which gives the count and the first path.
+- With `quarantine: true`, each file gets the quarantine mark.
+- A manifest is written beside the folder as `.<folder name>.cursor-mcp-manifest.json`. It records the VM path, the totals, and each file's path, size and sha256.
+- The result reports `files`, `directories`, `bytes`, `localPath`, `manifestPath` and the `quarantine` counts (`set`, `unsupported`, `failed`), plus `renamed: true` when the name was taken. If the manifest cannot be written after the folder is in place, the copy still succeeds and `manifestFailed` replaces `manifestPath`.
+
+Upload:
+
+- The folder must be inside `uploadRoots`. A symlink or other special entry is refused with `local_folder_has_special_files`. A secret file anywhere inside it refuses the whole upload with `local_path_secret`, naming the file.
+- With no `remotePath`, the folder lands in `remoteDir` under its own name. An existing remote folder, or a trailing `/`, means "inside it". Otherwise `remotePath` names the new folder.
+- A taken name is refused with `destination_exists`. `overwrite: true` is refused for folders with `folder_overwrite_unsupported`.
+- The folder is staged in a hidden folder on the VM. If a step's outcome was uncertain, the staging folder is left in place and the result reports it as `stagingPath`.
+
+Limits apply per call, on top of `maxFileBytes` for each file: `maxFolderFiles` caps the file count, and separately the folder count, and `maxFolderBytes` caps the total size. A folder over a limit is refused before anything is copied, with `folder_too_many_files`, `folder_too_large`, or `remote_file_too_large` for a single file over `maxFileBytes`. The whole call is still bounded by `timeoutMinutes`. At the rates under [Larger files](#larger-files), a folder at the default 64 MiB limit takes about half an hour down and close to an hour up, so raise `timeoutMinutes` to match. For a large job output, an artifact is usually faster.
+
 ### Larger files
 
-`maxFileBytes` can go up to 64 MiB, but the terminal channel moves about 24 KiB per command when downloading and 8 KiB when uploading, so large files are slow. Measured on a Cloud Agent VM in December 2026, downloads ran at about 35 KiB/s and uploads at about 20 KiB/s: a 64 MiB file takes roughly half an hour down and close to an hour up, so raise `timeoutMinutes` with `maxFileBytes`. For a large job output, an artifact is usually faster.
+`maxFileBytes` can go up to 64 MiB, and a folder's `maxFolderBytes` up to 1 GiB, but the terminal channel moves about 24 KiB per command when downloading and 8 KiB when uploading, so large files are slow. Measured on a Cloud Agent VM in December 2026, downloads ran at about 35 KiB/s and uploads at about 20 KiB/s: a 64 MiB file takes roughly half an hour down and close to an hour up, so raise `timeoutMinutes` with `maxFileBytes`. For a large job output, an artifact is usually faster.
 
 ### How a transfer runs
 

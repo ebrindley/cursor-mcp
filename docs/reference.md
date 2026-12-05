@@ -1020,6 +1020,19 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Migration in 0.25.0
+
+`cursor_vm_get_file` and `cursor_vm_put_file` copy whole folders. [Folders](terminal.md#folders)
+describes the behavior. No policy change is required, and nothing else differs from 0.24:
+
+- A `remotePath` that is a folder on the VM was refused as `remote_not_a_file` in 0.24.
+  It is now copied.
+- New `vm.files` settings are `maxFolderFiles` (default 1,000, up to 10,000) and
+  `maxFolderBytes` (default 64 MiB, up to 1 GiB). Existing files keep `maxFileBytes`.
+- New refusal reasons are `remote_folder_has_special_files`,
+  `local_folder_has_special_files`, `folder_too_many_files`, `folder_too_large`
+  and `folder_overwrite_unsupported`.
+
 ### Migration in 0.24.0
 
 File transfer gains destinations, defaults and limits, set by new `vm.files` settings.

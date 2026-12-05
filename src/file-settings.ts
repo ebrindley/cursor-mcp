@@ -24,6 +24,9 @@ export interface FileSettings {
   quarantine: boolean;
   /** Ceiling on one whole transfer call. */
   timeoutMs: number;
+  /** Folder copies: most files, and most total bytes, in one call. */
+  maxFolderFiles: number;
+  maxFolderBytes: number;
 }
 
 export interface ResolveDeps {
@@ -73,5 +76,7 @@ export async function resolveFileSettings(policy: Policy, deps: ResolveDeps = {}
     onCollision: files?.onCollision ?? 'rename',
     quarantine: files?.quarantine ?? true,
     timeoutMs: (files?.timeoutMinutes ?? FILE_DEFAULTS.timeoutMinutes) * 60_000,
+    maxFolderFiles: files?.maxFolderFiles ?? FILE_DEFAULTS.maxFolderFiles,
+    maxFolderBytes: files?.maxFolderBytes ?? FILE_DEFAULTS.maxFolderBytes,
   };
 }
