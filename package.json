@@ -42,6 +42,7 @@
     "check:bin": "node scripts/check-bin.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:write": "node scripts/smoke.mjs --write",
+    "smoke:terminal": "node scripts/smoke.mjs --terminal",
     "demo": "node scripts/demo.mjs"
   },
   "dependencies": {

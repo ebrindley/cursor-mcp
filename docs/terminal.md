@@ -45,6 +45,21 @@ Authentication exchanges the configured API key and discovers the selected VM, k
 
 Implementation tests cover the independent transport and result contract. Live verification must start with Cursor IDE exited and use an existing VM; offline tests cannot establish account admission.
 
+## Live smoke check
+
+`npm run smoke:terminal -- --agent bc-YOUR-EXISTING-AGENT-ID` repeats the live verification above against a VM you name. It needs `CURSOR_API_KEY` and a built `dist/`, and exits 2 without an agent ID. It spawns `dist/bin.js` over stdio under a temporary policy file that it creates and removes: the target is pinned, `executeEnabled` and `deleteEnabled` are on (execute, session create and session input need the destructive grant), and the profile lists only these tools: status, execute, read, cancel, session list, create, input, read and close. The run checks that exactly those tools register, so wake, keep-awake and agent-run tools are never reachable.
+
+Steps, each printed as PASS, FAIL or SKIP with its elapsed time:
+
+1. status reports `ready`.
+2. execute `printf smoke-ok` under a unique command ID.
+3. read until `finished`, with exit code 0 and `smoke-ok` in the output.
+4. session_list, then session_create with its sessionId and sequence.
+5. session_input `echo smoke-session-$((6*7))`, then session_read until `smoke-session-42` appears. The arithmetic keeps the expected text out of the shell's own echo of the typed command.
+6. session_close, which confirms the shell is gone.
+
+A failed step skips the rest, except that a shell the run opened is still closed and an unfinished smoke command is cancelled. The script exits non-zero if any step did not pass. It does not wake the VM and starts no agent run: a suspended VM fails step 1 with the status reason, and resuming it is a separate decision. This is a maintainer check against one VM, not part of `npm test`.
+
 ## Long-running and detached work
 
 A disposable execute command has a 30-second default `timeoutMs` and a 300-second maximum; heartbeats and keepalives keep a stream attached and do not extend either bound.

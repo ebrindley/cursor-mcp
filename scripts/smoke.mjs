@@ -17,12 +17,23 @@
  * as you like. The `--write` tier launches one real agent and spends real money,
  * so it is opt-in: run it before shipping, not on every change.
  *
+ * A separate `--terminal` mode checks the VM terminal bridge, which depends on
+ * unpublished Cursor RPCs. It is not a third level of the tiers above: it runs
+ * none of their checks, launches no agent, and never wakes a VM. It needs an
+ * existing VM named by the operator.
+ *
  * Usage: npm run smoke          read-only checks
  *        npm run smoke:write    read-only checks, then one real launch
+ *        npm run smoke:terminal -- --agent bc-...
+ *                               terminal status, one command, one shell session
  *
  * Needs CURSOR_API_KEY and a built dist/.
  */
 
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { requestScope, withWaitScope, currentRequestScope } from "../dist/request-context.js";
 import { within, sleep } from "../dist/wait.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -81,8 +92,8 @@ function assert(condition, message) {
 }
 
 /** Call a tool and return its structured payload, failing loudly on a tool error. */
-async function call(client, name, args = {}) {
-  const result = await observed(45_000, () => client.callTool({ name, arguments: args }));
+async function call(client, name, args = {}, timeoutMs = 45_000) {
+  const result = await observed(timeoutMs, () => client.callTool({ name, arguments: args }));
   const text = (result.content ?? []).map((c) => c.text ?? "").join("\n");
   assert(!result.isError, `${name} returned an error: ${text}`);
   // Every result goes through the shared envelope; if this ever stops being
@@ -268,7 +279,298 @@ async function writeTier(client) {
   });
 }
 
+/** Every tool the terminal tier's temporary policy exposes, and nothing else. */
+const TERMINAL_TOOLS = [
+  "cursor_terminal_status",
+  "cursor_terminal_execute",
+  "cursor_terminal_read",
+  "cursor_terminal_cancel",
+  "cursor_terminal_session_list",
+  "cursor_terminal_session_create",
+  "cursor_terminal_session_input",
+  "cursor_terminal_session_read",
+  "cursor_terminal_session_close",
+];
+/** Terminal handlers bound their own work at 45s; leave the client a margin. */
+const TERMINAL_CALL_MS = 60_000;
+const TERMINAL_POLL_MS = 1_000;
+const TERMINAL_STEP_MS = 120_000;
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function optionValue(name) {
+  const args = process.argv;
+  const index = args.findIndex((arg) => arg === name || arg.startsWith(`${name}=`));
+  if (index < 0) return undefined;
+  const arg = args[index];
+  return arg.includes("=") ? arg.slice(name.length + 1) : args[index + 1];
+}
+
+/**
+ * The policy the terminal tier runs under, written to a private temp file so the
+ * operator's own policy is neither read nor widened. The target is pinned: any
+ * other agentId is refused by the server. Execute, session create and session
+ * input are destructive tools, so they need deleteEnabled; the profile lists
+ * only terminal tools, so nothing that deletes, launches or wakes is reachable.
+ */
+function terminalPolicy(agentId) {
+  return {
+    terminal: { agentId, executeEnabled: true },
+    deleteEnabled: true,
+    defaultProfile: "terminal-smoke",
+    profiles: { "terminal-smoke": { tools: TERMINAL_TOOLS } },
+  };
+}
+
+/**
+ * Terminal tier: status, one disposable command, one interactive shell.
+ *
+ * It runs `printf` and `echo` in /tmp and closes the shell it opened. It makes
+ * no agent run and no wake request, so a suspended VM reports its status and the
+ * run stops there.
+ */
+async function terminalMain() {
+  const usage = "usage: npm run smoke:terminal -- --agent bc-...";
+  const agentId = optionValue("--agent");
+  if (!agentId) {
+    console.error(`--agent is required: the terminal tier only runs against a VM you name.\n${usage}`);
+    process.exit(2);
+  }
+  if (!/^bc-[A-Za-z0-9-]+$/.test(agentId) || agentId.length > 128) {
+    console.error(`"${agentId}" is not an agent ID (expected bc-...).\n${usage}`);
+    process.exit(2);
+  }
+  if (process.argv.includes("--write")) {
+    console.error("--terminal does not combine with --write; they are separate checks.");
+    process.exit(2);
+  }
+  if (!process.env.CURSOR_API_KEY) {
+    console.error("CURSOR_API_KEY is not set.");
+    process.exit(2);
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), "cursor-mcp-smoke-terminal-"));
+  const policyFile = join(dir, "policy.json");
+  await writeFile(policyFile, JSON.stringify(terminalPolicy(agentId), null, 2), { mode: 0o600 });
+
+  const results = [];
+  let aborted = false;
+
+  /** One step: PASS or FAIL with timing. A failure skips later steps, except `always` ones. */
+  async function step(name, fn, { always = false } = {}) {
+    if (aborted && !always) {
+      results.push({ name, state: "skip" });
+      console.log(`  SKIP  ${name}`);
+      return false;
+    }
+    const started = performance.now();
+    try {
+      const note = await observed(TERMINAL_STEP_MS, fn);
+      const ms = Math.round(performance.now() - started);
+      results.push({ name, state: "pass" });
+      console.log(`  PASS  ${name} (${ms}ms)${note ? ` -- ${note}` : ""}`);
+      return true;
+    } catch (error) {
+      const ms = Math.round(performance.now() - started);
+      aborted = true;
+      results.push({ name, state: "fail" });
+      console.log(`  FAIL  ${name} (${ms}ms)`);
+      console.log(`        ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  /** A not-ready result is data, not a tool error; say why in one line. */
+  const describe = (r) =>
+    [r.status, r.reason, r.failedOperation, r.httpStatus]
+      .filter((v) => v !== undefined && v !== null)
+      .join(" ");
+
+  let client;
+  try {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["dist/bin.js"],
+      // The real environment supplies the key; the temporary policy replaces the
+      // operator's, so this tier's authority is exactly what terminalPolicy grants.
+      env: { ...process.env, CURSOR_MCP_POLICY: policyFile },
+      stderr: "inherit",
+    });
+    client = new Client({ name: "cursor-mcp-smoke-terminal", version: "0" });
+    await observed(45_000, () => client.connect(transport));
+
+    console.log(`\nterminal smoke against ${agentId} (no wake, no agent run)`);
+
+    let commandSessionId;
+    let commandId;
+    let commandSettled = false;
+    let shell;
+
+    await step("registers only the terminal tools", async () => {
+      const { tools } = await observed(45_000, () => client.listTools());
+      const names = tools.map((t) => t.name).sort();
+      const expected = [...TERMINAL_TOOLS].sort();
+      const missing = expected.filter((t) => !names.includes(t));
+      const extra = names.filter((t) => !expected.includes(t));
+      assert(missing.length === 0, `missing: ${missing.join(", ")}`);
+      assert(extra.length === 0, `unexpected (wake or run tools must not be present): ${extra.join(", ")}`);
+      return `${names.length} tools`;
+    });
+
+    await step("status reports ready", async () => {
+      const r = await call(client, "cursor_terminal_status", { agentId }, TERMINAL_CALL_MS);
+      assert(
+        r.status === "ready",
+        `status was ${describe(r)}; a suspended VM needs an agent run, which this tier never sends`,
+      );
+      assert(typeof r.sessionId === "string", "no command sessionId");
+      commandSessionId = r.sessionId;
+      return `${r.transport ?? "direct"}, ${r.serverElapsedMs}ms server-side`;
+    });
+
+    await step("execute starts printf smoke-ok", async () => {
+      commandId = `smoke-${randomBytes(6).toString("hex")}`;
+      const r = await call(client, "cursor_terminal_execute", {
+        agentId,
+        sessionId: commandSessionId,
+        commandId,
+        command: "printf smoke-ok",
+        timeoutMs: 30_000,
+      }, TERMINAL_CALL_MS);
+      assert(r.status === "command", `execute returned ${describe(r)}`);
+      assert(r.commandOutcome !== "not_submitted", `command was not submitted: ${describe(r)}`);
+      return `${commandId} state=${r.state}`;
+    });
+
+    await step("read reaches finished with output and exit code 0", async () => {
+      const deadline = performance.now() + 45_000;
+      for (;;) {
+        const r = await call(client, "cursor_terminal_read", {
+          agentId,
+          sessionId: commandSessionId,
+          commandId,
+          outputOffset: 0,
+          outputLimit: 2000,
+        }, TERMINAL_CALL_MS);
+        assert(r.status === "command", `read returned ${describe(r)}`);
+        if (r.state === "finished") {
+          commandSettled = true;
+          assert(r.executionEnded === true, "finished without an observed exit");
+          assert(r.exitCode === 0, `exitCode=${r.exitCode} signal=${r.signal} reason=${r.reason}`);
+          assert(
+            typeof r.output === "string" && r.output.includes("smoke-ok"),
+            `output did not contain smoke-ok: ${JSON.stringify(r.output)}`,
+          );
+          return `exit 0, output ${JSON.stringify(r.output)}`;
+        }
+        assert(performance.now() < deadline, `still ${r.state} after 45s`);
+        await pause(TERMINAL_POLL_MS);
+      }
+    });
+
+    await step("session_list returns an interactive sessionId", async () => {
+      const r = await call(client, "cursor_terminal_session_list", { agentId }, TERMINAL_CALL_MS);
+      assert(r.status === "ready", `session_list returned ${describe(r)}`);
+      assert(typeof r.sessionId === "string", "no interactive sessionId");
+      assert(Number.isInteger(r.nextCreateSequence), "no nextCreateSequence");
+      shell = { sessionId: r.sessionId, createSequence: r.nextCreateSequence };
+      return `${(r.terminals ?? []).length} retained, nextCreateSequence=${r.nextCreateSequence}`;
+    });
+
+    await step("session_create opens a shell", async () => {
+      const r = await call(client, "cursor_terminal_session_create", {
+        agentId,
+        sessionId: shell.sessionId,
+        sequence: shell.createSequence,
+      }, TERMINAL_CALL_MS);
+      assert(r.status === "terminal_session", `session_create returned ${describe(r)}`);
+      assert(typeof r.terminalId === "string", "no terminalId");
+      // Recorded before the state check so a half-open shell is still closed below.
+      shell.terminalId = r.terminalId;
+      shell.inputSequence = r.nextInputSequence;
+      assert(["attaching", "attached"].includes(r.state), `shell state is ${r.state} (${r.reason})`);
+      return `${r.terminalId} state=${r.state}`;
+    });
+
+    await step("session_input submits a command", async () => {
+      // The shell echoes what is typed, so the source must not contain the output
+      // it expects: $((6*7)) shows as 42 only once the shell has run the command.
+      const r = await call(client, "cursor_terminal_session_input", {
+        agentId,
+        sessionId: shell.sessionId,
+        terminalId: shell.terminalId,
+        sequence: shell.inputSequence,
+        data: "echo smoke-session-$((6*7))\n",
+      }, TERMINAL_CALL_MS);
+      assert(r.status === "terminal_session", `session_input returned ${describe(r)}`);
+      assert(r.inputOutcome === "submitted", `inputOutcome=${r.inputOutcome}`);
+      shell.inputSequence = r.nextInputSequence;
+      return `nextInputSequence=${r.nextInputSequence}`;
+    });
+
+    await step("session_read shows the command's output", async () => {
+      const deadline = performance.now() + 30_000;
+      let text = "";
+      let offset;
+      for (;;) {
+        const r = await call(client, "cursor_terminal_session_read", {
+          agentId,
+          sessionId: shell.sessionId,
+          terminalId: shell.terminalId,
+          ...(offset === undefined ? {} : { outputOffset: offset }),
+          waitMs: 5_000,
+        }, TERMINAL_CALL_MS);
+        assert(r.status === "terminal_session", `session_read returned ${describe(r)}`);
+        text += r.output ?? "";
+        offset = r.outputNextOffset;
+        if (text.includes("smoke-session-42")) return `found after ${text.length} chars`;
+        assert(!["exited", "lost", "unknown", "closing"].includes(r.state), `shell state is ${r.state}`);
+        assert(performance.now() < deadline, `no smoke-session-42 in ${JSON.stringify(text)}`);
+      }
+    });
+
+    // Runs even after a failure, so a shell this run opened is never left behind.
+    if (shell?.terminalId !== undefined) {
+      await step("session_close releases the shell", async () => {
+        const r = await call(client, "cursor_terminal_session_close", {
+          agentId,
+          sessionId: shell.sessionId,
+          terminalId: shell.terminalId,
+        }, TERMINAL_CALL_MS);
+        assert(r.status === "closed", `session_close returned ${describe(r)} cleanup=${r.cleanup}`);
+        return `cleanup=${r.cleanup}`;
+      }, { always: true });
+    } else {
+      await step("session_close releases the shell", async () => {});
+    }
+
+    // Terminate only the command this run started, and only if it never finished.
+    if (commandId !== undefined && !commandSettled) {
+      await step("cancel the unfinished smoke command", async () => {
+        const r = await call(client, "cursor_terminal_cancel", {
+          agentId,
+          sessionId: commandSessionId,
+          commandId,
+        }, TERMINAL_CALL_MS);
+        return describe(r);
+      }, { always: true });
+    }
+  } finally {
+    if (client) await observed(5_000, () => client.close()).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const passedCount = results.filter((r) => r.state === "pass").length;
+  console.log(`\n${passedCount}/${results.length} terminal steps passed`);
+  if (passedCount !== results.length) {
+    const bad = results.filter((r) => r.state !== "pass").map((r) => `${r.name} (${r.state})`);
+    console.log(`not passed: ${bad.join(", ")}`);
+    process.exit(1);
+  }
+}
+
 async function main() {
+  if (process.argv.includes("--terminal")) return terminalMain();
   if (!process.env.CURSOR_API_KEY) {
     console.error("CURSOR_API_KEY is not set.");
     process.exit(2);

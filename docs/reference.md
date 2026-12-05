@@ -762,6 +762,14 @@ installation steps. Both need a real key; the write tier targets the maintainer'
 repository and starts paid Cloud Agent work. Use the credential-free checks above
 for source validation.
 
+`npm run smoke:terminal -- --agent bc-...` is a separate live check of the VM terminal
+bridge, which depends on unpublished Cursor RPCs. It is not part of the two tiers
+above and runs none of their checks. It refuses to start without an explicit agent ID
+and needs `CURSOR_API_KEY`, a built `dist/`, and an existing VM that is already
+reachable. It spends no agent quota: it never wakes the VM and never starts an agent
+run, so a suspended VM fails its status step and the run stops there. See
+[Live smoke check](terminal.md#live-smoke-check).
+
 The unit tests use fake transports and need no credentials. Live smoke checks are
 separate opt-in maintainer operations; they are not part of snapshot validation.
 
