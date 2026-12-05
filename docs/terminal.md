@@ -52,13 +52,14 @@ Implementation tests cover the independent transport and result contract. Live v
 Steps, each printed as PASS, FAIL or SKIP with its elapsed time:
 
 1. status reports `ready`.
-2. execute `printf smoke-ok` under a unique command ID.
+2. execute `printf smoke-ok` under a unique command ID. A healthy VM answers with a `starting` snapshot whose `commandOutcome` is still `not_submitted`, so execute only has to return a command result; the read decides whether it ran.
 3. read until `finished`, with exit code 0 and `smoke-ok` in the output.
 4. session_list, then session_create with its sessionId and sequence.
 5. session_input `echo smoke-session-$((6*7))`, then session_read until `smoke-session-42` appears. The arithmetic keeps the expected text out of the shell's own echo of the typed command.
-6. session_close, which confirms the shell is gone.
+6. session_close, which must report the shell closed with PTY absence confirmed.
+7. The command's cleanup must read as confirmed (`finished` with `process_exited`, `process_not_listed` or `not_created`).
 
-A failed step skips the rest, except that a shell the run opened is still closed and an unfinished smoke command is cancelled. The script exits non-zero if any step did not pass. It does not wake the VM and starts no agent run: a suspended VM fails step 1 with the status reason, and resuming it is a separate decision. This is a maintainer check against one VM, not part of `npm test`.
+A failed step skips the rest, except cleanup. The server stays connected until cleanup is confirmed: a shell the run opened is closed (including one a timed-out create reported by `terminalId`, or found by session_list when the create returned nothing), and a command that has not finished or whose cleanup is unconfirmed is cancelled and re-read. Retries are bounded at 45 seconds, and cleanup still unconfirmed after that is a FAIL, since the VM may still be running the process. Ctrl-C or SIGTERM stops at the next poll and runs the same cleanup; a second signal quits immediately. The script exits non-zero if any step did not pass. It does not wake the VM and starts no agent run: a suspended VM fails step 1 with the status reason, and resuming it is a separate decision. This is a maintainer check against one VM, not part of `npm test`.
 
 ## Long-running and detached work
 

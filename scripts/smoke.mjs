@@ -294,6 +294,8 @@ const TERMINAL_TOOLS = [
 /** Terminal handlers bound their own work at 45s; leave the client a margin. */
 const TERMINAL_CALL_MS = 60_000;
 const TERMINAL_POLL_MS = 1_000;
+/** Command cleanup values that mean the server confirmed no remote process. */
+const TERMINAL_CLEANUP_CONFIRMED = new Set(["process_exited", "process_not_listed", "not_created"]);
 const TERMINAL_STEP_MS = 120_000;
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -349,16 +351,26 @@ async function terminalMain() {
     process.exit(2);
   }
 
-  const dir = await mkdtemp(join(tmpdir(), "cursor-mcp-smoke-terminal-"));
-  const policyFile = join(dir, "policy.json");
-  await writeFile(policyFile, JSON.stringify(terminalPolicy(agentId), null, 2), { mode: 0o600 });
-
   const results = [];
   let aborted = false;
 
+  // A signal stops the run at the next poll and lets the cleanup steps run while
+  // the server still holds the VM handles; a second signal quits immediately.
+  let signals = 0;
+  const onSignal = (name) => {
+    signals += 1;
+    if (signals > 1) process.exit(130);
+    console.log(`\n${name} received; cleaning up (signal again to quit now)`);
+  };
+  const onInt = () => onSignal("SIGINT");
+  const onTerm = () => onSignal("SIGTERM");
+  process.on("SIGINT", onInt);
+  process.on("SIGTERM", onTerm);
+  const stopIfInterrupted = () => assert(signals === 0, "interrupted");
+
   /** One step: PASS or FAIL with timing. A failure skips later steps, except `always` ones. */
   async function step(name, fn, { always = false } = {}) {
-    if (aborted && !always) {
+    if ((aborted || signals > 0) && !always) {
       results.push({ name, state: "skip" });
       console.log(`  SKIP  ${name}`);
       return false;
@@ -387,10 +399,17 @@ async function terminalMain() {
       .join(" ");
 
   let client;
+  let dir;
   try {
+    dir = await mkdtemp(join(tmpdir(), "cursor-mcp-smoke-terminal-"));
+    const policyFile = join(dir, "policy.json");
+    await writeFile(policyFile, JSON.stringify(terminalPolicy(agentId), null, 2), { mode: 0o600 });
+
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ["dist/bin.js"],
+      // A terminal Ctrl-C reaches the server too. It ignores SIGINT so it is still
+      // there to confirm cleanup; it exits when this process closes its stdin.
+      args: ["--import", "data:text/javascript,process.on('SIGINT',()=>{})", "dist/bin.js"],
       // The real environment supplies the key; the temporary policy replaces the
       // operator's, so this tier's authority is exactly what terminalPolicy grants.
       env: { ...process.env, CURSOR_MCP_POLICY: policyFile },
@@ -403,7 +422,6 @@ async function terminalMain() {
 
     let commandSessionId;
     let commandId;
-    let commandSettled = false;
     let shell;
 
     await step("registers only the terminal tools", async () => {
@@ -437,9 +455,11 @@ async function terminalMain() {
         command: "printf smoke-ok",
         timeoutMs: 30_000,
       }, TERMINAL_CALL_MS);
+      // Execute returns promptly: a healthy VM answers with the `starting`
+      // snapshot, whose commandOutcome is still `not_submitted`. Only the read
+      // below can say whether the command ran.
       assert(r.status === "command", `execute returned ${describe(r)}`);
-      assert(r.commandOutcome !== "not_submitted", `command was not submitted: ${describe(r)}`);
-      return `${commandId} state=${r.state}`;
+      return `${commandId} state=${r.state} outcome=${r.commandOutcome}`;
     });
 
     await step("read reaches finished with output and exit code 0", async () => {
@@ -454,7 +474,6 @@ async function terminalMain() {
         }, TERMINAL_CALL_MS);
         assert(r.status === "command", `read returned ${describe(r)}`);
         if (r.state === "finished") {
-          commandSettled = true;
           assert(r.executionEnded === true, "finished without an observed exit");
           assert(r.exitCode === 0, `exitCode=${r.exitCode} signal=${r.signal} reason=${r.reason}`);
           assert(
@@ -463,7 +482,8 @@ async function terminalMain() {
           );
           return `exit 0, output ${JSON.stringify(r.output)}`;
         }
-        assert(performance.now() < deadline, `still ${r.state} after 45s`);
+        assert(performance.now() < deadline, `still ${r.state} (${r.commandOutcome}) after 45s`);
+        stopIfInterrupted();
         await pause(TERMINAL_POLL_MS);
       }
     });
@@ -478,17 +498,22 @@ async function terminalMain() {
     });
 
     await step("session_create opens a shell", async () => {
+      shell.createAttempted = true;
       const r = await call(client, "cursor_terminal_session_create", {
         agentId,
         sessionId: shell.sessionId,
         sequence: shell.createSequence,
       }, TERMINAL_CALL_MS);
+      // A slow or failed create can still return a snapshot that names the shell.
+      // Record it before judging the result so cleanup can close it.
+      if (typeof r.terminalId === "string") shell.terminalId = r.terminalId;
       assert(r.status === "terminal_session", `session_create returned ${describe(r)}`);
       assert(typeof r.terminalId === "string", "no terminalId");
-      // Recorded before the state check so a half-open shell is still closed below.
-      shell.terminalId = r.terminalId;
       shell.inputSequence = r.nextInputSequence;
-      assert(["attaching", "attached"].includes(r.state), `shell state is ${r.state} (${r.reason})`);
+      assert(
+        ["attaching", "attached"].includes(r.state),
+        `shell state is ${r.state} (${r.reason}, creationOutcome=${r.creationOutcome})`,
+      );
       return `${r.terminalId} state=${r.state}`;
     });
 
@@ -526,38 +551,81 @@ async function terminalMain() {
         if (text.includes("smoke-session-42")) return `found after ${text.length} chars`;
         assert(!["exited", "lost", "unknown", "closing"].includes(r.state), `shell state is ${r.state}`);
         assert(performance.now() < deadline, `no smoke-session-42 in ${JSON.stringify(text)}`);
+        stopIfInterrupted();
       }
     });
 
-    // Runs even after a failure, so a shell this run opened is never left behind.
-    if (shell?.terminalId !== undefined) {
-      await step("session_close releases the shell", async () => {
+    // Cleanup runs after a failure too, and stays connected until the server has
+    // confirmed the remote process is gone: closing the client first would leave
+    // the shell or command running with nothing left to clean it up. A request
+    // that returns while termination is still pending is retried for a bounded
+    // time, and cleanup that is still unconfirmed is a FAIL.
+    const closeShell = async (terminalId) => {
+      const deadline = performance.now() + 45_000;
+      for (;;) {
         const r = await call(client, "cursor_terminal_session_close", {
           agentId,
           sessionId: shell.sessionId,
-          terminalId: shell.terminalId,
+          terminalId,
         }, TERMINAL_CALL_MS);
-        assert(r.status === "closed", `session_close returned ${describe(r)} cleanup=${r.cleanup}`);
-        return `cleanup=${r.cleanup}`;
+        if (r.status === "closed") return `${terminalId} cleanup=${r.cleanup}`;
+        const retryable = r.status === "busy" ||
+          (r.status === "terminal_session" && r.cleanup === "termination_unconfirmed" && r.state === "detached");
+        assert(
+          retryable && performance.now() < deadline,
+          `shell ${terminalId} not confirmed closed: ${describe(r)} state=${r.state} cleanup=${r.cleanup}`,
+        );
+        await pause(TERMINAL_POLL_MS);
+      }
+    };
+
+    if (shell?.terminalId !== undefined) {
+      await step("session_close confirms the shell is gone", () => closeShell(shell.terminalId), { always: true });
+    } else if (shell?.createAttempted) {
+      // The create outcome was not seen, so ask the server what it holds. It was
+      // started for this run alone, so any terminal it lists is ours.
+      await step("close any shell the failed create left", async () => {
+        const r = await call(client, "cursor_terminal_session_list", { agentId }, TERMINAL_CALL_MS);
+        assert(r.status === "ready", `session_list returned ${describe(r)}`);
+        const notes = [];
+        for (const terminal of r.terminals ?? []) notes.push(await closeShell(terminal.terminalId));
+        return notes.length === 0 ? "no shell was retained" : notes.join("; ");
       }, { always: true });
     } else {
-      await step("session_close releases the shell", async () => {});
+      await step("session_close confirms the shell is gone", async () => {});
     }
 
-    // Terminate only the command this run started, and only if it never finished.
-    if (commandId !== undefined && !commandSettled) {
-      await step("cancel the unfinished smoke command", async () => {
-        const r = await call(client, "cursor_terminal_cancel", {
-          agentId,
-          sessionId: commandSessionId,
-          commandId,
-        }, TERMINAL_CALL_MS);
-        return describe(r);
+    if (commandId !== undefined) {
+      await step("command cleanup is confirmed", async () => {
+        const deadline = performance.now() + 45_000;
+        for (;;) {
+          const r = await call(client, "cursor_terminal_read", {
+            agentId,
+            sessionId: commandSessionId,
+            commandId,
+            outputOffset: 0,
+            outputLimit: 1,
+          }, TERMINAL_CALL_MS);
+          assert(r.status === "command", `read returned ${describe(r)}; cannot confirm the command is gone`);
+          if (r.state === "finished" && TERMINAL_CLEANUP_CONFIRMED.has(r.cleanup)) return `cleanup=${r.cleanup}`;
+          assert(
+            performance.now() < deadline,
+            `command cleanup unconfirmed: state=${r.state} cleanup=${r.cleanup}`,
+          );
+          // Terminate only the command this run started; a command already being
+          // cleaned up is left to finish.
+          if (r.state !== "cleaning") {
+            await call(client, "cursor_terminal_cancel", { agentId, sessionId: commandSessionId, commandId }, TERMINAL_CALL_MS);
+          }
+          await pause(TERMINAL_POLL_MS);
+        }
       }, { always: true });
     }
   } finally {
+    process.off("SIGINT", onInt);
+    process.off("SIGTERM", onTerm);
     if (client) await observed(5_000, () => client.close()).catch(() => {});
-    await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true });
   }
 
   const passedCount = results.filter((r) => r.state === "pass").length;
