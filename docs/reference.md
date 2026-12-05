@@ -921,6 +921,15 @@ is never rewritten. A legacy-form policy keeps the 0.20 tool surface, with file
 transfer enabled only when both `terminal.executeEnabled` and `deleteEnabled` are true.
 A setting present in both forms is rejected. Update the plugin first so its prompts use
 the new names, then update the server and, when convenient, the policy file.
+Running `setup --yes` under 0.21 writes the 0.21 form: the `vm` block, which 0.20
+rejects, and the `cursor_vm_*` tool names, which 0.20 does not register. Before rolling
+back to 0.20, restore the 0.20 policy. Without a copy, convert it by hand. Rename every
+`cursor_vm_*` entry in profile `tools` lists back to the names in the table above. If
+the policy has a `vm` block, move `vm.agentId`, `targets` and `maxTargets` into
+`terminal`, move `vm.files.inputRoot` to `terminal.inputRoot`, and delete `vm`. 0.20
+has no `files.enabled` switch and grants file transfer through `deleteEnabled`, so unless
+`vm.files.enabled` was true (false or absent both mean off), leave both file tools out of every converted profile and
+replace a `*` grant with an explicit list that excludes them.
 
 ### Changes in 0.20.0
 

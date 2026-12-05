@@ -96,8 +96,8 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     // tool registration no longer applies. Refused before admission, so nothing is read or run.
     if (operation === 'put_file' && args.overwrite === true && !policy.deleteEnabled) {
       const agentId = typeof args.agentId === 'string' ? args.agentId : config.agentId;
-      return render({ status: 'refused', operation, reason: 'overwrite_requires_delete_enabled', remotePath: String(args.remotePath),
-        overwrite: true, stepsCompleted: [], ...(agentId ? { agentId } : {}) });
+      return render(fitTransferResult({ status: 'refused', operation, reason: 'overwrite_requires_delete_enabled', remotePath: String(args.remotePath),
+        overwrite: true, stepsCompleted: [], ...(agentId ? { agentId } : {}) }, policy.maxResponseBytes));
     }
     const admitted = await admit(operation, args, currentRequestSignal());
     if ('refusal' in admitted) return render(admitted.refusal);

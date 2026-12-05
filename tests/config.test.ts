@@ -351,6 +351,9 @@ describe("legacy terminal policy", () => {
     expect((await load(legacy)).vm?.files.enabled).toBe(false);
     expect((await load({ ...legacy, deleteEnabled: true, terminal: { ...legacy.terminal, executeEnabled: false } })).vm?.files.enabled).toBe(false);
     expect((await load({ ...profiles(["*"]), terminal: { agentId: "bc-a" } })).terminal).toBeUndefined();
+    // A stray legacy key beside a vm block does not opt the policy in to file transfer.
+    const split = { ...profiles(["*"]), deleteEnabled: true, vm: { agentId: "bc-a" }, terminal: { executeEnabled: true, maxTargets: 4 } };
+    expect((await load(split)).vm?.files.enabled).toBe(false);
   });
 
   it("maps old tool names in profiles and collapses duplicates", async () => {

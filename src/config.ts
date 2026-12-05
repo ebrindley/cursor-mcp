@@ -349,7 +349,9 @@ export function normalizeLegacyPolicy(
     }
     const nextFiles: Record<string, unknown> = { ...files };
     if (present.includes("inputRoot")) nextFiles.inputRoot = terminal.inputRoot;
-    if (!Object.hasOwn(nextFiles, "enabled")) {
+    // Only a wholly legacy policy inherits the 0.20 file surface; a policy that already
+    // has a vm block opts in to files explicitly, whatever legacy keys remain.
+    if (policy.vm === undefined && !Object.hasOwn(nextFiles, "enabled")) {
       nextFiles.enabled = terminal.executeEnabled === true && policy.deleteEnabled === true;
     }
     nextVm.files = nextFiles;
