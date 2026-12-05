@@ -20,8 +20,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { link, mkdir, open, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { link, lstat, mkdir, open, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { basename, join, resolve, sep } from "node:path";
 import { WaitStoppedError } from "./wait.js";
 import { PolicyError } from "./errors.js";
 
@@ -399,12 +400,44 @@ export function buildLogExport(root: string, environmentId: string, buildId: str
 }
 
 /**
+ * One directory under an already-verified parent, created only after the parent
+ * is known to be a real directory, and refused when it is a symlink.
+ *
+ * `mkdir -p` over a planted link would create the rest of the path wherever the
+ * link points, so each level is checked before the next is created.
+ */
+async function ensureRealChild(parent: string, name: string, stop?: () => string | undefined): Promise<string> {
+  const child = join(parent, name);
+  checkStop(stop);
+  let info = await lstat(child).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (info === undefined) {
+    try {
+      await mkdir(child, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    info = await lstat(child);
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new PolicyError(
+      `refusing to export: ${child} is not a real directory. A symlink or file there is never followed or replaced.`,
+    );
+  }
+  return child;
+}
+
+/**
  * Write a Build log read under the export root, never over an existing file.
  *
- * An identical read already on disk is reported as reused rather than refused:
- * the content is the same bytes, and a re-read of a Build is an ordinary thing
- * to do. The directory is compared with the resolved root before the write, so
- * a symlink planted at `build-logs` or at the environment directory is refused.
+ * Each directory below the root is verified before its child is created, and a
+ * symlink at any level is refused. An identical read already on disk is reported
+ * as reused: only a regular file (opened without following a link) whose bytes
+ * match counts. A different file under that name is refused, not replaced. New
+ * files are published exclusively. `stop` is consulted before every directory is
+ * created and before the file is linked into place.
  */
 export async function writeBuildLog(
   root: string,
@@ -416,19 +449,34 @@ export async function writeBuildLog(
   const buffer = Buffer.from(text, "utf8");
   const digest = createHash("sha256").update(buffer).digest("hex").slice(0, 16);
   const target = buildLogExport(root, environmentId, buildId, digest);
-  const dir = dirname(target.path);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  checkStop(stop);
+  // The root itself is the operator's choice, and a symlinked root is fine: every
+  // check below is made against its resolved form.
+  await mkdir(resolve(root), { recursive: true, mode: 0o700 });
   const realRoot = await realpath(resolve(root));
-  const realDir = await realpath(dir);
-  if (realDir !== join(realRoot, target.dirUnderRoot)) {
-    throw new PolicyError(
-      `refusing to export: ${dir} resolves to ${realDir}, which is not the expected ` +
-        "directory inside the configured export root. A symlinked directory is never followed.",
-    );
+  let dir = realRoot;
+  for (const segment of target.dirUnderRoot.split(sep)) dir = await ensureRealChild(dir, segment, stop);
+  const finalPath = join(dir, target.name);
+
+  const existing = await open(finalPath, constants.O_RDONLY | constants.O_NOFOLLOW).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new PolicyError(`refusing to export: ${finalPath} exists and is not a readable regular file`);
+  });
+  if (existing !== undefined) {
+    try {
+      const info = await existing.stat();
+      if (!info.isFile() || info.size !== buffer.byteLength || !(await existing.readFile()).equals(buffer)) {
+        throw new PolicyError(
+          `refusing to export: ${finalPath} already exists with different content and is never replaced`,
+        );
+      }
+    } finally {
+      await existing.close().catch(() => {});
+    }
+    return { ...target, bytes: buffer.byteLength, reused: true };
   }
-  const existing = await stat(target.path).catch(() => undefined);
-  if (existing !== undefined) return { ...target, bytes: existing.size, reused: true };
-  const published = await writeSidecar(target.path, text, stop);
+  checkStop(stop);
+  const published = await writeSidecar(finalPath, text, stop);
   if (!published.linked) {
     throw new PolicyError(published.detail ?? "the Build log was not published");
   }

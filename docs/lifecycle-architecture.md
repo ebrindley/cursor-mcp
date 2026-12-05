@@ -134,7 +134,7 @@ never Install/Start text and never a `buildId`.
 |---|---|---|
 | Inspect environment | `cursor_inspect_environment` | Delegated diagnostic; active state stays unreadable in that report. Saved-environment list/configuration/history use separate API-key tools. |
 | List / inspect Builds | `cursor_list_builds`, `cursor_get_build`, `cursor_get_active_build` | API-key reads: paginated list, exact Build, and active boot selection. |
-| Build logs | `cursor_get_build_logs` | Delegated `observed`; text; untrusted; terminal-only body. |
+| Build logs | `cursor_get_build_logs` | API-key `documented` read of the cursor-paged logs endpoint; text; untrusted; readable while the Build runs. |
 | Trigger Build | `cursor_trigger_build` | `documented` public draft POST after confirmation. The earlier in-run draft trigger was `observed` on Cloud MCP. The adapter keeps non-draft manual Builds owner-only. |
 | Cancel Build | `cursor_list_owner_actions` row | `manual-only` (`CANCEL_BUILD`). Run cancel must not substitute. No verb is registered; the catalog carries the owner action. |
 | Qualify | `cursor_qualify_environment` | Three independent layers: prepared Build disk, Start execution, task shell. |

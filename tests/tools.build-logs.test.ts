@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,6 +7,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { describe, expect, it } from "vitest";
 import { CursorClient } from "../src/client.js";
 import type { Policy } from "../src/config.js";
+import { writeBuildLog } from "../src/export-store.js";
+import { WaitStoppedError } from "../src/wait.js";
 import { logRepositoryScope, tailOf } from "../src/tools/build-logs.js";
 import { registerBuildReadTools } from "../src/tools/builds.js";
 
@@ -29,13 +31,13 @@ const LOGS_PATH = `${BUILD_PATH}/logs`;
 
 type Handler = (cursor: string | null, call: number) => unknown;
 
-async function invoke(args: Record<string, unknown>, logs: Handler, options: { build?: unknown; policy?: Policy } = {}) {
+async function invoke(args: Record<string, unknown>, logs: Handler, options: { build?: unknown; policy?: Policy; environment?: unknown } = {}) {
   const calls: string[] = [];
   let logCalls = 0;
   const client = new CursorClient({ apiKey: "test", baseUrl: "https://api.example.test", fetchImpl: async (input) => {
     const url = new URL(String(input));
     calls.push(url.pathname + url.search);
-    if (url.pathname === "/v1/environments/env-alpha") return Response.json(environment);
+    if (url.pathname === "/v1/environments/env-alpha") return Response.json(options.environment ?? environment);
     if (url.pathname === BUILD_PATH) return Response.json(options.build ?? build());
     if (url.pathname === LOGS_PATH) {
       const body = logs(url.searchParams.get("cursor"), ++logCalls);
@@ -114,9 +116,58 @@ describe("cursor_get_build_logs", () => {
     expect(text).toContain("buildStatus=SUCCEEDED");
   });
 
-  it("does not hide a different 403", async () => {
-    const { result } = await invoke({}, () => Response.json({ error: { code: "feature_unavailable" } }, { status: 403 }));
-    expect(result.isError).toBe(true);
+  it("returns Build status for any 403 on the log, and drops text buffered from earlier pages", async () => {
+    const { result, structured } = await invoke({ includeText: true }, (_cursor, call) =>
+      call === 1 ? page("buffered secret\n", { complete: false, status: "IN_PROGRESS", nextCursor: "c-1" })
+        : Response.json({ error: { code: "repository_access" } }, { status: 403 }));
+    expect(result.isError).not.toBe(true);
+    expect(structured.status).toBe("LOGS_UNAVAILABLE");
+    expect(structured.build).toMatchObject({ buildId: "bld-1" });
+    expect(structured.logs).toMatchObject({ available: false, code: "repository_access", pagesRead: 1 });
+    expect(JSON.stringify(result)).not.toContain("buffered secret");
+    const other = await invoke({}, () => Response.json({ error: { code: "feature_unavailable" } }, { status: 403 }));
+    expect(other.structured.status).toBe("LOGS_UNAVAILABLE");
+    expect(other.structured.logs).toMatchObject({ code: "feature_unavailable" });
+    expect(other.structured.build).toMatchObject({ buildId: "bld-1" });
+  });
+
+  it("withholds the body when the Build's record omits a repository the environment saves", async () => {
+    const two = { ...environment, repos: [{ url: "https://github.com/acme/app" }, { url: "https://github.com/acme/lib" }] };
+    const wide = policy({ profiles: { p: { tools: ["*"], repos: ["acme/app", "acme/lib"], environments: [{ name: "alpha", publicId: "env-alpha", scope: "personal" }] } } });
+    // The second clone failed, so only the first repository has a recorded checkout.
+    const { structured } = await invoke({ includeText: true }, () => page("clone of acme/lib failed\n"), { environment: two, policy: wide });
+    expect(structured.logs.textIncluded).toBe(false);
+    expect(structured.logs.textWithheldReason).toMatch(/no checkout for one of the environment's repositories/);
+    expect(JSON.stringify(structured)).not.toContain("clone of");
+    const complete = build({ repoCommits: [
+      { repoUrl: "https://github.com/acme/app", commitSha: "a" }, { repoUrl: "https://github.com/acme/lib.git", commitSha: "b" }] });
+    const shown = await invoke({ includeText: true }, () => page("ok\n"), { environment: two, policy: wide, build: complete });
+    expect(shown.structured.logs).toMatchObject({ textIncluded: true, text: "ok\n" });
+  });
+
+  it("shows the body of a Build with no recorded repository only under an unrestricted profile", async () => {
+    const open = policy({ profiles: { p: { tools: ["*"], repos: ["*"], environments: [{ name: "alpha", publicId: "env-alpha", scope: "personal" }] } } });
+    const bare = build({ requestedRefs: undefined, repoCommits: undefined });
+    const { structured } = await invoke({ includeText: true }, () => page("unrestricted\n"), { build: bare, policy: open });
+    expect(structured.logs).toMatchObject({ textIncluded: true, text: "unrestricted\n" });
+  });
+
+  it("accepts a page whose control characters escape to the worst-case serialized size", async () => {
+    // 4 MiB of U+0001 serializes to six bytes each, about 25 MB.
+    const text = "\u0001".repeat(4 * 1_048_576);
+    const { structured, result } = await invoke({}, () => page(text));
+    expect(result.isError).not.toBe(true);
+    expect(structured.logs).toMatchObject({ fetchedBytes: 4 * 1_048_576, complete: true });
+  });
+
+  it("keeps the cursor, byte counts and a replay position when a tiny budget leaves no export", async () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `line ${i}\n`).join("");
+    const small = policy({ maxResponseBytes: 2_048 });
+    const { structured, result } = await invoke({ includeText: true, cursor: "c-start" }, () => page(lines, { nextCursor: "c-end" }), { policy: small });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.stringify(structured).length).toBeLessThanOrEqual(2_048);
+    expect(structured.logs).toMatchObject({ nextCursor: "c-end", startCursor: "c-start", inlineIs: "tail", export: { status: "not_configured" } });
+    expect(structured.logs.withheldBytes + structured.logs.inlineBytes).toBe(Buffer.byteLength(lines));
   });
 
   it("stops after one empty page of a running Build instead of polling", async () => {
@@ -190,8 +241,66 @@ describe("log helpers", () => {
 
   it("requires a recorded, visible repository to establish scope", () => {
     const visible = (url: string) => url.includes("acme/app");
-    expect(logRepositoryScope(build() as never, visible)).toEqual({ established: true });
-    expect(logRepositoryScope(build({ requestedRefs: [], repoCommits: [] }) as never, visible).established).toBe(false);
-    expect(logRepositoryScope(build({ repoCommits: [{ repoUrl: "https://github.com/x/y", commitSha: "a" }] }) as never, visible).established).toBe(false);
+    const saved = { unrestricted: false, savedRepoUrls: ["https://github.com/acme/app"] };
+    expect(logRepositoryScope(build() as never, visible, saved)).toEqual({ established: true });
+    expect(logRepositoryScope(build({ requestedRefs: [], repoCommits: [] }) as never, visible, saved).established).toBe(false);
+    expect(logRepositoryScope(build({ repoCommits: [{ repoUrl: "https://github.com/x/y", commitSha: "a" }] }) as never, visible, saved).established).toBe(false);
+    expect(logRepositoryScope(build({ requestedRefs: [], repoCommits: [] }) as never, visible, { ...saved, unrestricted: true }).established).toBe(true);
+  });
+});
+
+describe("writeBuildLog", () => {
+  const scratch = () => mkdtemp(join(tmpdir(), "build-logs-store-"));
+
+  it("refuses a symlinked build-logs directory without creating anything behind it", async () => {
+    const root = await scratch();
+    const outside = await scratch();
+    try {
+      await symlink(outside, join(root, "build-logs"));
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "text")).rejects.toThrow(/not a real directory/);
+      expect(await readdir(outside)).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("refuses a symlinked environment directory", async () => {
+    const root = await scratch();
+    const outside = await scratch();
+    try {
+      await mkdir(join(root, "build-logs"));
+      await symlink(outside, join(root, "build-logs", "env-alpha"));
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "text")).rejects.toThrow(/not a real directory/);
+      expect(await readdir(outside)).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("reuses only a regular file with identical bytes, never a symlink or different content", async () => {
+    const root = await scratch();
+    const outside = await scratch();
+    try {
+      const written = await writeBuildLog(root, "env-alpha", "bld-1", "same\n");
+      expect(written.reused).toBe(false);
+      expect((await writeBuildLog(root, "env-alpha", "bld-1", "same\n")).reused).toBe(true);
+      const file = join(root, "build-logs", "env-alpha", written.name);
+      await writeFile(file, "tampered");
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "same\n")).rejects.toThrow(/different content/);
+      await rm(file);
+      const target = join(outside, "secret.txt");
+      await writeFile(target, "same\n");
+      await symlink(target, file);
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "same\n")).rejects.toThrow(/not a readable regular file/);
+      expect(await readFile(target, "utf8")).toBe("same\n");
+    } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("stops before creating a directory when the request was cancelled", async () => {
+    const root = await scratch();
+    try {
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "text", () => "caller_cancelled")).rejects.toBeInstanceOf(WaitStoppedError);
+      expect(await readdir(root)).toEqual([]);
+      // Cancelled once the directories exist, before the file is linked.
+      let calls = 0;
+      await expect(writeBuildLog(root, "env-alpha", "bld-1", "text", () => (++calls > 4 ? "time-limit" : undefined))).rejects.toThrow();
+      expect((await readdir(join(root, "build-logs", "env-alpha"))).filter(name => !name.endsWith(".partial"))).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });

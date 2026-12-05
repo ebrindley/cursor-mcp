@@ -400,22 +400,26 @@ delete-personal-on-team-write option is never exposed.
 
 **Build logs are a REST read.** `cursor_get_build_logs` follows the `cursor` of
 `GET /v1/environments/{id}/builds/{buildId}/logs` and launches no agent. It reads up to
-`maxPages` pages per call (default 5, at most 20), accepts a page of up to 16 MB
-(the one endpoint with a larger body cap than the default 4 MB), and stops at the first
+`maxPages` pages per call (default 5, at most 20), accepts a page of up to 32 MB
+(the one endpoint with a larger body cap than the default 4 MB; control-heavy text escapes to about six bytes per character), and stops at the first
 page whose `complete` is true; `nextCursor` is present on every page, including the last.
 An empty page on a running Build ends the call with `caughtUp: true` rather than
 polling; call again with `nextCursor`. `complete` means complete as of that read: a
 cancelled Build counts as finished when cancellation is requested, and later lines can
 still arrive, so reading again from the returned `nextCursor` picks them up.
 The body is off unless `includeText: true`, and is withheld, with a reason, unless
-every repository the Build recorded is inside the active profile's repositories (a
-Build that recorded none is withheld too). When the fetched text does not fit
+the profile allows any repository, or every recorded repository, every repository the
+environment currently saves, and a recorded checkout for each saved repository are all
+inside the profile (a Build's record can be incomplete, for example after a failed second
+clone). When the fetched text does not fit
 `maxResponseBytes`, the result carries a tail (`inlineIs: "tail"`, with `inlineBytes` and
 `withheldBytes`) and the returned cursor still sits after everything fetched. If an export
 root is configured, the whole fetched text is written to
 `<root>/build-logs/<environmentId>/<buildId>.<digest>.log`, never over an existing file,
-and the result names it; otherwise `export.status` is `not_configured`. A `403
-repository_access` from Cursor returns the Build status with `LOGS_UNAVAILABLE`. A
+and the result names it; otherwise the result carries `startCursor` (null means the
+start of the log) so the withheld head can be replayed. Any `403` on the log, on any page,
+returns the Build status with `LOGS_UNAVAILABLE` and the refusal code, and drops text
+buffered from earlier pages. A
 `resume` handle from the old delegated read returns `DELEGATION_RETIRED` with its
 agent and run ids; nothing is launched, read, or cancelled.
 

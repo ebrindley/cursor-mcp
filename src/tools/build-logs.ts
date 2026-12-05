@@ -8,9 +8,9 @@
  *    about 2 MiB per stream and a Build logs to two streams, so the read asks the
  *    client for a larger body cap on this endpoint only.
  * 2. **Text is gated twice.** `includeText` is off by default, and even when on
- *    the body is withheld unless every repository the Build used is inside the
- *    active profile's scope. That is the same visibility rule the Build
- *    projection applies to `requestedRefs` and `repoCommits`.
+ *    the body is withheld unless the log can be tied to repositories the active
+ *    profile allows. The Build's own record can be incomplete, so that takes an
+ *    unrestricted profile or a recorded checkout for every saved repository.
  * 3. **A cursor never follows a prefix.** The cursor in a result always sits
  *    after every page this call fetched. When the fetched text does not fit the
  *    response budget, the inline body is the tail of it, and the whole fetched
@@ -24,9 +24,14 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CursorCancelledError, seg, type CursorClient } from "../client.js";
 import { activeProfile, resolveExportRoot, type Policy } from "../config.js";
-import { environmentRepositoryVisibility, resolveEnvironmentTarget } from "../environment-api.js";
+import {
+  environmentRepositoriesUnrestricted,
+  environmentRepositoryVisibility,
+  resolveEnvironmentTarget,
+} from "../environment-api.js";
 import { CursorApiError, CursorContractError, CursorTransportError } from "../errors.js";
 import { writeBuildLog } from "../export-store.js";
+import { repoKey } from "../policy.js";
 import { BuildSchema, publicBuildView } from "../public-build.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { sanitize } from "../untrusted.js";
@@ -34,8 +39,12 @@ import { LOCAL_WRITE } from "./annotations.js";
 import { defineTool } from "./register.js";
 import { fitsStructuredResponse, ok } from "./result.js";
 
-/** Body ceiling for one log page: two streams of about 2 MiB, before JSON escaping. */
-export const LOG_PAGE_BODY_BYTES = 16_000_000;
+/**
+ * Body ceiling for one log page. Two streams of about 2 MiB is 4 MiB of text, and
+ * a control-heavy line escapes to six bytes per character in JSON (`\u0001`), so
+ * the serialized worst case is about 25 MB. This is that, with headroom.
+ */
+export const LOG_PAGE_BODY_BYTES = 32_000_000;
 /** Pages one call reads unless asked for more, and the most it may be asked for. */
 const DEFAULT_PAGES = 5;
 const MAX_PAGES = 20;
@@ -61,26 +70,41 @@ const COMPLETE_NOTE =
 
 type StoppedBy = "page_limit" | "byte_limit" | "time" | "read_failed";
 
+/** A comparison key that does not throw on a URL the policy parser rejects. */
+function looseRepoKey(url: string): string {
+  try {
+    return repoKey(url);
+  } catch {
+    return url.trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "");
+  }
+}
+
 /**
- * Whether every repository the Build used is inside the active profile's scope.
+ * Whether the log can be tied to repositories the active profile allows.
  *
- * Not established is the safe answer for a Build that recorded nothing: with no
- * repository to check there is nothing to say the log is about an allowed one.
+ * A Build's recorded refs and commits can be incomplete: one that failed while
+ * cloning a second repository records no commit for it, yet the failure is in
+ * the log. So what a Build recorded is not trusted as the full set. The body is
+ * shown only when the profile allows any repository, or when every recorded
+ * repository, every repository the environment currently saves, and a recorded
+ * checkout for each saved repository all line up inside the profile.
  */
 export function logRepositoryScope(
   build: z.infer<typeof BuildSchema>,
   visible: (url: string) => boolean,
+  environment: { unrestricted: boolean; savedRepoUrls: readonly string[] },
 ): { established: true } | { established: false; reason: string } {
-  const urls = new Set<string>();
-  for (const entry of build.requestedRefs ?? []) urls.add(entry.repoUrl);
-  for (const entry of build.repoCommits ?? []) urls.add(entry.repoUrl);
-  if (urls.size === 0) {
-    return { established: false, reason: "The Build records no repository, so its log cannot be tied to the active profile's repositories." };
+  if (environment.unrestricted) return { established: true };
+  const checkedOut = new Set((build.repoCommits ?? []).map(entry => looseRepoKey(entry.repoUrl)));
+  if (checkedOut.size === 0) {
+    return { established: false, reason: "The Build recorded no checkout, so its log cannot be tied to the active profile's repositories." };
   }
-  for (const url of urls) {
-    if (!visible(url)) {
-      return { established: false, reason: "The Build used a repository outside the active profile's repositories." };
-    }
+  const recorded = [...(build.requestedRefs ?? []), ...(build.repoCommits ?? [])].map(entry => entry.repoUrl);
+  if (recorded.some(url => !visible(url)) || environment.savedRepoUrls.some(url => !visible(url))) {
+    return { established: false, reason: "The Build or its environment involves a repository outside the active profile's repositories." };
+  }
+  if (environment.savedRepoUrls.some(url => !checkedOut.has(looseRepoKey(url)))) {
+    return { established: false, reason: "The Build recorded no checkout for one of the environment's repositories, so its record may be incomplete." };
   }
   return { established: true };
 }
@@ -207,7 +231,10 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
           );
           if (row.id !== args.buildId) throw new CursorContractError("Build response identifies a different Build");
           const build = publicBuildView(row, environment, visible);
-          const scope = logRepositoryScope(row, visible);
+          const scope = logRepositoryScope(row, visible, {
+            unrestricted: environmentRepositoriesUnrestricted(profile, environment),
+            savedRepoUrls: environment.repos.map(repo => repo.url),
+          });
           const retain = includeText && scope.established;
 
           const path = `/v1/environments/${seg(environment.id)}/builds/${seg(args.buildId)}/logs`;
@@ -220,7 +247,12 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
           let caughtUp = false;
           let readStatus: string | undefined;
           let stoppedBy: StoppedBy | undefined;
-          let refused = false;
+          let refused: { code: string } | undefined;
+          // Export steps consult this before creating a directory or publishing.
+          const stop = () => {
+            const reason = observation.stopReason();
+            return reason === "deadline" ? "time-limit" : reason;
+          };
 
           while (pages < maxPages) {
             if (pages > 0 && observation.remainingMs() < MIN_PAGE_BUDGET_MS) {
@@ -231,8 +263,11 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
             try {
               page = await client.get(path, LogPageSchema, { query: { cursor }, maxBodyBytes: LOG_PAGE_BODY_BYTES });
             } catch (error) {
-              if (pages === 0 && error instanceof CursorApiError && error.status === 403 && error.code === "repository_access") {
-                refused = true;
+              // Any refusal on the log keeps the Build status, and drops whatever
+              // earlier pages buffered: a later page can be the one that is refused.
+              if (error instanceof CursorApiError && error.status === 403) {
+                refused = { code: error.code ?? "forbidden" };
+                parts.length = 0;
                 break;
               }
               if (pages > 0 && transient(error)) {
@@ -267,12 +302,13 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
               break;
             }
           }
-          if (!complete && !caughtUp && !refused && stoppedBy === undefined) stoppedBy = "page_limit";
+          if (!complete && !caughtUp && refused === undefined && stoppedBy === undefined) stoppedBy = "page_limit";
 
-          if (refused) {
+          if (refused !== undefined) {
             const reason =
-              "Cursor refused the log read for repository access (repository_access). The Build status is " +
-              "reported without its log.";
+              refused.code === "repository_access"
+                ? "Cursor refused the log read for repository access (repository_access). The Build status is reported without its log."
+                : `Cursor refused the log read (HTTP 403, ${refused.code}). The Build status is reported without its log.`;
             return ok({
               source: "GET /v1/environments/{id}/builds/{buildId}/logs",
               text: `LOGS_UNAVAILABLE  ${args.buildId}  buildStatus=${build.status}\n${reason}`,
@@ -280,7 +316,7 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
                 status: "LOGS_UNAVAILABLE",
                 authority: "api-key",
                 build,
-                logs: { available: false, httpStatus: 403, code: "repository_access", reason },
+                logs: { available: false, httpStatus: 403, code: refused.code, pagesRead: pages, reason },
               },
               policy,
             });
@@ -334,7 +370,7 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
                 exported = { status: "not_configured", reason: "No export root is configured, so the full fetched text was not saved." };
               } else {
                 try {
-                  const written = await writeBuildLog(exportRoot, environment.id, build.buildId, text);
+                  const written = await writeBuildLog(exportRoot, environment.id, build.buildId, text, stop);
                   exported = {
                     status: written.reused ? "reused" : "written",
                     file: written.name,
@@ -349,18 +385,28 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
                 }
               }
               const totalBytes = Buffer.byteLength(text, "utf8");
-              const shape = (tail: string) => ({
+              const saved = exported.status === "written" || exported.status === "reused";
+              const shape = (tail: string, locator: Record<string, unknown>) => ({
                 ...meta,
                 textIncluded: true,
                 inlineIs: "tail",
                 inlineBytes: Buffer.byteLength(tail, "utf8"),
                 withheldBytes: totalBytes - Buffer.byteLength(tail, "utf8"),
-                export: exported,
+                // Without a saved copy the withheld head is recoverable only by
+                // reading again from where this call started.
+                ...(saved ? {} : { startCursor: args.cursor ?? null }),
+                export: locator,
                 text: tail,
               });
+              // Everything but the tail is reserved first: the cursor, byte counts
+              // and export locator must never be what the budget cuts.
+              const { reason: _reason, ...slim } = exported;
+              const locator = [exported, slim].find(candidate =>
+                fitsStructuredResponse(compose(shape("", candidate), shownBuild), policy.maxResponseBytes));
+              if (locator === undefined) throw new Error("Increase maxResponseBytes to read these Build logs.");
               const tail = fittingTail(text, policy.maxResponseBytes, (candidate) =>
-                fitsStructuredResponse(compose(shape(candidate), shownBuild), policy.maxResponseBytes));
-              logs = shape(tail);
+                fitsStructuredResponse(compose(shape(candidate, locator), shownBuild), policy.maxResponseBytes));
+              logs = shape(tail, locator);
             }
           }
 

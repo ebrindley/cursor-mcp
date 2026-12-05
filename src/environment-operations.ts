@@ -853,7 +853,7 @@ export function monitorOutcome(args: {
         : `Build ${args.buildId} is ${build.status}.`,
     requiredReadback: rowReadback,
     nextSteps: [
-      "Read the same buildId again; Build logs materialise only at a terminal state.",
+      "Read the same buildId again, or follow its output with cursor_get_build_logs while it runs.",
       NEVER_RETRIGGER,
     ],
   };

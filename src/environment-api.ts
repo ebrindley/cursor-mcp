@@ -80,6 +80,12 @@ export function environmentRepositoryVisibility(profile: Profile | undefined, en
   };
 }
 
+/** True when the effective repository policy for this environment allows any repository. */
+export function environmentRepositoriesUnrestricted(profile: Profile | undefined, environment: Environment): boolean {
+  const binding = readBinding(profile, environment);
+  return allowsAnyRepo(binding?.repos ?? profile?.repos ?? []);
+}
+
 /** Historical builds may mention repositories the current profile cannot read. */
 export function canReadEnvironmentRepository(profile: Profile | undefined, environment: Environment, repoUrl: string): boolean {
   try {

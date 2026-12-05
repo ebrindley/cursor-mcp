@@ -159,30 +159,38 @@ whether or not it is running.
 | Running Build, nothing new | Empty `text`, `complete: false`. The tool stops after that page with `caughtUp: true`; call again with `nextCursor`. |
 | `complete: true` | The Build had finished before the page was read and the page reached the end of its log. The tool stops paging. |
 | Cancelled Build | Counts as finished once cancellation is requested, so a few lines can arrive after `complete` is true. `complete` is therefore complete as of the read; reading again from the returned `nextCursor` collects late lines. |
-| `403 repository_access` | A repository-limited key read a Build that used a repository outside its limit, recorded none, or has no readable configuration; or a team member lacks access to the environment's repositories. The tool returns the Build status with `LOGS_UNAVAILABLE`. |
+| `403` (`repository_access`, `feature_unavailable`, ...) | On any page. A repository-limited key read a Build that used a repository outside its limit, recorded none, or has no readable configuration; or a team member lacks access to the environment's repositories; or the feature is unavailable. The tool returns the Build status with `LOGS_UNAVAILABLE` and the code, and discards text buffered from earlier pages. |
 | `404 build_not_found` / `environment_not_found` | An error, as for the other Build reads. |
 | `5xx upstream_error` | Retried by the client with the same cursor. If it persists after some pages were read, the call returns those pages with `stoppedBy: "read_failed"` and the cursor. |
 
 **Page size.** A page holds up to 2,000 entries and about 2 MiB from each of
-two streams, which exceeds the client's default 4,000,000-byte body ceiling.
-This endpoint alone is read with a 16,000,000-byte body cap. A call reads at most
+two streams, which exceeds the client's default 4,000,000-byte body ceiling, and
+control characters serialize to six bytes each (about 25 MB for 4 MiB of text).
+This endpoint alone is read with a 32,000,000-byte body cap; error bodies keep the default. A call reads at most
 `maxPages` pages (default 5, at most 20) and at most 32 MiB of text, then returns the
 cursor with `stoppedBy`.
 
 **Text is gated.** `includeText` is false by default. Even when true, the body is
-withheld unless the Build recorded at least one repository (`requestedRefs` or
-`repoCommits`) and every one is inside the active profile's repositories, using the
-same visibility rule as the Build projection. The result says why it was withheld and
-nothing is written to the export root in that case.
+withheld unless the profile allows any repository, or all of these hold: the Build
+recorded at least one checkout (`repoCommits`), every recorded repository
+(`requestedRefs` and `repoCommits`) and every repository the environment currently
+saves is inside the active profile (same visibility rule as the Build projection), and
+a checkout was recorded for each saved repository. A Build's record can be incomplete,
+for example when a second clone failed, so it is not trusted as the full set. The result
+says why the body was withheld and nothing is written to the export root in that case.
 
 **Tail, not prefix.** The returned cursor always follows every page the call fetched.
 When the fetched text exceeds `maxResponseBytes`, the inline body is the tail on a line
 boundary (`inlineIs: "tail"`, `inlineBytes`, `withheldBytes`). With an export root
 configured, the whole fetched text is written to
 `<root>/build-logs/<environmentId>/<buildId>.<sha256-prefix>.log`, created exclusively
-and never over an existing file; an identical read reports `reused`. Without one,
-`export.status` is `not_configured` and the earlier bytes are recoverable only by
-reading again from the cursor the call started at.
+and never over an existing file; an identical read reports `reused`. Each directory
+below the root is verified before its child is created and a symlink anywhere is
+refused; only a regular file with identical bytes counts as reused, and a different
+file under that name is refused. The cursor, byte counts, and export locator are
+reserved before the tail is sized, so the budget cannot cut them. When no saved copy
+exists (`not_configured` or `failed`), the result carries `startCursor` (null means the
+start of the log) so the earlier bytes can be replayed by reading again from there.
 
 **Retired delegated reads.** The `environment-build-logs` mission is gone. A `resume`
 handle from it returns `DELEGATION_RETIRED` with its agent and run ids. The tool
