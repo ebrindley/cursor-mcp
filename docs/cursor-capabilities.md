@@ -174,11 +174,15 @@ permissions. Use terminal status to check access to the selected VM.
 
 A stopped agent run does not necessarily mean its VM is unavailable. Use terminal
 status to check access and explicit wake to request recovery when appropriate.
-Wake restores a dropped terminal connection on a VM that is still running. It
-does not resume a suspended VM, even when Cursor acknowledges it; an agent run
-does (`cursor_keep_awake`, or `cursor_create_run` with a minimal prompt). When an
-acknowledged wake leaves the terminal unavailable, the result says the VM is
-probably suspended and names that next step. Wake does not start an agent run or
+Wake restores a dropped terminal connection on a VM that is still running.
+`observed` 2026-12-05: it also resumed a suspended VM three times, within 5
+seconds each, although on 2026-11-14 it did not. An agent run resumes one either way
+(`cursor_keep_awake`, or `cursor_create_run` with a minimal prompt). When an
+acknowledged wake's readiness wait reaches its deadline without confirming the
+terminal ready, the result says the VM is probably suspended and names the next
+step: check status, and send an agent run only if it still reports
+`gateway_unavailable`. A cancelled wait or another failure, such as a 403, reports
+its own outcome instead. Wake does not start an agent run or
 guarantee that a machine or its processes survived. Run status, API throttling, model usage limits, and VM availability are
 separate conditions.
 

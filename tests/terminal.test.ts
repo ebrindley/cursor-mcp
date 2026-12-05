@@ -1016,7 +1016,7 @@ test.each([
     const result = await service.handle({ operation: 'wake', waitMs });
     expect(result).toMatchObject({ wakeOutcome: outcome ? 'signaled' : 'not_signaled', readiness: waitMs === 0 ? 'skipped' : recovers ? 'ready' : 'deadline' });
     if (diagnosed) {
-      expect(result).toMatchObject({ diagnosis: 'vm_probably_suspended', nextStep: expect.stringMatching(/probably suspended.*cursor_keep_awake.*cursor_create_run/s) });
+      expect(result).toMatchObject({ diagnosis: 'vm_probably_suspended', nextStep: expect.stringMatching(/may still be suspended.*gateway_unavailable.*cursor_keep_awake.*cursor_create_run/s) });
     } else {
       expect(result).not.toHaveProperty('diagnosis'); expect(result).not.toHaveProperty('nextStep');
     }

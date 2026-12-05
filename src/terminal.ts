@@ -55,7 +55,7 @@ const RESUMABLE = new Set(['stream_ended_without_exit', 'gateway_unavailable', '
  *  record so resending it is reported, never executed again. */
 const SUSPENDED_VM_DIAGNOSIS = {
   diagnosis: 'vm_probably_suspended',
-  nextStep: 'The wake was acknowledged, but the terminal was still unavailable after the wait. The VM is probably suspended, which a wake does not resume. An agent run resumes it: use cursor_keep_awake, or cursor_create_run with a minimal prompt.',
+  nextStep: 'The wake was acknowledged, but the terminal was not confirmed ready before the wait ended. The VM may still be suspended: check cursor_terminal_status, and if it still reports gateway_unavailable, an agent run resumes it (cursor_keep_awake, or cursor_create_run with a minimal prompt).',
 } as const;
 
 export class TerminalService {
@@ -175,7 +175,7 @@ export class TerminalService {
           try { await sleep(polling, 1000 * 2 ** Math.min(attempt, 3)); } catch { break; }
         }
         if (polling.stopReason() !== 'deadline') return { ...result, readiness: 'cancelled' };
-        // An acknowledged wake that leaves the gateway unavailable matches a suspended VM, which a wake does not resume.
+        // An acknowledged wake whose readiness wait ends unconfirmed matches a VM that may still be suspended.
         return { ...result, readiness: 'deadline', ...(result.wakeOutcome === 'signaled' ? SUSPENDED_VM_DIAGNOSIS : {}) };
       } finally { polling.dispose(); }
     } finally {

@@ -439,7 +439,7 @@ async function terminalMain() {
       const r = await call(client, "cursor_terminal_status", { agentId }, TERMINAL_CALL_MS);
       assert(
         r.status === "ready",
-        `status was ${describe(r)}; a suspended VM needs an agent run, which this tier never sends`,
+        `status was ${describe(r)}; a suspended VM needs a wake or an agent run, which this tier never sends`,
       );
       assert(typeof r.sessionId === "string", "no command sessionId");
       commandSessionId = r.sessionId;
