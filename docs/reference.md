@@ -108,16 +108,17 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   grant to write local files. A relative path is refused rather than resolved against
   whatever directory the host happened to launch the server in.
 - `cursorCli` — the optional adapter used by environment publication, Save, and deletion.
-  The adapter reads the command shape from `env --help`, never from root help, because
-  CLI 2026.11.22 registers `env` but hides it there. When root help omits `env`, readiness
+  The adapter reads the command shape from `env --help`, whether root help lists `env`
+  or hides it (CLI 2026.11.22 does either, depending on a feature gate). Readiness always
   probes `env --help` and accepts only genuine env help (its own usage line and a `list`
-  subcommand). That build lists `list`, `get <repoUrl>`, `deploy` and `delete`, has no
-  `save` or `publish`, and takes `--format` where earlier builds took `--output`, so the
-  identity check uses `status --format json` for it. Publish, Save and delete are refused
+  subcommand); aliased root entries such as `status|whoami` count under their primary
+  name. That build lists `list`, `get <repoUrl>`, `deploy` and `delete`, has no `save` or
+  `publish`, and takes `--format` where earlier builds took `--output`, so the identity
+  check uses `status --format json` and reads the account from `userInfo.email`. Publish, Save and delete are refused
   there with `CLI_FEATURE_GATED`, before any list or write: `deploy` is not used as a
   substitute write path, and `get` takes a repository URL rather than a public id. Read
-  environments over REST instead. A build whose root help lists `env` keeps the checked
-  `--output` shape and its existing behavior.
+  environments over REST instead. A build whose `env` help lists `save` or
+  `publish`, or whose `env --help` cannot be read, keeps the checked `--output` shape.
   Saved-environment discovery and configuration reads use REST without this adapter.
   Present grants nothing on its own: `environmentReads`, `publishEnabled`,
   `databaseSaveEnabled`, and `deleteEnabled` are independent gates inside the block;
@@ -501,12 +502,17 @@ POST is sent once and never retried:
   environment edits to admins), `KEY_NOT_SUPPORTED` (403 `key_not_supported`),
   `BUILD_COUNT_LIMIT` (429, too many Builds in progress), `USAGE_LIMITED`, or
   `RATE_LIMITED`. The 429 carries one wire code for request rate and for Build count, so
-  the message decides; a message that does not name Builds stays `RATE_LIMITED`. The same
+  Cursor's own message decides (never the formatted error, whose request path names
+  builds); a message that does not name Builds in progress stays `RATE_LIMITED`. The same
   names prefix the error on the draft path.
 - A 503 `upstream_error`, a lost or malformed receipt, or an id that is not new and bound
   to the environment is `NEEDS_RECONCILIATION`. A Build may exist. The result carries
-  `submittedAt` and the baseline ids; list Builds created after that time that are not in
-  `predecessor.recentBuildIds`. Nothing is retried and no second Build is fired.
+  `submittedAt` and the baseline ids. Reconcile by listing Builds newest first and stopping
+  at the first id in `predecessor.recentBuildIds`; non-draft rows above it are candidates.
+  `submittedAt` is a hint only (allow 10 minutes of clock skew), not a filter. Nothing is
+  retried and no second Build is fired. Baseline ids are added to the result last, newest
+  first and whole ids only, after the receipt, predecessor and activation evidence; under a
+  small `maxResponseBytes` the list is cut and `baselineComplete` is false.
 - With `waitMs` or `monitorAttempts`, the exact Build id is polled (at most 45 s per call).
   An early 404 on that read keeps the receipt and reports `READBACK_UNAVAILABLE`.
   `activation.status` is `ACTIVE` only when the exact Build is `SUCCEEDED` and

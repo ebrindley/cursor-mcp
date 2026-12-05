@@ -8,6 +8,7 @@ import { assertEnvironmentIdentity, assertEnvironmentReposAllowed } from "./poli
 import { ActiveBuildSchema, BuildPageSchema, BuildSchema, publicBuildView } from "./public-build.js";
 import { independently, requestScope, withWaitScope } from "./request-context.js";
 import { AgentListSchema, AgentSchema, RunListSchema, RunSchema, isTerminal, type Agent } from "./schemas.js";
+import { fitsStructuredResponse } from "./tools/result.js";
 import { sleep } from "./wait.js";
 
 const Receipt = z.object({ id: z.string().min(1).max(200), environmentId: z.string().min(1) });
@@ -272,6 +273,9 @@ const BUILDS_IN_PROGRESS = /builds?\b[^.]*\b(in[ -]progress|already)\b|\b(in[ -]
 // Builds in progress, so the message is the only separator. When it does not
 // name Builds the result stays RATE_LIMITED and says the cause is unresolved.
 export function classifyBuildRefusal(error: CursorApiError): BuildRefusal {
+  // The client formats "METHOD /path failed with N (code): message". The path names
+  // builds, so only the upstream message may be matched for concurrency wording.
+  const upstream = error.message.replace(/^[A-Z]+ \S+ failed with \d+(?: \([^)]*\))?: /, "");
   const base = { httpStatus: error.status, ...(error.code ? { wireCode: error.code } : {}) };
   const refusal = (code: BuildRefusalCode, reason: string): BuildRefusal => ({ code, ...base, reason });
   if (error.status === 403 && error.code === "team_admin_required") {
@@ -286,7 +290,7 @@ export function classifyBuildRefusal(error: CursorApiError): BuildRefusal {
     if (error.classification === "usage-limited") {
       return refusal("USAGE_LIMITED", "Included Cloud Agent usage is exhausted. Retrying cannot succeed.");
     }
-    return BUILDS_IN_PROGRESS.test(error.message)
+    return BUILDS_IN_PROGRESS.test(upstream)
       ? refusal("BUILD_COUNT_LIMIT", "Too many Builds are already in progress for this environment. Wait for one to finish.")
       : refusal("RATE_LIMITED",
         "Cursor reported too many requests, or too many Builds in progress under the same code. Read IN_PROGRESS Builds to tell which.");
@@ -314,6 +318,31 @@ export interface RebuildCall extends MonitorCall {
   activationEnabled: boolean;
   /** Explicit consent to a Build that can change what new agents boot from. */
   confirmNonDraft?: boolean;
+  /** Response budget. Baseline ids are added last and only whole ids that still fit. */
+  maxResponseBytes?: number;
+}
+
+// Clock skew between this host and Cursor makes the submit time a hint only.
+const RECONCILE_OVERLAP_MS = 10 * 60_000;
+
+// The recent-id baseline is the least valuable structured field. It is added
+// after receipt, predecessor and activation evidence, newest first, as whole ids.
+function fitBaseline<R extends { predecessor: Record<string, unknown>; text: string }>(
+  result: R, ids: readonly string[], maxBytes: number | undefined) {
+  const total = ids.length;
+  const withIds = (n: number) => ({ ...result, predecessor: { ...result.predecessor,
+    recentBuildIds: ids.slice(0, n), recentBuildIdsReturned: n, recentBuildIdsTotal: total, baselineComplete: n === total } });
+  const fits = (n: number) => {
+    const { text: _text, ...structured } = withIds(n);
+    return maxBytes === undefined || fitsStructuredResponse(structured, maxBytes);
+  };
+  let low = 0, high = total;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid; else high = mid - 1;
+  }
+  const fitted = withIds(low);
+  return low === total ? fitted : { ...fitted, text: `${fitted.text} The baseline Build id list was cut to the newest ${low} of ${total} ids to fit the response budget.` };
 }
 
 type ActiveState = z.infer<typeof ActiveBuildSchema>;
@@ -387,13 +416,16 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
   const reads = recoveryReads(profile);
   const base = { trust: "api-key", requestedDraft: false };
   const common = { authority: "api-key", environment: target, evidence: { trust: "api-key" },
-    predecessor: { activeBuild: describeActive(predecessor), recentBuildIds: [...ids] } };
+    predecessor: { activeBuild: describeActive(predecessor) } };
+  const all = [...ids];
+  const finish = <R extends { predecessor: Record<string, unknown>; text: string }>(result: R) =>
+    fitBaseline(result, all, call.maxResponseBytes);
 
   if (failure && [400, 401, 403, 404, 429].includes(failure.status)) {
     const refusal = classifyBuildRefusal(failure);
     const reason = `The rebuild was refused (${refusal.code}). ${refusal.reason} No Build was started and nothing was retried.`;
-    return { status: "REBUILD_REFUSED", trigger: { ...base, status: "REBUILD_REFUSED", dispatched: false,
-      refusal, reason, nextSteps: [] }, ...common, activation: { status: "NOT_OBSERVED", reason: "No Build was started." }, text: `REBUILD_REFUSED  ${refusal.code}\n${reason}` };
+    return finish({ status: "REBUILD_REFUSED", trigger: { ...base, status: "REBUILD_REFUSED", dispatched: false,
+      refusal, reason, nextSteps: [] }, ...common, activation: { status: "NOT_OBSERVED", reason: "No Build was started." }, text: `REBUILD_REFUSED  ${refusal.code}\n${reason}` });
   }
 
   if (!receipt || receipt.environmentId !== environment.id || ids.has(receipt.id) ||
@@ -403,11 +435,13 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
     const reason = upstream
       ? "Cursor could not confirm whether the rebuild started (upstream_error). A Build may exist. It was not retried."
       : "The rebuild request did not return a new Build id bound to the requested environment. Its outcome is unknown.";
-    const nextSteps = [`${reads.reconcile} List Builds created after ${submittedAt} that are not in predecessor.recentBuildIds, and read the active Build before deciding anything.`];
-    return { status: "NEEDS_RECONCILIATION", trigger: { ...base, status: "NEEDS_RECONCILIATION", dispatched: null,
-      upstreamError: upstream, submittedAt, submittedAtMs, source: "none", reason, nextSteps },
+    const reconciliation = { method: "newest-first-until-baseline", submittedAt, overlapMs: RECONCILE_OVERLAP_MS,
+      createdAfterHint: new Date(submittedAtMs - RECONCILE_OVERLAP_MS).toISOString() };
+    const nextSteps = [`${reads.reconcile} List Builds newest first and stop at the first id in predecessor.recentBuildIds; non-draft rows above it are candidates. Treat submittedAt as a hint only and allow ${RECONCILE_OVERLAP_MS / 60_000} minutes of clock skew, so do not filter on it alone. Read the active Build before deciding anything.`];
+    return finish({ status: "NEEDS_RECONCILIATION", trigger: { ...base, status: "NEEDS_RECONCILIATION", dispatched: null,
+      upstreamError: upstream, submittedAt, submittedAtMs, source: "none", reconciliation, reason, nextSteps },
       ...common, activation: { status: "NOT_OBSERVED", reason: "No Build id was adopted." },
-      text: `NEEDS_RECONCILIATION\n${reason} ${nextSteps.join(" ")}` };
+      text: `NEEDS_RECONCILIATION\n${reason} ${nextSteps.join(" ")}` });
   }
 
   const { build, monitor } = await observe(client, profile, environment, receipt.id, call, false);
@@ -420,8 +454,8 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
   if (draftVerification === "mismatch") reason += " The exact row reports draft:true, which contradicts the request.";
   if (sourceVerification === "mismatch") reason += " The exact row's source conflicts with the API submission.";
   const nextSteps = [reads.monitor, reads.active];
-  return { status, trigger: { buildId: receipt.id, ...base, status, dispatched: true, source: "trigger-result",
+  return finish({ status, trigger: { buildId: receipt.id, ...base, status, dispatched: true, source: "trigger-result",
     sourceVerification, draftVerification, ...(build ? { isDraft: build.isDraft } : {}), submittedAtMs, reason, nextSteps },
     ...common, monitor, activation, ...(build ? { build } : {}),
-    text: `${status}  build=${receipt.id}  activation=${activation.status}\n${reason} ${monitor.reason} ${activation.reason} ${nextSteps.join(" ")}` };
+    text: `${status}  build=${receipt.id}  activation=${activation.status}\n${reason} ${monitor.reason} ${activation.reason} ${nextSteps.join(" ")}` });
 }

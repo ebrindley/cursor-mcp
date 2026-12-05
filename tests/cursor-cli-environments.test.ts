@@ -865,7 +865,7 @@ describe("CLI environment writes", () => {
     });
     expect(result.status).toBe("CLI_IDENTITY_MISMATCH");
     expect(result.dispatched).toBe(false);
-    expect(fake.calls.some((line) => line.startsWith("env "))).toBe(false);
+    expect(fake.calls.filter((line) => line.startsWith("env ") && line !== "env --help")).toEqual([]);
   });
 
   it.each([["unrecognized/repository/shape"], [{ other: "unmapped" }]])("refuses incomplete repository membership before issuing a write preview", async unknown => {
@@ -1025,7 +1025,7 @@ describe("CLI environment writes", () => {
     if (result.ready) return;
     expect(result.status).toBe("CLI_FEATURE_GATED");
     expect(fake.writeInvocations()).toEqual([]);
-    expect(fake.calls).toEqual(["--version", "--help", "status --output json", "env --help"]);
+    expect(fake.calls).toEqual(["--version", "--help", "env --help", "status --output json"]);
   });
 
   it("issues no delete when subcommand help does not prove dry-run support", async () => {

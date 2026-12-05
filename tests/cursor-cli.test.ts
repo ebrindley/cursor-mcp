@@ -549,25 +549,33 @@ describe("parsing", () => {
   });
 });
 
-describe("current command shape (env hidden from root help)", () => {
+describe("current command shape (CLI 2026.11.22)", () => {
   const run = (stdout: string, exitCode = 0): CliRun => ({
     outcome: "exited", exitCode, signal: null, stdout, stderr: "", truncated: false,
   });
-  const ROOT = ["Usage: agent [options] [command] [prompt...]", "", "Commands:", "  status  View authentication status",
-    "  login   Sign in"].join("\n");
+  const ROOTS = {
+    "env hidden from root help": ["Usage: agent [options] [command] [prompt...]", "", "Commands:",
+      "  login                 Sign in", "  status|whoami         View authentication status"].join("\n"),
+    "env listed in root help": ["Usage: agent [options] [command] [prompt...]", "", "Commands:",
+      "  login                 Sign in", "  status|whoami         View authentication status",
+      "  env [options]         Manage cloud-agent environments (list, get, deploy, delete)"].join("\n"),
+  };
   const CURRENT_ENV = ["Usage: agent env [options] [command]", "", "Commands:", "  list [options]       List cloud-agent environments",
     "  get [options] <repoUrl>  Show your personal environments for a repo", "  deploy [options] <file>  Save an environment.json file",
     "  delete [options] <publicId>  Delete an environment"].join("\n");
+  // The current build's `status --format json` document.
+  const status = (email: string) => JSON.stringify({ status: "authenticated", isAuthenticated: true,
+    hasAccessToken: true, hasRefreshToken: true, message: null, userInfo: { email, userId: 7 } });
 
-  function fake(envHelp: string | CliRun = CURRENT_ENV) {
+  function fake(root: string, envHelp: string | CliRun = CURRENT_ENV, email = OWNER) {
     const calls: string[] = [];
     const runner: CliRunner = async args => {
       const key = args.join(" ");
       calls.push(key);
       if (key === "--version") return run("cursor 1.2.3\n");
-      if (key === "--help") return run(ROOT);
+      if (key === "--help") return run(root);
       if (key === "env --help") return typeof envHelp === "string" ? run(envHelp) : envHelp;
-      if (key === "status --format json") return run(JSON.stringify({ user: { email: OWNER } }));
+      if (key === "status --format json") return run(status(email));
       return run("unexpected " + key, 64);
     };
     const cli = CursorCliSchema.parse({ path: "/opt/cursor/bin/cursor", compatibleVersions: ["1.2.3"],
@@ -575,34 +583,67 @@ describe("current command shape (env hidden from root help)", () => {
     return { calls, runner, cli };
   }
 
-  it("registers env from its own help and verifies identity with --format", async () => {
-    const { calls, runner, cli } = fake();
-    const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
-    expect(readiness.ready).toBe(true);
-    expect(readiness.capability).toMatchObject({ availability: "REGISTERED", envShape: "current", environmentCommandRegistered: true });
-    expect(calls).toEqual(["--version", "--help", "env --help", "status --format json"]);
+  it("keeps the primary name of an aliased command", () => {
+    expect(parseHelpCommands(ROOTS["env listed in root help"])).toEqual(["env", "login", "status"]);
   });
 
-  it.each(["publish", "save", "delete"] as const)("refuses %s cleanly before any list or write", async operation => {
-    const { calls, runner, cli } = fake();
-    const readiness = await cursorCliWriteReadiness({ cli, runner, operation, scope: "personal", restEmail: OWNER });
-    expect(readiness.ready).toBe(false);
-    if (readiness.ready) return;
-    expect(readiness.status).toBe("CLI_FEATURE_GATED");
-    expect(readiness.reason).toContain("deploy` is not used as a substitute");
-    expect(calls.filter(c => c.startsWith("env ") && c !== "env --help")).toEqual([]);
+  describe.each(Object.entries(ROOTS))("%s", (_variant, root) => {
+    it("detects the current shape and verifies the userInfo.email identity with --format", async () => {
+      const { calls, runner, cli } = fake(root);
+      const readiness = await cursorCliReadiness({ cli, runner, restEmail: "Owner@Example.com" });
+      expect(readiness.ready).toBe(true);
+      expect(readiness.capability).toMatchObject({ availability: "REGISTERED", envShape: "current",
+        environmentCommandRegistered: true, identityCommandRegistered: true });
+      expect(calls).toEqual(["--version", "--help", "env --help", "status --format json"]);
+    });
+
+    it("reports a mismatched userInfo.email as an identity mismatch", async () => {
+      const { runner, cli } = fake(root, CURRENT_ENV, "someone-else@example.com");
+      const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
+      expect(readiness.ready).toBe(false);
+      if (readiness.ready) return;
+      expect(readiness.status).toBe("CLI_IDENTITY_MISMATCH");
+    });
+
+    it.each(["publish", "save", "delete"] as const)("refuses %s cleanly before any list or write", async operation => {
+      const { calls, runner, cli } = fake(root);
+      const readiness = await cursorCliWriteReadiness({ cli, runner, operation, scope: "personal", restEmail: OWNER });
+      expect(readiness.ready).toBe(false);
+      if (readiness.ready) return;
+      expect(readiness.status).toBe("CLI_FEATURE_GATED");
+      expect(readiness.reason).toContain("deploy` is not used as a substitute");
+      expect(calls.filter(c => c.startsWith("env ") && c !== "env --help")).toEqual([]);
+      expect(calls.filter(c => c === "env --help")).toHaveLength(1);
+    });
   });
 
   it.each([
-    ["root help echoed for an unknown word", run(ROOT)],
+    ["root help echoed for an unknown word", run(ROOTS["env hidden from root help"])],
     ["a failed help call", run("", 1)],
-  ])("stays FEATURE_GATED when env --help is %s", async (_name, envHelp) => {
-    const { runner, cli } = fake(envHelp);
+  ])("stays FEATURE_GATED when a hidden env answers with %s", async (_name, envHelp) => {
+    const { runner, cli } = fake(ROOTS["env hidden from root help"], envHelp);
     const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
     expect(readiness.ready).toBe(false);
     if (readiness.ready) return;
     expect(readiness.status).toBe("CLI_FEATURE_GATED");
     expect(readiness.capability.environmentCommandRegistered).toBe(false);
+  });
+
+  it("keeps a listed env on the checked legacy shape when its help is unreadable", async () => {
+    const calls: string[] = [];
+    const runner: CliRunner = async args => {
+      const key = args.join(" ");
+      calls.push(key);
+      if (key === "--version") return run("cursor 1.2.3\n");
+      if (key === "--help") return run(ROOTS["env listed in root help"]);
+      if (key === "status --output json") return run(JSON.stringify({ user: { email: OWNER } }));
+      return run("", 64);
+    };
+    const cli = CursorCliSchema.parse({ path: "/opt/cursor/bin/cursor", compatibleVersions: ["1.2.3"], environmentReads: true });
+    const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
+    expect(readiness.ready).toBe(true);
+    expect(readiness.capability.envShape).toBe("legacy");
+    expect(calls).toContain("status --output json");
   });
 
   it("classifies the checked save/publish shape as legacy and keeps --output", () => {

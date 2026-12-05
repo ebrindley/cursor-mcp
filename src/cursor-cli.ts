@@ -723,7 +723,8 @@ export function isCompatibleCliVersion(
 }
 
 const COMMAND_SECTION = /^\s*(?:available\s+)?(?:sub)?commands\b/i;
-const COMMAND_NAME = /^([a-z][a-z0-9-]*)(?:\s|$)/;
+/** Commander renders an aliased command as `name|alias`; the primary name is the registered one. */
+const COMMAND_NAME = /^([a-z][a-z0-9-]*)(?:\|[a-z][a-z0-9-]*)*(?:\s|$)/;
 /** A help entry is indented under its section header; a new header is not. */
 const INDENTED = /^\s/;
 
@@ -829,8 +830,10 @@ export interface CliCapability {
   commands: string[];
   environmentCommandRegistered: boolean;
   identityCommandRegistered: boolean;
-  /** Command shape read from `env --help` when `env` is hidden from root help; otherwise legacy. */
+  /** Command shape read from `env --help`, whether root help lists `env` or hides it. */
   envShape?: CliEnvShape;
+  /** The `env --help` text the shape was read from, reused by write readiness. Not reported. */
+  envHelp?: string;
   /** Digest over version plus the advertised command set. */
   contractFingerprint?: string;
   reason: string;
@@ -848,6 +851,8 @@ function capability(args: {
   contractFingerprint?: string | undefined;
   /** `env` answered `env --help` although root help does not list it. */
   hiddenEnvironment?: CliEnvShape | undefined;
+  envShape?: CliEnvShape | undefined;
+  envHelp?: string | undefined;
   reason: string;
   nextSteps: string[];
 }): CliCapability {
@@ -862,7 +867,9 @@ function capability(args: {
     reason: args.reason,
     nextSteps: args.nextSteps,
   };
-  if (args.hiddenEnvironment !== undefined) result.envShape = args.hiddenEnvironment;
+  const shape = args.envShape ?? args.hiddenEnvironment;
+  if (shape !== undefined) result.envShape = shape;
+  if (args.envHelp !== undefined) result.envHelp = args.envHelp;
   if (args.version !== undefined) result.version = args.version;
   if (args.contractFingerprint !== undefined) {
     result.contractFingerprint = args.contractFingerprint;
@@ -1032,17 +1039,18 @@ export async function detectCursorCliCapability(args: {
     });
   }
 
-  let hiddenEnvironment: CliEnvShape | undefined;
-  if (!commands.includes(ENVIRONMENT_COMMAND)) {
-    // A build can register `env` and leave it out of root help. `env --help` is
-    // safe to ask either way: help short-circuits before any prompt is submitted,
-    // and only genuine env help (its own usage line plus a list subcommand)
-    // counts. Root help echoed back for an unknown word does not.
-    const envHelp = await run(ENV_HELP_ARGS);
-    const classified = envHelp.outcome === "exited" && envHelp.exitCode === 0 && !envHelp.truncated
-      ? classifyEnvHelp(envHelp.stdout) : undefined;
-    if (classified?.registered) hiddenEnvironment = classified.shape;
-  }
+  // The command shape comes from `env --help`, whether root help lists `env` or
+  // hides it. The call is safe either way: help short-circuits before any prompt
+  // is submitted, and only genuine env help (its own usage line plus a list
+  // subcommand) counts. Root help echoed back for an unknown word does not. An
+  // unreadable answer leaves a listed `env` on the checked legacy shape.
+  const envHelpRun = await run(ENV_HELP_ARGS);
+  const classified = envHelpRun.outcome === "exited" && envHelpRun.exitCode === 0 && !envHelpRun.truncated
+    ? classifyEnvHelp(envHelpRun.stdout) : undefined;
+  const envShape: CliEnvShape = classified?.registered ? classified.shape : "legacy";
+  const envHelp = classified?.registered ? envHelpRun.stdout : undefined;
+  const hiddenEnvironment = !commands.includes(ENVIRONMENT_COMMAND) && classified?.registered
+    ? classified.shape : undefined;
 
   if (!commands.includes(ENVIRONMENT_COMMAND) && hiddenEnvironment === undefined) {
     return capability({
@@ -1066,10 +1074,12 @@ export async function detectCursorCliCapability(args: {
     version,
     compatible: true,
     commands,
-    contractFingerprint: hiddenEnvironment === undefined
+    contractFingerprint: hiddenEnvironment === undefined && envShape === "legacy"
       ? fingerprint
-      : cliDigest(`${version}\n${commands.join(",")}\nenv:${hiddenEnvironment}`),
+      : cliDigest(`${version}\n${commands.join(",")}\nenv:${envShape}${hiddenEnvironment === undefined ? "" : ":hidden"}`),
     hiddenEnvironment,
+    envShape,
+    envHelp,
     reason: hiddenEnvironment === undefined
       ? `The CLI advertises \`${ENVIRONMENT_COMMAND}\` and reports a compatible version.`
       : `The CLI answers \`${ENVIRONMENT_COMMAND} --help\` with the ${hiddenEnvironment} command shape although root help omits it, and reports a compatible version.`,
@@ -1104,7 +1114,7 @@ function normalizeIdentity(value: string): string {
   return value.trim().toLowerCase();
 }
 
-/** The account field, from the shapes a `status --output json` may use. */
+/** The account field, from the shapes `status --output json` or `--format json` may use (`userInfo.email` on the current build). */
 export function readCliAccountIdentity(value: unknown): string | undefined {
   if (value === null || typeof value !== "object") return undefined;
   const record = value as Record<string, unknown>;
@@ -1112,7 +1122,7 @@ export function readCliAccountIdentity(value: unknown): string | undefined {
     const entry = record[key];
     if (typeof entry === "string" && entry.trim() !== "") return entry;
   }
-  for (const key of ["user", "auth", "identity"]) {
+  for (const key of ["user", "userInfo", "auth", "identity"]) {
     const nested = record[key];
     if (nested !== null && typeof nested === "object") {
       const found = readCliAccountIdentity(nested);
@@ -1525,7 +1535,9 @@ export async function cursorCliWriteReadiness(args: {
     };
   }
 
-  const helpRun = await read.run(ENV_HELP_ARGS);
+  const helpRun = read.capability.envHelp !== undefined
+    ? { outcome: "exited", exitCode: 0, signal: null, stdout: read.capability.envHelp, stderr: "", truncated: false } satisfies CliRun
+    : await read.run(ENV_HELP_ARGS);
   const helpProblem = classifyCliRun(helpRun, read.cli, "reading environment command help");
   if (helpProblem !== undefined) {
     return {

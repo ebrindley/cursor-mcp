@@ -23,7 +23,7 @@ import type {
 } from "../src/delegated-run.js";
 import { REPORT_CLOSE, REPORT_OPEN } from "../src/environment-operations.js";
 import { CursorApiError } from "../src/errors.js";
-import { startDraftBuild } from "../src/draft-build.js";
+import { classifyBuildRefusal, startDraftBuild } from "../src/draft-build.js";
 import { withRequestSignal, withWaitScope } from "../src/request-context.js";
 import { createWaitScope } from "../src/wait.js";
 import { buildPath, draftApi, draftEnvironment, draftRow } from "./fixtures/draft-api.js";
@@ -1048,7 +1048,7 @@ describe("cursor_trigger_build kind rebuild", () => {
     expect(api.writes()).toEqual(submit);
     expect(structured).toMatchObject({ status: "NEEDS_RECONCILIATION", trigger: { dispatched: null, upstreamError: true,
       submittedAt: expect.any(String) }, predecessor: { activeBuild: { buildId: "bld-before" } } });
-    expect(text).toContain("created after");
+    expect(text).toContain("newest first");
     expect(api.calls.map(c => c.route)).not.toContain(`GET ${buildPath}/${newRow.id}`);
   });
 
@@ -1074,5 +1074,62 @@ describe("cursor_trigger_build kind rebuild", () => {
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.content)).toContain("KEY_NOT_SUPPORTED");
     expect(api.writes()).toEqual([{ route: `POST ${buildPath}`, body: { draft: true } }]);
+  });
+});
+
+describe("cursor_trigger_build rebuild review fixes", () => {
+  const activePath = `${buildPath}/active`;
+  const newRow = { ...draftRow, id: "bld-20261205-3c59dc04-8a1d-4b6e-9f2a-7e5d1c0b9a8f", draft: false };
+  const history = Array.from({ length: 100 }, (_, i) => ({ ...draftRow, id: `bld-20261101-3c59dc04-8a1d-4b6e-9f2a-${String(i).padStart(12, "0")}` }));
+  const routes = (post: unknown = { id: newRow.id, environmentId: ENV_ID }) => {
+    let reads = 0;
+    return { [`GET ${buildPath}?limit=100`]: { items: history },
+      [`GET ${activePath}`]: () => ({ type: "build", buildId: ++reads === 1 ? history[0]!.id : newRow.id }),
+      [`POST ${buildPath}`]: post, [`GET ${buildPath}/${newRow.id}`]: newRow };
+  }
+
+  async function run(post: unknown, maxBytes: number) {
+    const api = draftApi(routes(post));
+    const { runner } = reporting({ mission: "trigger-build" });
+    const client = await connect(policy(["*"], maxBytes, true), runner, undefined, api.client);
+    const result = await client.callTool({ name: "cursor_trigger_build", arguments: {
+      environment: ENV_NAME, environmentPublicId: ENV_ID, kind: "rebuild", confirmNonDraft: true, monitorAttempts: 1,
+    } });
+    return { structured: result.structuredContent as Record<string, any>, api, result };
+  }
+
+  it("keeps activation evidence and returns only whole baseline ids under a small budget", async () => {
+    const budget = 3_000;
+    const { structured, result } = await run({ id: newRow.id, environmentId: ENV_ID }, budget);
+    expect(result.isError).toBeFalsy();
+    expect(structured).toMatchObject({ status: "REBUILD_ACCEPTED", trigger: { buildId: newRow.id },
+      activation: { status: "ACTIVE", buildId: newRow.id }, predecessor: { activeBuild: { buildId: history[0]!.id }, baselineComplete: false } });
+    const ids: string[] = structured.predecessor.recentBuildIds;
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.length).toBeLessThan(100);
+    expect(structured.predecessor).toMatchObject({ recentBuildIdsReturned: ids.length, recentBuildIdsTotal: 100 });
+    expect(ids).toEqual(history.slice(0, ids.length).map(row => row.id));
+    expect(Buffer.byteLength(JSON.stringify(structured))).toBeLessThanOrEqual(budget);
+  });
+
+  it("returns the complete baseline when the budget allows it", async () => {
+    const { structured } = await run({ id: newRow.id, environmentId: ENV_ID }, 32_768);
+    expect(structured.predecessor).toMatchObject({ recentBuildIdsReturned: 100, baselineComplete: true });
+  });
+
+  it("gives reconciliation a skew-tolerant method instead of a timestamp filter", async () => {
+    const { structured, result } = await run(Response.json({ error: { code: "upstream_error" } }, { status: 503 }), 3_000);
+    expect(structured).toMatchObject({ status: "NEEDS_RECONCILIATION", trigger: { reconciliation: {
+      method: "newest-first-until-baseline", overlapMs: 600_000 } }, predecessor: { baselineComplete: false } });
+    expect(JSON.stringify(result.content)).toContain("clock skew");
+  });
+
+  it.each([
+    ["Too many requests", "RATE_LIMITED"],
+    ["Too many builds already in progress for this environment", "BUILD_COUNT_LIMIT"],
+  ])("matches build-concurrency wording against the upstream message only: %s", (message, expected) => {
+    const error = new CursorApiError(429,
+      `POST /v1/environments/env-already-in-progress/builds failed with 429 (rate_limit_exceeded): ${message}`, "rate_limit_exceeded");
+    expect(classifyBuildRefusal(error).code).toBe(expected);
   });
 });

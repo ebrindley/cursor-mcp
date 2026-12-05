@@ -863,7 +863,7 @@ export function registerEnvironmentOperationTools(
       }
       if (call.kind === "rebuild") {
         if (call.resume !== undefined) throw new PolicyError("A rebuild has no delegated run to resume.");
-        const { text, ...result } = await startRebuild(client, profile, { ...call, activationEnabled: policy.activationEnabled });
+        const { text, ...result } = await startRebuild(client, profile, { ...call, activationEnabled: policy.activationEnabled, maxResponseBytes: policy.maxResponseBytes });
         const out = ok({ source: "POST /v1/environments/{id}/builds", policy, text, structured: result });
         return result.status === "REBUILD_REFUSED" ? { ...out, isError: true } : out;
       }
