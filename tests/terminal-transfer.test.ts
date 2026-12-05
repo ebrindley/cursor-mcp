@@ -37,7 +37,9 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
   chmodSync(join(bin, 'mv'), 0o755);
   const commands: string[] = [];
   const hooks: { beforeRun?: (command: string) => void; lose?: (command: string) => boolean; hang?: (command: string) => boolean;
-    holdExit?: (command: string) => Promise<void> | undefined; afterInventory?: () => void } = {};
+    holdExit?: (command: string) => Promise<void> | undefined; afterInventory?: () => void;
+    // The PTYs ListPtys reports, and spawns whose receipt never arrives although the command ran.
+    inventory?: () => { ptyId: string }[]; loseSpawn?: (command: string) => boolean } = {};
   // PTYs whose output was lost for good: the pod no longer has their history, so a reattach finds nothing.
   const reaped = new Set<string>();
   let machine = 'machine-1';
@@ -49,7 +51,7 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
     const deliver = (event: Record<string, unknown>) => emit ? emit(event) : buffered.push(event);
     return {
       async unary(method, input, submitted) {
-        if (method !== 'SpawnPty') { if (method === 'ListPtys') queueMicrotask(() => hooks.afterInventory?.()); return method === 'ListPtys' ? { ptys: [] } : {}; }
+        if (method !== 'SpawnPty') { if (method === 'ListPtys') queueMicrotask(() => hooks.afterInventory?.()); return method === 'ListPtys' ? { ptys: hooks.inventory?.() ?? [] } : {}; }
         submitted?.();
         const command = (input.process as { args: string[] }).args[3]!;
         commands.push(command);
@@ -59,6 +61,7 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
         if (drop) reaped.add(ptyId);
         // A command that never starts and never ends, until the caller gives up on it.
         if (hooks.hang?.(command)) return { ptyId };
+        const lostReceipt = hooks.loseSpawn?.(command) ?? false;
         execFile('/bin/bash', ['--noprofile', '--norc', '-c', command], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}:/sbin:/usr/sbin:/usr/bin:/bin` }, maxBuffer: 1 << 24 },
           async (error, stdout) => {
             // A lost result: the command's effects are applied but no output or exit is ever seen.
@@ -68,6 +71,7 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
             const code = typeof error?.code === 'number' ? error.code : 0;
             deliver({ ptyExited: code ? { exitCode: code } : {} });
           });
+        if (lostReceipt) throw new TerminalFailure('gateway_disconnected', true);
         return { ptyId };
       },
       stream(_method, input, event, signal) {
@@ -370,6 +374,27 @@ test('a machine replaced after an unacknowledged rename keeps the fact that the 
   const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
   expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });
   expect(existsSync(f.remote('data.bin'))).toBe(true);
+});
+
+test('a transfer whose spawn receipt was lost on a VM with a live shell is released by reset, without exposing an ID', { timeout: 60000 }, async () => {
+  const f = vm(), input = localFile('data.bin', randomBytes(300));
+  // The inventory is never empty (an interactive shell), so the unidentified private command can never be shown absent.
+  f.hooks.inventory = () => [{ ptyId: 'shell' }];
+  f.hooks.loseSpawn = () => true;
+  const put = () => putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
+  expect(await put()).toMatchObject({ status: 'unfinished' });
+  const execute = (commandId: string) => f.service.handle({ operation: 'execute', sessionId: f.service.sessionId, commandId, command: 'true', timeoutMs: 5000 });
+  expect(await execute('a')).toMatchObject({ status: 'busy', activeCommandId: null, reason: 'file_transfer_in_progress' });
+  expect(await put()).toMatchObject({ status: 'refused', reason: 'terminal_busy' });
+  // Neither of the caller's public releases can name the private command.
+  expect(await f.service.handle({ operation: 'cancel', sessionId: f.service.sessionId, commandId: 'a', forget: true })).toMatchObject({ status: 'not_retained' });
+  expect(await execute('b')).toMatchObject({ status: 'busy' });
+  const reset = await f.service.handle({ operation: 'reset', sessionId: f.service.sessionId });
+  expect(reset).toMatchObject({ status: 'reset', transferReleased: true });
+  expect(JSON.stringify(reset)).not.toMatch(/xfer|pty/i);
+  expect(await execute('c')).toMatchObject({ status: 'command' });
+  // A reset with nothing to release says nothing about transfers.
+  expect(await f.service.handle({ operation: 'reset', sessionId: f.service.sessionId })).not.toHaveProperty('transferReleased');
 });
 
 test('cancelled transfers leave no result slot behind, so ordinary execute is never refused for capacity', { timeout: 60000 }, async () => {

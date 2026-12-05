@@ -87,6 +87,19 @@ export class TerminalService {
     }
   }
 
+  /** A finished transfer command whose cleanup can no longer resolve (its spawn identity was lost, or the machine was
+   *  replaced) has no caller-visible handle, so reset releases it locally, like `forget` does for a public result. Makes
+   *  no remote call and names no ID. A running transfer is left alone. A retry in flight shows as `cleaning` while the
+   *  cleanup is still the unresolved one, so that state counts too. */
+  private releaseTransferBlockers(): boolean {
+    let released = false;
+    for (const [id, op] of this.internals) {
+      if ((op.state !== 'finished' && op.state !== 'cleaning') || (op.cleanup !== 'identity_unknown' && op.cleanup !== 'machine_changed')) continue;
+      op.forgotten = true; this.internals.delete(id); released = true;
+    }
+    return released;
+  }
+
   get canRetire() { return !this.blockingCommand && this.results.size === 0; }
   get retention() { return { retainedResults: this.results.size, activeCommandId: this.publicBlocking?.commandId ?? null }; }
 
@@ -233,7 +246,8 @@ export class TerminalService {
       // Unresolved and active records move to the new session so their IDs stay deduplicated and readable.
       for (const [id, op] of this.results) if (this.settled(op)) this.results.delete(id);
       this.released.clear(); this.sessionId = randomUUID();
-      return { status: 'reset', sessionId: this.sessionId, carriedResults: this.results.size };
+      const transferReleased = this.releaseTransferBlockers();
+      return { status: 'reset', sessionId: this.sessionId, carriedResults: this.results.size, ...(transferReleased ? { transferReleased: true } : {}) };
     }
     if (request.operation === 'read' || request.operation === 'cancel') {
       const op = this.results.get(request.commandId ?? '');
