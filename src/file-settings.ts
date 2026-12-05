@@ -5,7 +5,7 @@
  * these values. `resolveFileSettings` is the one place defaults are decided.
  */
 import { homedir } from 'node:os';
-import { FILE_DEFAULTS, resolveExportRoot, type Policy } from './config.js';
+import { FILE_DEFAULTS, resolveExportRoot, resolveUploadRoot, type Policy } from './config.js';
 import { osDownloadDir } from './local-dirs.js';
 import { trustedRoot } from './trusted-folder.js';
 
@@ -41,7 +41,7 @@ export interface ResolveDeps {
  * Defaults:
  * - downloadDir: policy value, else the OS Downloads folder (local-dirs.ts `osDownloadDir`).
  * - downloadRoots: policy list, else [downloadDir, export root when configured]; downloadDir always included.
- * - uploadRoots: policy list, else [OS Downloads folder, trusted folder]; inputRoot always included.
+ * - uploadRoots: policy list, else [OS Downloads folder, trusted folder]; inputRoot and CURSOR_MCP_UPLOAD_ROOT always included.
  * - remoteDir: policy value, else undefined ($HOME on the VM).
  * Entries that are undefined are dropped and the lists are de-duplicated.
  */
@@ -65,6 +65,7 @@ export async function resolveFileSettings(policy: Policy, deps: ResolveDeps = {}
   const uploadRoots = unique([
     ...(files?.uploadRoots ?? [osDownloads, await trustedRoot(cwd, home)]),
     files?.inputRoot,
+    resolveUploadRoot(env, platform),
   ]);
 
   return {

@@ -100,6 +100,7 @@ When to use which:
 | `downloadRoots` | `downloadDir`, plus the export root when one is configured | 32 entries |
 | `uploadRoots` | The OS Downloads folder and the folder the host started the server in | 32 entries |
 | `inputRoot` | None. Always joins `uploadRoots` | |
+| `CURSOR_MCP_UPLOAD_ROOT` (environment) | None. Always joins `uploadRoots` when absolute | |
 | `remoteDir` | The VM user's home folder | |
 | `maxFileBytes` | 1 MiB (1,048,576) | 64 MiB |
 | `maxFolderFiles` | 1,000 | 10,000 |
@@ -108,7 +109,7 @@ When to use which:
 | `quarantine` | `true` | |
 | `timeoutMinutes` | 10 | 60 |
 
-Every local folder setting must be an absolute path. A configured `downloadRoots` or `uploadRoots` list replaces its default list, but `downloadDir` is always allowed for downloads and `inputRoot` for uploads. The folder the host started the server in is a trusted folder: a home folder or filesystem root is never used as that default.
+Every local folder setting must be an absolute path. A configured `downloadRoots` or `uploadRoots` list replaces its default list, but `downloadDir` is always allowed for downloads, and `inputRoot` and `CURSOR_MCP_UPLOAD_ROOT` for uploads. The folder the host started the server in is a trusted folder: a home folder or filesystem root is never used as that default.
 
 The OS Downloads folder is `~/Downloads` on macOS. On Linux it is `XDG_DOWNLOAD_DIR` from the environment or from `~/.config/user-dirs.dirs`, which follows localized folder names, else `~/Downloads` if that exists. When Linux finds none, a download with no `localPath` is refused with `download_dir_not_configured`; set `downloadDir`. On Windows it is the Downloads known folder, which follows a redirected or OneDrive Downloads, else `%USERPROFILE%\Downloads`. On macOS, the first write to `~/Downloads` can trigger a privacy prompt for the app that launched the MCP host.
 

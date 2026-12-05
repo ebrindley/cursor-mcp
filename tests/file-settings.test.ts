@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { PolicySchema } from '../src/config.js';
+import { PolicySchema, resolveUploadRoot } from '../src/config.js';
 import { resolveFileSettings } from '../src/file-settings.js';
 
 let base: string;
@@ -73,6 +73,23 @@ describe('resolveFileSettings', () => {
   it('always allows inputRoot for uploads, with or without an explicit list', async () => {
     expect((await resolve(policy({ inputRoot: '/in' }))).uploadRoots).toEqual([join(home, 'Downloads'), project, '/in']);
     expect((await resolve(policy({ inputRoot: '/in', uploadRoots: ['/up'] }))).uploadRoots).toEqual(['/up', '/in']);
+  });
+
+  it('always allows an absolute CURSOR_MCP_UPLOAD_ROOT for uploads and ignores a relative one', async () => {
+    const env = { CURSOR_MCP_UPLOAD_ROOT: '/stage' };
+    expect((await resolve(policy(), env)).uploadRoots).toEqual([join(home, 'Downloads'), project, '/stage']);
+    expect((await resolve(policy({ uploadRoots: ['/up'] }), env)).uploadRoots).toEqual(['/up', '/stage']);
+    expect((await resolve(policy(), { CURSOR_MCP_UPLOAD_ROOT: 'stage' })).uploadRoots).toEqual([join(home, 'Downloads'), project]);
+  });
+
+  it('keeps the upload root exactly as given and needs a drive or share on Windows', () => {
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '/stage ' }, 'linux')).toBe('/stage ');
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '\\kit' }, 'win32')).toBeUndefined();
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: 'C:\\kit' }, 'win32')).toBe('C:\\kit');
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '\\\\host\\share\\kit' }, 'win32')).toBe('\\\\host\\share\\kit');
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '//host/share/kit' }, 'win32')).toBe('//host/share/kit');
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '\\\\kit' }, 'win32')).toBeUndefined();
+    expect(resolveUploadRoot({ CURSOR_MCP_UPLOAD_ROOT: '\\\\host\\' }, 'win32')).toBeUndefined();
   });
 
   it('always allows downloadDir for downloads and removes duplicates', async () => {

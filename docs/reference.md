@@ -311,6 +311,7 @@ did not echo them.
 | `CURSOR_MCP_PROFILE` | Optional profile name to run under instead of `defaultProfile`. Unknown names stop startup. See [Guardrails](#guardrails). |
 | `CURSOR_MCP_LOG_LEVEL` | `debug`, `info` (default), `warn`, `error`. Always stderr. |
 | `CURSOR_MCP_EXPORT_ROOT` | Optional absolute directory for `cursor_export_run`. Unset, or relative, and that tool is not registered. `exportRoot` in the policy file wins. |
+| `CURSOR_MCP_UPLOAD_ROOT` | Optional absolute folder that `cursor_vm_put_file` may also read from, added to `vm.files.uploadRoots` (and to a configured list). A launcher uses it to stage files in a private folder. The value is used exactly as given; one that is not absolute (on Windows, with no drive or share) is ignored with a warning. See [File transfer](terminal.md#where-files-go). |
 
 The key is read from the environment only. Keychain retrieval would require a subprocess,
 which this server does not do.
@@ -1030,6 +1031,13 @@ semantics bumps the minor version; a behavior fix with no contract change bumps 
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
+
+### Changes in 0.27.0
+
+`CURSOR_MCP_UPLOAD_ROOT` names one extra absolute folder that `cursor_vm_put_file` may read
+from. It always joins the upload roots, like `vm.files.inputRoot`, so a launcher can stage
+files in a private folder without changing the server's working folder. Secret paths inside
+it are still refused. Nothing else changes.
 
 ### Changes in 0.26.0
 

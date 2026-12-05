@@ -220,6 +220,28 @@ export function resolveExportRoot(
   return configured;
 }
 
+/**
+ * One extra folder uploads may read from, granted by whoever launched the server
+ * (`CURSOR_MCP_UPLOAD_ROOT`). It joins `vm.files.uploadRoots` rather than replacing
+ * it, so a launcher can stage files in a private folder without changing the
+ * server's working directory. Secret paths stay refused inside it.
+ */
+export function resolveUploadRoot(env = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
+  // Used exactly as given: trimming could name a different folder.
+  const configured = env.CURSOR_MCP_UPLOAD_ROOT;
+  if (configured === undefined || configured === "") return undefined;
+  // On Windows a rooted path without a drive takes the drive of the working folder, so only a
+  // drive path or a UNC path naming both server and share (either separator) is fully qualified.
+  const qualified = platform === "win32"
+    ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(configured)
+    : isAbsolute(configured);
+  if (!qualified) {
+    log.warn("CURSOR_MCP_UPLOAD_ROOT is not a fully qualified absolute path; it is ignored");
+    return undefined;
+  }
+  return configured;
+}
+
 /** The operator named a profile the policy does not define. */
 export class ProfileSelectionError extends ConfigError {}
 
