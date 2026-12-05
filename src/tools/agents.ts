@@ -216,6 +216,14 @@ export const KEEP_AWAKE_BUDGET_MS = {
 };
 /** A read with less time than this left is skipped rather than started. */
 const KEEP_AWAKE_MIN_READ_MS = 1_000;
+/**
+ * The run is created only with at least this much of the deadline left, so the
+ * create request, bounded to the time that remains, can return its run id before
+ * the backstop. Below it nothing is sent: a paid run whose id could be lost is
+ * worse than a call the caller repeats.
+ */
+export const KEEP_AWAKE_CREATE_MIN_MS = 20_000;
+class KeepAwakeNotSubmitted extends Error {}
 
 /**
  * Detail reads one `cursor_list_agents` call may spend resolving thin summaries.
@@ -432,10 +440,13 @@ export function registerAgentTools(
     images?: PromptImageInput[];
     model?: ModelInput;
     mode?: "agent" | "plan";
+    /** Runs after every check and just before the request; throwing sends nothing. */
+    beforeSend?: () => void;
   }) => {
     const model = resolveModel(profile, args.model);
     const images = await promptImages(args.images);
     await scope.assert(args.agentId);
+    args.beforeSend?.();
     const send = <T>(call: () => Promise<T>) => (images === undefined ? call() : images.shield(call));
     const created = await withUsageGuidance(() => withFollowupRecovery(args.agentId, () => send(() =>
       client.post(
@@ -1478,7 +1489,7 @@ export function registerAgentTools(
       },
       outputSchema: {
         agentId: z.string(),
-        outcome: z.enum(["run_finished", "run_pending", "run_failed", "already_active", "agent_archived"]),
+        outcome: z.enum(["run_finished", "run_pending", "run_failed", "already_active", "agent_archived", "not_submitted"]),
         runId: z.string().nullable(),
         runStatus: z.string().nullable(),
         terminalBefore: z.string().nullable(),
@@ -1522,25 +1533,44 @@ export function registerAgentTools(
       // The same path, model pin and policy checks as `cursor_create_run`, once.
       // Nothing here retries it: a refusal below is an answer, not a failure.
       let created: Awaited<ReturnType<typeof createRun>>["created"] | undefined;
-      let refusal: "already_active" | "agent_archived" | undefined;
+      let refusal: "already_active" | "agent_archived" | "not_submitted" | undefined;
+      // Everything up to the deadline, so the lookup and the request itself are
+      // bounded by the time left, not by their own longer timeouts.
+      const createStage = requestScope(Math.max(0, remaining()));
+      let sending = false;
       try {
-        ({ created } = await createRun({ agentId: args.agentId, prompt: KEEP_AWAKE_PROMPT }));
+        ({ created } = await withWaitScope(createStage, () => createRun({
+          agentId: args.agentId,
+          prompt: KEEP_AWAKE_PROMPT,
+          beforeSend: () => {
+            if (remaining() < KEEP_AWAKE_CREATE_MIN_MS) throw new KeepAwakeNotSubmitted();
+            sending = true;
+          },
+        })));
       } catch (error) {
-        if (error instanceof CursorApiError && error.status === 409 && error.code === "agent_busy") {
+        if (error instanceof CursorCancelledError) throw error;
+        if (error instanceof KeepAwakeNotSubmitted || (!sending && createStage.stopReason() === "deadline")) {
+          refusal = "not_submitted";
+        } else if (error instanceof CursorApiError && error.status === 409 && error.code === "agent_busy") {
           refusal = "already_active";
         } else if (error instanceof CursorApiError && error.status === 409 && error.code === "agent_archived") {
           refusal = "agent_archived";
         } else {
           throw error;
         }
+      } finally {
+        createStage.dispose();
       }
 
       let run: Run | undefined = created?.run;
-      let outcome: "run_finished" | "run_pending" | "run_failed" | "already_active" | "agent_archived" =
+      let outcome: "run_finished" | "run_pending" | "run_failed" | "already_active" | "agent_archived" | "not_submitted" =
         refusal ?? "run_pending";
       if (created !== undefined) {
+        const pollStage = requestScope(Math.max(0, remaining()));
         try {
-          const polled = await pollRun({
+          // Under the deadline even for the single read of a zero wait, whose own
+          // allowance would otherwise be the 45 s maximum.
+          const polled = await withWaitScope(pollStage, () => pollRun({
             agentId: args.agentId,
             runId: created.run.id,
             // What the deadline leaves after the probe and creation; the caller's
@@ -1548,12 +1578,14 @@ export function registerAgentTools(
             waitMs: Math.max(0, Math.min(waitMs, remaining())),
             interval: DEFAULT_POLL_INTERVAL_MS,
             assertScope: false,
-          });
+          }));
           run = polled.run;
         } catch (error) {
           // The run exists, so its id must reach the caller. A caller who cancelled
           // is not waiting for an answer.
           if (error instanceof CursorCancelledError) throw error;
+        } finally {
+          pollStage.dispose();
         }
         if (run !== undefined && isTerminal(run.status)) {
           outcome = run.status === "FINISHED" ? "run_finished" : "run_failed";
@@ -1564,8 +1596,8 @@ export function registerAgentTools(
       // creation or poll shortens the later reads and may skip the terminal read.
       const usageReserve = outcome === "run_finished" ? KEEP_AWAKE_BUDGET_MS.usage : 0;
       const afterMs = Math.min(KEEP_AWAKE_BUDGET_MS.probeAfter, remaining() - usageReserve);
-      const terminalSkipped = probe !== undefined && afterMs < KEEP_AWAKE_MIN_READ_MS;
-      const terminal = probe === undefined || terminalSkipped ? undefined : await bounded(afterMs, () => probe(args.agentId));
+      const terminalSkipped = probe !== undefined && outcome !== "not_submitted" && afterMs < KEEP_AWAKE_MIN_READ_MS;
+      const terminal = probe === undefined || terminalSkipped || outcome === "not_submitted" ? undefined : await bounded(afterMs, () => probe(args.agentId));
 
       let usage: {
         inputTokens: number;
@@ -1613,7 +1645,9 @@ export function registerAgentTools(
           JSON.stringify(structured) +
           (outcome === "agent_archived"
             ? "\nThe agent is archived, so no run was created; unarchive it (cursor_unarchive_agent) first."
-            : "") +
+            : outcome === "not_submitted"
+              ? "\nNo run was sent: too little of the time budget was left to create one and return its id. Call again."
+              : "") +
           (terminalSkipped ? "\nThe terminal read after the run was skipped because the time budget was used." : ""),
         structured,
         policy,

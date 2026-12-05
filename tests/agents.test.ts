@@ -31,7 +31,7 @@ import {
   resolveEnvironmentBinding,
 } from "../src/policy.js";
 import { registerArtifactTools } from "../src/tools/artifacts.js";
-import { KEEP_AWAKE_DEADLINE_MS, KEEP_AWAKE_REQUEST_BUDGET_MS, MAX_RUN_WAIT_MS, registerAgentTools } from "../src/tools/agents.js";
+import { KEEP_AWAKE_CREATE_MIN_MS, KEEP_AWAKE_DEADLINE_MS, KEEP_AWAKE_REQUEST_BUDGET_MS, MAX_RUN_WAIT_MS, registerAgentTools } from "../src/tools/agents.js";
 import type { TerminalStatusProbe } from "../src/tools/terminal.js";
 
 const json = (body: unknown, status = 200) =>
@@ -4147,6 +4147,71 @@ describe("cursor_keep_awake", () => {
     expect(probeCalls()).toBe(1);
     expect(result.structuredContent).toMatchObject({ outcome: "run_pending", runId: "run-1", terminalBefore: "ready", terminal: null, usage: null });
     expect(text(result)).toContain("terminal read after the run was skipped");
+  });
+
+  it("sends nothing when a slow pre-probe and agent lookup leave too little time to create the run", async () => {
+    // 6 s probe, then a 39 s uncached lookup: the create would start at 45 s with
+    // 10 s left, so a run accepted at 59 s could outlive the backstop.
+    const clock = { now: 0 };
+    fetchImpl.mockImplementation(async (input, init) => {
+      if (init?.method === "POST") return json({ run: run("CREATING") });
+      clock.now += 39_000;
+      return json({
+        id: "bc-1", status: "ACTIVE", url: "u", createdAt: "t", updatedAt: "t",
+        repos: [{ url: "https://github.com/ExampleOrg/ExampleRepo" }],
+      });
+    });
+    const server = new McpServer({ name: "cursor-mcp", version: "test" });
+    const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
+    const scoped = policy(["cursor_keep_awake"], ["ExampleOrg/ExampleRepo"]);
+    registerAgentTools(server, cursor, scoped, new AgentScope(cursor, activeProfile(scoped)), {
+      sleep: async (ms: number) => { clock.now += ms; },
+      now: () => clock.now,
+    }, {
+      status: async () => { clock.now += 6_000; return "ready"; },
+    });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "test" });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const result = await keepAwake(client, { waitMs: MAX_RUN_WAIT_MS });
+    expect(result.isError).toBeFalsy();
+    expect(posts()).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      outcome: "not_submitted",
+      runId: null,
+      runStatus: null,
+      terminalBefore: "ready",
+      terminal: null,
+      usage: null,
+    });
+    expect(text(result)).toContain("No run was sent");
+    expect(KEEP_AWAKE_DEADLINE_MS - 45_000).toBeLessThan(KEEP_AWAKE_CREATE_MIN_MS);
+  });
+
+  it("bounds the single status read of a zero wait by the deadline, not the 45 s wait ceiling", async () => {
+    // The run id arrives with 0.5 s of the deadline left, then the read stalls.
+    const clock = { now: 0 };
+    fetchImpl.mockImplementation((_input, init) => {
+      if (init?.method === "POST") {
+        clock.now += KEEP_AWAKE_DEADLINE_MS - 500;
+        return Promise.resolve(json({ run: run("CREATING") }));
+      }
+      return new Promise<Response>(() => {});
+    });
+    const server = new McpServer({ name: "cursor-mcp", version: "test" });
+    const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
+    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), {
+      sleep: async (ms: number) => { clock.now += ms; },
+      now: () => clock.now,
+    }, { status: async () => "ready" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "test" });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const started = Date.now();
+    const result = await keepAwake(client, { waitMs: 0 });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ outcome: "run_pending", runId: "run-1", terminalBefore: "ready", terminal: null });
   });
 
   it("reports run_pending without waiting, and reads no usage for an unfinished run", async () => {
