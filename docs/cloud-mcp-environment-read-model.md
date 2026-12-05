@@ -130,7 +130,7 @@ Implementation must:
 | `list-environment-builds` | Supported delegated read; exposed opaque Build rows, trigger/status values, and pagination. |
 | `environment-build-logs` | Supported delegated read for an exact Build id; result was text, not a stable structured log schema. |
 | `check-environment-snapshot` | Unavailable within the read-only mutation budget because no independently obtained snapshot-operation id existed. |
-| Host `/v1/environments` and `/v1/builds` | Still unavailable for the published API-key surface. |
+| Host `/v1/environments` and `/v1/builds` | Correction, 2026-12-05: the published API-key surface now documents environment reads (`GET /v1/environments`, `/v1/environments/{id}`, history) and per-environment Build reads (`/v1/environments/{id}/builds`, `builds/active`, `builds/{buildId}`, `builds/{buildId}/logs`). There is no top-level `/v1/builds`. The row's original statement dated from the August 2026 delegated census. |
 | Build activation, cancellation, restore, rollback, Save | Out of scope and still unproven programmatically. |
 
 Missing fields or operations are conclusions about this authority and this run,
