@@ -267,8 +267,9 @@ test('MCP reads accept larger requested pages, preserve the default and reject a
 test('Unicode byte splits and capped output retain valid pages while still observing exit', async () => {
   const f = fixture(9); await f.service.handle(f.request('execute')); await f.started();
   const bytes = Buffer.from('🌍🌍🌍'); f.data(bytes.subarray(0, 3)); f.data(bytes.subarray(3)); f.exit(0);
-  expect(await f.finished()).toMatchObject({ exitCode: 0, output: '🌍🌍', outputTruncated: true, outputComplete: true, outputLength: 2 });
-  expect(await f.service.handle({ ...f.request('read'), outputOffset: 1, outputLimit: 1 })).toMatchObject({ output: '🌍', outputNextOffset: 2 });
+  // Nine bytes split into a 2-byte head (too small for an emoji) and a 7-byte tail that keeps the last emoji.
+  expect(await f.finished()).toMatchObject({ exitCode: 0, output: '🌍', outputOffset: 2, outputGap: 2, outputTruncated: true, outputComplete: true, outputLength: 3 });
+  expect(await f.service.handle({ ...f.request('read'), outputOffset: 1, outputLimit: 1 })).toMatchObject({ output: '🌍', outputOffset: 2, outputGap: 1, outputNextOffset: 3 });
   f.service.close();
 });
 
@@ -759,7 +760,7 @@ test('output at the retention cap still advances the resume cursor', async () =>
     await vi.advanceTimersByTimeAsync(1000); await f.attached(2);
     expect(f.attachments.at(-1)).toEqual({ ptyId: 'owned', lastEventId: 'owned-2' });
     f.exit(0, 'owned-3');
-    expect(await f.finished()).toMatchObject({ output: 'abcd', outputTruncated: true, exitCode: 0, outputComplete: true,
+    expect(await f.finished()).toMatchObject({ output: 'a', outputTruncated: true, exitCode: 0, outputComplete: true,
       reattachments: 1, continuityUncertain: false, cleanup: 'process_exited' });
   } finally { vi.useRealTimers(); f.service.close(); }
 });
@@ -1136,4 +1137,146 @@ test('a rejected rediscovery that ends reattachment is the failure reported, not
     expect(await f.finished()).toMatchObject({ outputReadFailed: true, reason: 'output_read_failed', streamReason: 'terminal_permission_denied',
       failedOperation: 'GetMachine', httpStatus: 403, reattachments: 1, cleanup: 'process_not_listed' });
   } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test('command output keeps a head and a tail around an explicit gap and pages across it', async () => {
+  const f = fixture(40); // 10-byte head, 30-byte tail
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    f.data(Buffer.from('H'.repeat(10))); f.data(Buffer.from('m'.repeat(50))); f.data(Buffer.from('T'.repeat(30))); f.exit(0);
+    const done = await f.finished();
+    expect(done).toMatchObject({ output: 'H'.repeat(10), outputOffset: 0, outputNextOffset: 10, outputLength: 90,
+      outputGap: 0, outputGapStart: 10, outputGapLength: 50, outputTruncated: true });
+    // The next page starts after the gap and says how much it skipped.
+    expect(await f.service.handle({ ...f.request('read'), outputOffset: 10 })).toMatchObject({
+      output: 'T'.repeat(30), outputOffset: 60, outputGap: 50, outputNextOffset: 90 });
+    expect(await f.service.handle({ ...f.request('read'), outputOffset: 70, outputLimit: 5 })).toMatchObject({
+      output: 'TTTTT', outputOffset: 70, outputGap: 0, outputNextOffset: 75 });
+    // A page limited past the head still stops at the gap.
+    expect(await f.service.handle({ ...f.request('read'), outputOffset: 5, outputLimit: 100 })).toMatchObject({ output: 'H'.repeat(5), outputNextOffset: 10 });
+    expect(await f.service.handle({ ...f.request('read'), outputOffset: 1e6 })).toMatchObject({ status: 'command', output: '' });
+  } finally { f.service.close(); }
+});
+
+test('output within the head and tail budgets has no gap and one contiguous offset space', async () => {
+  const f = fixture(40);
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    f.data(Buffer.from('a'.repeat(25))); f.exit(0);
+    expect(await f.finished()).toMatchObject({ output: 'a'.repeat(25), outputLength: 25, outputGapStart: null, outputGapLength: 0, outputTruncated: false });
+  } finally { f.service.close(); }
+});
+
+test('reading across the gap counts as reading to the end for release', async () => {
+  const f = fixture(40, 1);
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    f.data(Buffer.from('H'.repeat(10) + 'm'.repeat(50) + 'T'.repeat(30))); f.exit(0); await f.finished();
+    f.service.markDelivered('one', 0, 10, 90);
+    expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ status: 'session_capacity' });
+    f.service.markDelivered('one', 60, 90, 90);
+    expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ state: 'starting' });
+  } finally { f.service.close(); }
+});
+
+test('read waits for output past the offset and returns early without cancelling the command', async () => {
+  const f = fixture();
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    const waiting = f.service.handle({ ...f.request('read'), waitMs: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 20)); f.data(Buffer.from('hello'));
+    expect(await waiting).toMatchObject({ state: 'running', output: 'hello', outputNextOffset: 5 });
+    // Output already past the offset answers at once; finishing ends a wait on the end of the output.
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 5000 })).toMatchObject({ output: 'hello' });
+    const atEnd = f.service.handle({ ...f.request('read'), outputOffset: 5, waitMs: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 20)); f.exit(0);
+    expect(await atEnd).toMatchObject({ commandOutcome: 'ended', executionEnded: true, output: '' });
+  } finally { f.service.close(); }
+});
+
+test('an expired or cancelled read wait leaves the command running', async () => {
+  const f = fixture();
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 30 })).toMatchObject({ state: 'running', output: '', cancelRequested: false });
+    const abort = new AbortController();
+    const waiting = f.service.handle({ ...f.request('read'), waitMs: 10000 }, abort.signal);
+    await new Promise(resolve => setTimeout(resolve, 20)); abort.abort();
+    expect(await waiting).toMatchObject({ status: 'request_cancelled', state: 'running', cancelRequested: false });
+    expect(f.calls).not.toContain('TerminatePty');
+    f.exit(0); expect(await f.finished()).toMatchObject({ commandOutcome: 'ended' });
+  } finally { f.service.close(); }
+});
+
+test('execute waitMs returns on first output, and bad waits submit nothing', async () => {
+  const f = fixture();
+  try {
+    for (const waitMs of [-1, 10001, 1.5])
+      expect(await f.service.handle({ ...f.request('execute'), waitMs })).toMatchObject({ status: 'invalid_request', commandOutcome: 'not_submitted' });
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 10001 })).toMatchObject({ status: 'not_retained' });
+    const waiting = f.service.handle({ ...f.request('execute'), waitMs: 5000 });
+    await f.started(); f.data(Buffer.from('first'));
+    expect(await waiting).toMatchObject({ state: 'running', commandOutcome: 'unknown', output: 'first' });
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 10001 })).toMatchObject({ status: 'invalid_request' });
+    f.exit(0); await f.finished();
+  } finally { f.service.close(); }
+});
+
+test('status and command results carry an opaque machine fingerprint and execute refuses a mismatch before submitting', async () => {
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const f = fixture();
+  try {
+    const fingerprint = machineFingerprint('machine-1');
+    const status = await f.service.handle({ operation: 'status' });
+    expect(status).toMatchObject({ status: 'ready', machineFingerprint: fingerprint });
+    expect(JSON.stringify(status)).not.toContain('machine-1');
+    expect(fingerprint).toMatch(/^[0-9a-f]{16}$/);
+    const refused = await f.service.handle({ ...f.request('execute'), expectedMachineFingerprint: machineFingerprint('machine-2') });
+    expect(refused).toMatchObject({ state: 'finished', commandOutcome: 'not_submitted', reason: 'machine_mismatch', cleanup: 'not_created', machineFingerprint: fingerprint });
+    expect(f.calls).not.toContain('SpawnPty');
+    expect(await f.service.handle({ ...f.request('read') })).toMatchObject({ reason: 'machine_mismatch', commandOutcome: 'not_submitted' });
+    // A matching expectation runs; the expectation is part of the request identity.
+    const accepted = await f.service.handle({ ...f.request('execute', 'two'), expectedMachineFingerprint: fingerprint });
+    expect(accepted).toMatchObject({ machineFingerprint: fingerprint, reason: null });
+    await f.started(); expect(f.calls).toContain('SpawnPty');
+    expect(await f.service.handle({ ...f.request('execute', 'two') })).toMatchObject({ status: 'command_id_conflict' });
+    expect(await f.service.handle({ ...f.request('execute', 'three'), expectedMachineFingerprint: 'not-a-fingerprint' })).toMatchObject({ status: 'invalid_request', commandOutcome: 'not_submitted' });
+    f.exit(0);
+  } finally { f.service.close(); }
+});
+
+test('wake readiness polling backs off 1, 2, 4, 8 seconds', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let connects = 0;
+  const service = new TerminalService('bc-test', { wake: async () => true, async connect() {
+    connects++;
+    return { machineId: 'original', peer: { async unary() { throw new TerminalFailure('gateway_unavailable'); }, async stream() {}, close() {} } };
+  } });
+  try {
+    const pending = service.handle({ operation: 'wake', waitMs: 40000 });
+    await vi.advanceTimersByTimeAsync(0); expect(connects).toBe(2); // precheck, then the first readiness probe
+    await vi.advanceTimersByTimeAsync(1000); expect(connects).toBe(3);
+    await vi.advanceTimersByTimeAsync(2000); expect(connects).toBe(4);
+    await vi.advanceTimersByTimeAsync(4000); expect(connects).toBe(5);
+    await vi.advanceTimersByTimeAsync(7999); expect(connects).toBe(5);
+    await vi.advanceTimersByTimeAsync(1); expect(connects).toBe(6);
+    await vi.advanceTimersByTimeAsync(8000); expect(connects).toBe(7);
+    service.close(); await vi.advanceTimersByTimeAsync(40000); await pending;
+  } finally { vi.useRealTimers(); service.close(); }
+});
+
+test('wait, offset and fingerprint arguments reach the tools with their documented bounds', async () => {
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }));
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    const { tools } = await client.listTools();
+    const props = (name: string) => (tools.find(tool => tool.name === name)?.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
+    expect(props('cursor_terminal_execute').waitMs).toMatchObject({ maximum: 10000, default: 0 });
+    expect(props('cursor_terminal_read').waitMs).toMatchObject({ maximum: 10000, default: 0 });
+    expect(props('cursor_terminal_execute').expectedMachineFingerprint).toMatchObject({ type: 'string' });
+    expect(props('cursor_terminal_read').outputOffset?.maximum).toBeGreaterThan(65536);
+  } finally { await client.close(); await server.close(); }
 });

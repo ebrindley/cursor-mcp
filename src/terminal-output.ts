@@ -1,7 +1,97 @@
+import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { sanitizeDeep, structuredCost } from './tools/result.js';
 
 /** Requested Unicode code points; retained output and response budgets stay byte-based. */
 export const MAX_OUTPUT_CODE_POINTS = 16384;
+
+/** Longest wait a terminal read or execute may request. Each layer's 45 s request budget covers it. */
+export const MAX_TERMINAL_WAIT_MS = 10000;
+
+/** Share of a command's retained bytes kept from the start; the rest is the most recent output. */
+const HEAD_SHARE = 0.25;
+
+/** One page of retained command output. `offset` is where the text actually starts. */
+export interface OutputPage { text: string; offset: number; skipped: number }
+
+/**
+ * Retains the first and the most recent bytes of a command's output. Offsets count Unicode code points of the whole
+ * stream: head [0, headLength), then the evicted gap, then the tail, so a page that starts inside the gap begins at the
+ * tail's first point and reports the skipped count. Head and tail are contiguous (no gap) until the tail first evicts.
+ */
+export class HeadTailOutput {
+  private readonly decoder = new StringDecoder('utf8');
+  private readonly headBytes: number;
+  private readonly tailBytes: number;
+  private head = '';
+  private headUsed = 0;
+  private headPoints = 0;
+  private sealed = false;
+  private tail = '';
+  private tailUsed = 0;
+  private tailPoints = 0;
+  /** Code points evicted from between head and tail. */
+  gap = 0;
+
+  constructor(maxBytes: number) {
+    this.headBytes = Math.floor(maxBytes * HEAD_SHARE);
+    this.tailBytes = maxBytes - this.headBytes;
+  }
+
+  get length() { return this.headPoints + this.gap + this.tailPoints; }
+  /** Offset where the gap starts, or null while nothing has been evicted. */
+  get gapStart() { return this.gap > 0 ? this.headPoints : null; }
+
+  write(bytes: Buffer) { this.append(this.decoder.write(bytes)); }
+  /** Flush a trailing partial character once the stream is over. */
+  end() { this.append(this.decoder.end()); }
+
+  private append(text: string) {
+    if (!text) return;
+    if (!this.sealed) {
+      const size = Buffer.byteLength(text);
+      if (this.headUsed + size <= this.headBytes) {
+        this.head += text; this.headUsed += size; this.headPoints += [...text].length;
+        if (this.headUsed === this.headBytes) this.sealed = true;
+        return;
+      }
+      // Head is full from here on; the first character that does not fit starts the tail.
+      this.sealed = true;
+      let used = 0, taken = 0;
+      for (const point of text) {
+        const bytes = Buffer.byteLength(point);
+        if (this.headUsed + used + bytes > this.headBytes) break;
+        used += bytes; taken += point.length;
+      }
+      const kept = text.slice(0, taken);
+      this.head += kept; this.headUsed += used; this.headPoints += [...kept].length;
+      text = text.slice(taken);
+    }
+    this.tail += text; this.tailUsed += Buffer.byteLength(text); this.tailPoints += [...text].length;
+    if (this.tailUsed <= this.tailBytes) return;
+    // Evict from the front, paying only for what is dropped.
+    let cut = 0, dropped = 0, bytes = 0;
+    for (const point of this.tail) {
+      if (this.tailUsed - bytes <= this.tailBytes) break;
+      bytes += Buffer.byteLength(point); cut += point.length; dropped++;
+    }
+    this.tail = this.tail.slice(cut); this.tailUsed -= bytes; this.tailPoints -= dropped; this.gap += dropped;
+  }
+
+  page(offset: number, limit: number): OutputPage {
+    const tailStart = this.headPoints + this.gap;
+    if (this.gap === 0) return { text: [...this.head + this.tail].slice(offset, offset + limit).join(''), offset, skipped: 0 };
+    // A page never spans the gap: it stops at the head's end, and the next read steps over it.
+    if (offset < this.headPoints) return { text: [...this.head].slice(offset, Math.min(offset + limit, this.headPoints)).join(''), offset, skipped: 0 };
+    const actual = Math.max(offset, tailStart);
+    return { text: [...this.tail].slice(actual - tailStart, actual - tailStart + limit).join(''), offset: actual, skipped: actual - offset };
+  }
+}
+
+/** Opaque, stable label for a machine ID; the ID itself is never reported. */
+export function machineFingerprint(machineId: string): string {
+  return createHash('sha256').update(`cursor-terminal-machine:${machineId}`).digest('hex').slice(0, 16);
+}
 
 /** The same sanitized JSON representation is used for fitting and the text-only client view. */
 export function terminalText(result: Record<string, unknown>): string {

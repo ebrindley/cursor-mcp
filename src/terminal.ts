@@ -1,24 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { StringDecoder } from 'node:string_decoder';
-import { MAX_OUTPUT_CODE_POINTS } from './terminal-output.js';
+import { HeadTailOutput, machineFingerprint, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS } from './terminal-output.js';
 import { createWaitScope, within, sleep, WaitStoppedError, type WaitScope } from './wait.js';
 import { independently, requestScope, withWaitScope } from './request-context.js';
 import { object, TerminalFailure, type TerminalConnector, type TerminalPeer, failureFields } from './terminal-gateway.js';
 
 export type TerminalRequest = { operation: string; sessionId?: string; commandId?: string; command?: string;
-  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number; forget?: boolean };
+  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number; forget?: boolean;
+  expectedMachineFingerprint?: string };
 type Command = {
   commandId: string; digest: string; state: string; commandOutcome: 'not_submitted' | 'unknown' | 'ended';
   exitCode: number | null; signal: number | null; executionEnded: boolean; outputComplete: boolean; outputReadFailed: boolean;
-  outputTruncated: boolean; cancelRequested: boolean; cleanup: string; reason: string | null;
+  cancelRequested: boolean; cleanup: string; reason: string | null;
   reattachments: number; continuityUncertain: boolean; resumable: boolean; gapCheck: boolean;
   lastEventId?: string; lastSeq?: number; seen: Set<string>;
-  bytes: Buffer; machineId?: string; ptyId?: string; peer?: TerminalPeer; wake?: (reason: string) => void;
+  output: HeadTailOutput; machineId?: string; ptyId?: string; peer?: TerminalPeer; wake?: (reason: string) => void;
   httpStatus?: number; failedOperation?: string; streamReason?: string; deliveredTo: number; fullyRead: boolean;
   /** One rediscovery per command answers a 401/403 on attach; a second one is a real denial. */
   authRecovered?: boolean;
   /** Released locally with the remote outcome unknown; a late acknowledgement must not start remote cleanup. */
   forgotten?: boolean;
+  /** Fingerprint the caller required of the machine before submission. */
+  expectedFingerprint?: string;
+  /** Woken on new output, a machine check, or a state change, for callers waiting on this command. */
+  watchers: Set<() => void>;
 };
 /** How an attachment ended before PtyExited: its transport code plus the failed method and HTTP status, when known. */
 type Loss = { code: string } & ReturnType<typeof failureFields>;
@@ -121,7 +125,8 @@ export class TerminalService {
       if (!waitMs) return result;
       const polling = lifetime.child(waitMs);
       try {
-        while (!polling.stopReason()) {
+        // 1, 2, 4, 8 s, then 8 s: a VM that is still waking is not rediscovered every second.
+        for (let attempt = 0; !polling.stopReason(); attempt++) {
           const after = await withWaitScope(polling, () => this.probe(polling));
           if (after.machineId) result.machineChanged = after.machineId !== before.machineId;
           if (polling.stopReason()) break;
@@ -130,7 +135,7 @@ export class TerminalService {
             recordFailure('readiness', after.status, after);
             return { ...result, readiness: 'unavailable' };
           }
-          try { await sleep(polling, 1000); } catch { break; }
+          try { await sleep(polling, 1000 * 2 ** Math.min(attempt, 3)); } catch { break; }
         }
         if (polling.stopReason() !== 'deadline') return { ...result, readiness: 'cancelled' };
         // An acknowledged wake that leaves the gateway unavailable matches a suspended VM, which a wake does not resume.
@@ -142,18 +147,32 @@ export class TerminalService {
   }
 
   private snapshot(op: Command, offset = 0, limit = 2000) {
-    const decoder = new StringDecoder('utf8');
-    const text = decoder.write(op.bytes) + (op.outputComplete && !op.outputTruncated ? decoder.end() : '');
-    const points = [...text];
+    const page = op.output.page(offset, limit);
     return { status: 'command', sessionId: this.sessionId, agentId: this.agentId, commandId: op.commandId,
       state: op.state, commandOutcome: op.commandOutcome, executionEnded: op.executionEnded, exitCode: op.exitCode, signal: op.signal,
-      outputComplete: op.outputComplete, outputReadFailed: op.outputReadFailed, outputTruncated: op.outputTruncated,
+      outputComplete: op.outputComplete, outputReadFailed: op.outputReadFailed, outputTruncated: op.output.gap > 0,
       cancelRequested: op.cancelRequested, cleanup: op.cleanup, reason: op.reason,
+      machineFingerprint: op.machineId === undefined ? null : machineFingerprint(op.machineId),
       ...(op.httpStatus !== undefined ? { httpStatus: op.httpStatus } : {}), ...(op.failedOperation ? { failedOperation: op.failedOperation } : {}),
       ...(op.streamReason ? { streamReason: op.streamReason } : {}),
       reattachments: op.reattachments, continuityUncertain: op.continuityUncertain,
-      output: points.slice(offset, offset + limit).join(''), outputOffset: offset,
-      outputNextOffset: offset + points.slice(offset, offset + limit).length, outputLength: points.length };
+      output: page.text, outputOffset: page.offset, outputNextOffset: page.offset + [...page.text].length,
+      outputLength: op.output.length, outputGap: page.skipped, outputGapStart: op.output.gapStart, outputGapLength: op.output.gap };
+  }
+
+  private notify(op: Command) { for (const wake of [...op.watchers]) wake(); }
+
+  /** Wait until `ready`, a notification pass that finds it true, or the allowance. A stopped wait (allowance, caller
+   *  cancellation or shutdown) only returns: it never cancels the command. */
+  private async waitFor(op: Command, ready: () => boolean, allowanceMs: number) {
+    if (allowanceMs <= 0 || ready() || this.closed) return;
+    const observation = requestScope(allowanceMs);
+    let wake: (() => void) | undefined;
+    try {
+      while (!ready() && !this.closed) await within(observation, () => new Promise<void>(resolve => { wake = resolve; op.watchers.add(resolve); }))
+        .finally(() => { if (wake) op.watchers.delete(wake); });
+    } catch (error) { if (!(error instanceof WaitStoppedError)) throw error; }
+    finally { observation.dispose(); }
   }
 
   async handle(request: TerminalRequest, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -179,8 +198,8 @@ export class TerminalService {
       if (this.closed) return { ...base, status: 'closed' };
       const scope = requestScope(30000);
       try {
-        const { machineId: _machineId, ...result } = await withWaitScope(scope, () => this.probe(scope));
-        return { ...base, ...result, ...(result.status === 'ready' ? { transport: 'direct_pty', inferenceRequired: false } : {}) };
+        const { machineId, ...result } = await withWaitScope(scope, () => this.probe(scope));
+        return { ...base, ...result, machineFingerprint: machineId === undefined ? null : machineFingerprint(machineId), ...(result.status === 'ready' ? { transport: 'direct_pty', inferenceRequired: false } : {}) };
       } finally { scope.dispose(); }
     }
     if (request.sessionId !== this.sessionId) return { status: 'session_mismatch', sessionId: this.sessionId };
@@ -198,25 +217,32 @@ export class TerminalService {
         return gone ? this.releasedResult(request.commandId!, gone) : { status: 'not_retained', sessionId: this.sessionId };
       }
       if (request.operation === 'cancel' && request.forget === true) return this.forget(op);
-      const offset = request.outputOffset ?? 0, limit = request.outputLimit ?? 2000;
-      if (!Number.isInteger(offset) || offset < 0 || offset > 65536 || !Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_CODE_POINTS) return { status: 'invalid_request' };
+      const offset = request.outputOffset ?? 0, limit = request.outputLimit ?? 2000, wait = request.waitMs ?? 0;
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_CODE_POINTS ||
+        !Number.isInteger(wait) || wait < 0 || wait > MAX_TERMINAL_WAIT_MS) return { status: 'invalid_request' };
       if (request.operation === 'cancel' && op.state === 'finished' &&
         (op.cleanup === 'termination_unconfirmed' || op.cleanup === 'identity_unknown') && !this.closed) {
         await independently(() => this.retryCleanup(op));
       } else if (request.operation === 'cancel' && op.state !== 'finished' && op.state !== 'cleaning') {
         op.cancelRequested = true; op.wake?.('cancel_requested');
       }
+      // Early return on output past the requested offset or once the command has stopped running.
+      if (request.operation === 'read') await this.waitFor(op, () => this.settledForWait(op) || op.output.length > offset, wait);
       return this.snapshot(op, offset, limit);
     }
-    const { command, commandId, timeoutMs } = request;
+    const { command, commandId, timeoutMs, expectedMachineFingerprint: expected } = request;
+    const wait = request.waitMs ?? 0;
     // Reject oversized source before recording or submitting a command.
     const commandBytes = typeof command === 'string' ? Buffer.byteLength(command) : 0;
     if (commandBytes > MAX_COMMAND_BYTES) return { status: 'invalid_request', commandOutcome: 'not_submitted',
       reason: 'command_too_large', bytes: commandBytes, maxBytes: MAX_COMMAND_BYTES };
     if (request.operation !== 'execute' || typeof commandId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(commandId) ||
       typeof command !== 'string' || !command.length || command.includes('\0') ||
-      !Number.isInteger(timeoutMs) || timeoutMs! < 1 || timeoutMs! > 300000) return { status: 'invalid_request', commandOutcome: 'not_submitted' };
-    const digest = createHash('sha256').update(JSON.stringify([command, timeoutMs])).digest('hex');
+      !Number.isInteger(timeoutMs) || timeoutMs! < 1 || timeoutMs! > 300000 ||
+      !Number.isInteger(wait) || wait < 0 || wait > MAX_TERMINAL_WAIT_MS ||
+      (expected !== undefined && (typeof expected !== 'string' || !/^[0-9a-f]{16}$/.test(expected)))) return { status: 'invalid_request', commandOutcome: 'not_submitted' };
+    // The expectation is part of the request's identity; waitMs only shapes this response.
+    const digest = createHash('sha256').update(JSON.stringify(expected === undefined ? [command, timeoutMs] : [command, timeoutMs, expected])).digest('hex');
     const previous = this.results.get(commandId);
     if (previous) return previous.digest === digest ? this.snapshot(previous) : { status: 'command_id_conflict' };
     const gone = this.released.get(commandId);
@@ -226,12 +252,16 @@ export class TerminalService {
     if (blocking) return { status: 'busy', commandOutcome: 'not_submitted', activeCommandId: blocking.commandId };
     if (this.results.size >= this.maxResults && !this.releaseOldest()) return { status: 'session_capacity', commandOutcome: 'not_submitted' };
     const op: Command = { commandId, digest, state: 'starting', commandOutcome: 'not_submitted', exitCode: null, signal: null,
-      executionEnded: false, outputComplete: false, outputReadFailed: false, outputTruncated: false,
+      executionEnded: false, outputComplete: false, outputReadFailed: false,
       cancelRequested: false, cleanup: 'pending', reason: null, reattachments: 0, continuityUncertain: false,
-      resumable: true, gapCheck: false, seen: new Set(), bytes: Buffer.alloc(0), deliveredTo: 0, fullyRead: false };
+      resumable: true, gapCheck: false, seen: new Set(), output: new HeadTailOutput(this.maxOutputBytes), deliveredTo: 0, fullyRead: false,
+      watchers: new Set(), ...(expected !== undefined ? { expectedFingerprint: expected } : {}) };
     this.results.set(commandId, op); this.active = op;
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
+    // An expected machine is checked before submission; report that verdict rather than a bare `starting`.
+    if (op.expectedFingerprint) await this.waitFor(op, () => op.machineId !== undefined || op.state === 'finished', 30000);
+    await this.waitFor(op, () => this.settledForWait(op) || op.output.length > 0, wait);
     return this.snapshot(op);
   }
 
@@ -248,11 +278,16 @@ export class TerminalService {
       commandOutcome: op.commandOutcome, cleanup: op.cleanup, remoteOutcome: 'unknown', exitCode: op.exitCode, signal: op.signal };
   }
 
+  /** No more output will arrive: the process ended or the command left running. */
+  private settledForWait(op: Command) { return op.executionEnded || (op.state !== 'starting' && op.state !== 'running'); }
+
   /** Record a page delivered after response fitting. Only contiguous pages from offset zero count, so a skipped or
    *  out-of-range read never makes a finished result releasable. */
   markDelivered(commandId: string, from: number, to: number, length: number) {
     const op = this.results.get(commandId);
-    if (!op || from > op.deliveredTo) return;
+    // Evicted output is skipped by the page that reports the gap, so reaching the head's end covers the gap too.
+    const gapStart = op?.output.gapStart;
+    if (!op || from > (gapStart != null && op.deliveredTo >= gapStart ? gapStart + op.output.gap : op.deliveredTo)) return;
     op.deliveredTo = Math.max(op.deliveredTo, to);
     if (op.state === 'finished' && op.deliveredTo >= length) op.fullyRead = true;
   }
@@ -303,8 +338,10 @@ export class TerminalService {
         if (startup.stopReason() || finishing) connection.peer.close();
         return connection;
       })));
-      op.peer = connection.peer; op.machineId = connection.machineId;
+      op.peer = connection.peer; op.machineId = connection.machineId; this.notify(op);
       if (this.closed || op.cancelRequested) { op.reason = 'cancelled_before_submission'; return; }
+      // Nothing has been sent yet, so a replaced VM is refused with the command still not_submitted.
+      if (op.expectedFingerprint && op.expectedFingerprint !== machineFingerprint(connection.machineId)) { op.reason = 'machine_mismatch'; return; }
       const spawned = await withWaitScope(startup, () => within(startup, () => op.peer!.unary('SpawnPty', { process: { shell: '/bin/bash', args: ['--noprofile', '--norc', '-c', command] },
         cwd: '/tmp', env: { BASH_ENV: '/dev/null', TERM: 'dumb' }, cols: 80, rows: 24 }, () => { op.commandOutcome = 'unknown'; }, acknowledgeSpawn,
         // A cancel or shutdown that lands while the gateway is still opening must stop the send; afterwards it cannot.
@@ -346,7 +383,7 @@ export class TerminalService {
     } finally {
       finishing = true; startup.dispose(); execution?.dispose();
       // The deployed AttachPty stream stays open after PtyExited. Detach explicitly.
-      op.state = 'cleaning';
+      op.state = 'cleaning'; this.notify(op);
       attachment.abort();
       if (op.peer?.settleAccepted && !this.closed) {
         const settlement = createWaitScope({ timeoutMs: 10000 });
@@ -356,7 +393,7 @@ export class TerminalService {
       op.peer?.close(); delete op.peer; delete op.wake;
       op.cleanup = this.closed ? 'detached' : op.executionEnded ? 'process_exited' :
         op.ptyId ? await this.terminate(op) : op.commandOutcome === 'not_submitted' ? 'not_created' : 'identity_unknown';
-      op.state = 'finished'; if (this.active === op) this.active = undefined; released = true;
+      op.state = 'finished'; if (this.active === op) this.active = undefined; released = true; this.notify(op);
     }
   }
 
@@ -379,9 +416,8 @@ export class TerminalService {
       if (typeof data !== 'string') throw new Error('invalid_output');
       if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)) throw new Error('invalid_output');
       const bytes = Buffer.from(data, 'base64');
-      const left = this.maxOutputBytes - op.bytes.length;
-      if (left > 0 && bytes.length > 0) op.bytes = Buffer.concat([op.bytes, bytes.subarray(0, left)]);
-      if (bytes.length > left) op.outputTruncated = true;
+      op.output.write(bytes);
+      if (bytes.length > 0) this.notify(op);
     } else if (event.ptyExited !== undefined) {
       if (!object(event.ptyExited)) throw new Error('invalid_pty_event');
       const code = event.ptyExited.exitCode ?? 0; // Protobuf JSON omits default-valued scalars.
@@ -389,7 +425,7 @@ export class TerminalService {
       if (!Number.isInteger(code) || (signal !== undefined && (!Number.isInteger(signal) || (signal as number) < 0))) throw new Error('invalid_exit');
       op.signal = signal as number | undefined ?? null;
       op.exitCode = op.signal ? null : code as number; op.executionEnded = true; op.commandOutcome = 'ended';
-      op.outputComplete = true; op.wake?.(op.signal ? 'signaled' : 'completed');
+      op.output.end(); op.outputComplete = true; this.notify(op); op.wake?.(op.signal ? 'signaled' : 'completed');
     } // Ignore unknown event variants for forward compatibility.
     if (id) {
       op.lastEventId = id;
@@ -496,6 +532,7 @@ export class TerminalService {
   close() {
     this.closed = true;
     this.shutdown.abort();
+    for (const op of this.results.values()) this.notify(op);
     this.active?.wake?.('server_closed');
     this.active?.peer?.close();
     // Server shutdown detaches; it does not silently terminate remote work.
