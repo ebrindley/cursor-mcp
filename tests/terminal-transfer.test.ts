@@ -658,7 +658,8 @@ test('a machine replaced after an unacknowledged rename keeps the fact that the 
   f.hooks.afterInventory = () => f.switchMachineNow();
   const result = await putFile(f.env(), { settings: S(), localPath: join(input, 'data.bin'), remotePath: f.remote('data.bin'), overwrite: false });
   expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });
-  expect(existsSync(f.remote('data.bin'))).toBe(true);
+  // The lost rename's shell finishes on its own schedule; it did run, which is what renameMayHaveRun must not deny.
+  await vi.waitFor(() => expect(existsSync(f.remote('data.bin'))).toBe(true), { timeout: 5000 });
 });
 
 test('a transfer whose spawn receipt was lost on a VM with a live shell is released by reset, without exposing an ID', { timeout: 60000 }, async () => {
