@@ -111,6 +111,7 @@ describe('secretPathReason', () => {
     '/Users/a/Library/Keychains/login.keychain-db',
     '/backup/copy/.kube/config',
     'C:\\Users\\a\\.ssh\\id_rsa',
+    '/p/secrets/db.yaml', '/p/config/secret/token', '/home/a/.secrets/x',
   ])('refuses a file under a secret directory: %s', path => {
     expect(secretPathReason(path, '/home/a')).toBe('secret_directory');
   });
@@ -118,7 +119,7 @@ describe('secretPathReason', () => {
   it.each([
     '/p/.netrc', '/p/.npmrc', '/p/.pypirc', '/p/.git-credentials', '/p/.env', '/p/.env.local', '/p/.ENV.production',
     '/p/server.pem', '/p/tls.KEY', '/p/a.p12', '/p/a.pfx', '/p/id_rsa', '/p/id_dsa', '/p/id_ecdsa', '/p/id_ed25519',
-    '/p/gcp-credentials.json', '/p/service-account-prod.json', 'C:\\p\\.env',
+    '/p/gcp-credentials.json', '/p/service-account-prod.json', 'C:\\p\\.env', '/p/config/secrets.yaml', '/p/secrets.json', '/p/config/secrets.ACME\\alice.yaml',
   ])('refuses a secret file: %s', path => {
     expect(secretPathReason(path, '/home/a')).toBe('secret_file');
   });
@@ -126,7 +127,7 @@ describe('secretPathReason', () => {
   it.each([
     '/p/.env.example', '/p/.env.sample', '/p/.env.template', '/p/id_ed25519.pub', '/p/notes.txt',
     '/p/ssh-notes/readme.md', '/p/my.ssh/x', '/p/environment.ts', '/p/credentials.txt', '/p/keys/public.pub',
-    '/p/.config/other/x', '/p/Library/Documents/x',
+    '/p/.config/other/x', '/p/Library/Documents/x', '/p/secretary/notes.md', '/p/docs/secrets-guide.md', 'C:\\work\\credentials-migration\\fixtures\\sample.json',
   ])('allows an ordinary path: %s', path => {
     expect(secretPathReason(path, '/home/a')).toBeUndefined();
   });

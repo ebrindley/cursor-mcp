@@ -123,7 +123,7 @@ Download:
 Upload:
 
 - `localPath` is absolute or relative to the server's working folder, and must be inside `uploadRoots`. A path outside is refused with `local_path_outside_upload_roots`, and an empty list with `upload_roots_empty`. Symlinks are resolved first, and the opened file is checked against the resolved path afterwards, so a link or a swapped directory pointing outside the roots is refused.
-- Known secret locations are always refused with `local_path_secret`, whatever the roots say: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, the gcloud and `gh` config folders, `.netrc`, `.npmrc`, `.git-credentials`, `.env` files (except `.env.example`, `.env.sample` and `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and similar, but not `.pub`) and credentials JSON files.
+- Known secret locations are always refused with `local_path_secret`, whatever the roots say: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, the gcloud and `gh` config folders, `.netrc`, `.npmrc`, `.git-credentials`, `.env` files (except `.env.example`, `.env.sample` and `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and similar, but not `.pub`), credentials JSON files, anything inside a folder named `secret`, `secrets` or `.secrets`, and files named `secrets.*` such as `config/secrets.yaml`.
 - With no `remotePath`, the file lands in `remoteDir` under its own name. An existing remote folder, or a trailing `/`, means "inside it". An existing destination is replaced only with `overwrite: true`, which also needs `deleteEnabled`.
 
 ### Larger files

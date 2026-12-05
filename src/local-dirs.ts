@@ -131,7 +131,7 @@ export async function markDownloaded(path: string, deps: OsDeps = {}): Promise<M
 /** Directory names (consecutive components, lower case) whose contents an upload never reads. */
 const SECRET_DIRECTORIES: readonly (readonly string[])[] = [
   ['.ssh'], ['.gnupg'], ['.aws'], ['.azure'], ['.kube'], ['.docker'], ['.password-store'],
-  ['.config', 'gcloud'], ['.config', 'gh'], ['library', 'keychains'],
+  ['.config', 'gcloud'], ['.config', 'gh'], ['library', 'keychains'], ['secret'], ['secrets'], ['.secrets'],
 ];
 const SECRET_FILE_NAMES = new Set([
   '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.env',
@@ -144,10 +144,16 @@ const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx'];
  * A reason when a resolved local path is a known secret location (for example ~/.ssh, cloud credentials,
  * .env files, private keys), otherwise undefined. Pure: matches path components, touches no filesystem.
  */
-export function secretPathReason(realPath: string, _home: string): string | undefined {
-  // Both separators, so a Windows path reads the same on any platform. Matching is not anchored at the home
-  // folder: a copy of ~/.ssh elsewhere is still key material.
-  const parts = realPath.split(/[\\/]+/).filter(part => part !== '').map(part => part.toLowerCase());
+export function secretPathReason(realPath: string, home: string): string | undefined {
+  // A backslash separates components on Windows but can sit inside a name elsewhere, so both readings are checked
+  // and either one refuses.
+  const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(realPath);
+  return (windows ? undefined : secretReason(realPath.split('/'), home)) ?? secretReason(realPath.split(/[\\/]+/), home);
+}
+
+function secretReason(components: string[], _home: string): string | undefined {
+  // Matching is not anchored at the home folder: a copy of ~/.ssh elsewhere is still key material.
+  const parts = components.filter(part => part !== '').map(part => part.toLowerCase());
   for (const directory of SECRET_DIRECTORIES) {
     for (let start = 0; start + directory.length <= parts.length; start++) {
       if (directory.every((name, offset) => parts[start + offset] === name)) return 'secret_directory';
@@ -158,6 +164,8 @@ export function secretPathReason(realPath: string, _home: string): string | unde
   if (SECRET_FILE_NAMES.has(name)) return 'secret_file';
   if (name.startsWith('.env.') && !ENV_TEMPLATES.has(name)) return 'secret_file';
   if (SECRET_EXTENSIONS.some(extension => name.endsWith(extension))) return 'secret_file';
+  // secrets.yaml, secrets.json and the like, wherever they sit (config/secrets.* is the common place).
+  if (name.startsWith('secrets.')) return 'secret_file';
   if (name.endsWith('.json') && (name.includes('credentials') || name.startsWith('service-account'))) return 'secret_file';
   return undefined;
 }
