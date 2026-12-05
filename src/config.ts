@@ -33,8 +33,14 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 32_768;
  * does not publish and may change -- hence configurable.
  */
 export const BulkSchema = z.strictObject({
-  /** Archive/unarchive POST attempts in any 60-second window. */
+  /** Archive/unarchive POST and delete DELETE attempts in any 60-second window. */
   writesPerMinute: z.number().int().min(1).max(1_000).default(80),
+  /**
+   * Delete DELETE attempts in any 60-minute window, on top of `writesPerMinute`.
+   * Cursor refused deletes past 1,000 in an hour on 2026-12-05 (HTTP 429), so the
+   * default sits 10% under it.
+   */
+  deletesPerHour: z.number().int().min(1).max(1_000).default(900),
   /** Scope-check GET attempts in any 60-second window. */
   readsPerMinute: z.number().int().min(1).max(1_000).default(240),
   /** Agents in progress at once. */

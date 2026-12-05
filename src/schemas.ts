@@ -132,6 +132,18 @@ export const RunSchema = z.looseObject({
 
 export type Run = z.infer<typeof RunSchema>;
 
+/**
+ * A pull request URL for an agent. A launch records one on `repos[].prUrl`; a PR
+ * opened during a run appears only in the run's `git.branches[].prUrl`, so both
+ * are read.
+ */
+export function pullRequestUrl(agent: Agent, run?: Run): string | undefined {
+  return (
+    agent.repos?.find((repo) => repo.prUrl !== undefined)?.prUrl ??
+    run?.git?.branches.find((branch) => branch.prUrl !== undefined)?.prUrl
+  );
+}
+
 export const RunListSchema = z.looseObject({
   items: z.array(RunSchema),
   nextCursor: z.string().optional(),

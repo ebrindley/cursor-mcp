@@ -343,7 +343,8 @@ which this server does not do.
 | `cursor_archive_agent` | `POST /v1/agents/{id}/archive` | yes |
 | `cursor_unarchive_agent` | `POST /v1/agents/{id}/unarchive` | yes |
 | `cursor_delete_agent` | `DELETE /v1/agents/{id}` | yes, needs `deleteEnabled` and `confirm: true` |
-| `cursor_start_bulk_job` | background job: per agent `GET /v1/agents/{id}` then `POST .../archive` or `.../unarchive`, paced by policy `bulk` | yes |
+| `cursor_plan_agent_cleanup` | background build, read by `planId`: `GET /v1/agents` (every page, archived included), `GET /v1/agents/{id}` for each thin archived summary, `GET /v1/agents/{id}/runs/{latestRunId}` for each candidate, and with `checkArtifacts` `GET /v1/agents/{id}/artifacts`; the plan is stored in this process | |
+| `cursor_start_bulk_job` | background job: per agent `GET /v1/agents/{id}` then `POST .../archive`, `POST .../unarchive` or, for delete, the agent, its latest run and the agent again before `DELETE /v1/agents/{id}`; paced by policy `bulk` | yes; `action: "delete"` also needs `deleteEnabled`, a profile that names `cursor_delete_agent`, and `confirm: true` |
 | `cursor_get_bulk_job` | in-process job state; no request | |
 | `cursor_cancel_bulk_job` | in-process job state; no request | yes |
 | `cursor_validate_environment_definition` | local `.cursor/environment.json` or supplied text | |
@@ -644,17 +645,18 @@ return to should be deleted, which is permanent and runs under the
 difficult to navigate: archive them and pass `includeArchived: false` to hide them. Cursor's own default is
 `true`, and this server does not override it.
 
-**Bulk archive and unarchive run as a background job.** Cursor has no bulk endpoint
+**Bulk archive, unarchive and delete run as a background job.** Cursor has no bulk endpoint
 and one tool call cannot cover hundreds of agents within the host's request timeout,
 so `cursor_start_bulk_job` returns a job id at once and the job continues in this
 process. Read it with `cursor_get_bulk_job` (`waitSeconds` up to 40 returns early when
 the job finishes; `state`, `offset` and `limit` page the items). One job runs per server;
 the last five finished jobs stay readable. A job does not survive a restart: re-submit
-the original ids, which is safe because archive and unarchive are idempotent.
+the original ids, which is safe because archive, unarchive and delete are idempotent
+(a delete already applied reads `ALREADY_GONE`).
 
 - **Pacing.** Every HTTP attempt, retries included, counts against the policy `bulk`
   budgets: `readsPerMinute` (default 240) and `writesPerMinute` (default 80) in any
-  60-second window, `maxInFlight` agents at once (default 4). The defaults sit about 20%
+  60-second window (a delete's DELETE counts as a write; see Delete pacing), `maxInFlight` agents at once (default 4). The defaults sit about 20%
   under the limits measured in [cursor-capabilities.md](cursor-capabilities.md#rate-limits).
   Other processes using the same key are not metered.
 - **Scope.** Each POST attempt, retries included, follows a fresh `GET /v1/agents/{id}`
@@ -664,13 +666,79 @@ the original ids, which is safe because archive and unarchive are idempotent.
   with jitter, `backoffBaseMs`..`backoffMaxMs`) and pauses that endpoint for the whole job.
   After `maxRateLimitRetries` the agent is `failed` with `RATE_LIMITED`. Usage exhaustion
   stops the job; unsent agents are `notSubmitted` with `USAGE_EXHAUSTED`.
-- **Outcomes.** `done`, `denied`, `unresolved`, `failed`, `uncertain`, `notSubmitted`, plus
+- **Outcomes.** `done`, `denied`, `unresolved`, `failed`, `uncertain`, `notSubmitted`, `skipped` (delete only), plus
   `pending`, `inFlight` and `retrying` while running. `uncertain` (`OUTCOME_UNKNOWN`,
   `SERVER_ERROR`, `IDENTITY_MISMATCH`, `CONTRACT_ERROR`) means the POST was sent and its
   answer was lost or unusable; Cursor may have applied it, and the job never re-sends it.
 - **Cancel and limits.** `cursor_cancel_bulk_job` stops new work; requests already sent
   finish and completed changes are not reverted. `jobTimeoutMinutes` (default 60) stops a
   job the same way. Shutdown cuts off in-flight requests, which then read `uncertain`.
+- **Delete.** `action: "delete"` runs the same job with `DELETE /v1/agents/{id}` as the
+  write. It is checked when called, not when registered, so the start tool registers as
+  it always did and an archive-only profile is unchanged. The tool carries
+  `destructiveHint: true` only when `deleteEnabled` is true and the profile names
+  `cursor_delete_agent`; otherwise it keeps the plain annotation. The call is refused
+  unless `confirm` is `true`, policy `deleteEnabled` is `true` and the active profile
+  permits `cursor_delete_agent`. Give `agentIds` (up to `maxAgents`) or the `planId` of a
+  ready plan (as many agents as the plan holds); exactly one. A plan that is still
+  building, failed or expired is refused.
+- **Checks before a delete.** Per agent the job reads the agent, then its latest run, then
+  the agent again, and sends the DELETE at once. The archive and scope verdict is the last
+  read's. If `latestRunId` changed between the two agent reads the agent is working again
+  and the checks restart (after two restarts it is `RUN_ACTIVE`). An agent without a
+  latest run needs one read. Outcomes: `skipped` with `NOT_ARCHIVED` when `requireArchived`
+  (default `true`) and the agent is not `ARCHIVED`; `skipped` with `RUN_ACTIVE` when the
+  latest run is not finished (a run that no longer exists does not block); `skipped` with
+  `HAS_PR` when the job came from a plan built without `includeWithPr` and the agent now
+  has a pull request in `repos[].prUrl` or the run's `git.branches[].prUrl`. A 404 on any
+  agent read or the DELETE is `done` with `ALREADY_GONE`, so re-submitting a job that
+  partly ran is safe. An `agentIds` job applies no pull-request rule. Scope checks,
+  `uncertain` and the other outcomes are as for archive. A deletion is permanent and does
+  not touch the agent's GitHub branches or pull requests.
+- **Delete pacing.** Cursor refuses deletes past 1,000 an hour per account with HTTP 429
+  (`rate_limit_exceeded`, observed 2026-12-05). `deletesPerHour` (default 900, maximum
+  1,000) caps DELETE attempts in any 60-minute window, retries included, on top of
+  `writesPerMinute`. When the hour is full the job waits before the next read, so the read
+  it acts on is fresh. A `Retry-After` is honoured in full. A delete job's lifetime is
+  `jobTimeoutMinutes` plus the sum of `ceil(3n / readsPerMinute)` minutes,
+  `ceil(n / writesPerMinute)` minutes and `ceil(n / deletesPerHour)` hours (summed, because
+  an agent waits for a read slot and then a write slot and few workers cannot overlap
+  those waits), so 1,500 agents at the defaults get 60 + 19 + 19 + 120 minutes and finish
+  instead of stopping with `JOB_TIMEOUT`. The deadline is a chain of timers, so a lifetime of weeks (a low
+  `deletesPerHour` on a large job) is honoured rather than firing at once. Archive and
+  unarchive jobs keep `jobTimeoutMinutes`. Other processes using the same key share
+  Cursor's limit and are not metered here.
+- **Cleanup plan.** `cursor_plan_agent_cleanup` previews a delete without changing
+  anything, and building one is a background operation because a large account takes
+  thousands of reads. Without `planId` the call starts a build and returns at once with
+  `state: "building"` (`waitSeconds`, up to 40, waits for it first); with `planId` it
+  returns that build's state. One build runs per server; the last three plans are kept.
+  The response always carries `planId`, `state` (`building`, `ready` or `failed`),
+  `reason` (failed only), `createdAt`, `expiresAt` (ready only: 60 minutes after the build
+  finished), `options` (`olderThanDays`, `includeWithPr`, `checkArtifacts`) and `progress`
+  (`phase`, `agents` listed, and `done`/`total` reads in the current phase). Only a ready
+  plan adds `total`, `counts` (`delete`, `keep`), `keepReasons`, `withheld`, `artifacts`
+  (with `checkArtifacts`: `withArtifacts`, `none`, `unavailable`), `items` (`decision`,
+  `offset`, `limit` default 50 with 0 for counts only), `matching` and `nextOffset`, shrunk
+  to fit `maxResponseBytes`. A build is `failed`, with a reason and no counts or rows, on a
+  listing that repeats a continuation cursor, an upstream error, shutdown, or a deadline
+  (ten minutes to list, then five plus twice the expected reads at `readsPerMinute`);
+  a failed build is never usable. Its `reason` names the phase and the HTTP status or
+  code only, never an agent id or path (the server log keeps the detail). When one read
+  fails the build stops its other reads and finishes failing only after they settle, so
+  a replacement build never overlaps them. Every archived agent older than `olderThanDays`
+  (default 1) that the profile allows and that has no pull request in `repos[].prUrl` has
+  its latest run read; the first matching reason keeps an agent: `NOT_ARCHIVED` (status
+  not `ARCHIVED`), `OUT_OF_PROFILE` (the profile does not cover it, or its record does not
+  say), `RECENT` (created less than `olderThanDays` ago, or an unreadable date),
+  `ACTIVE_RUN` (the latest run is not finished) and `HAS_PR` (a pull request in
+  `repos[].prUrl` or, since a PR opened during a run appears only there, the run's
+  `git.branches[].prUrl`; skipped with `includeWithPr`). A list entry without `repos`, or a
+  candidate whose entry lacks `latestRunId`, is read in full first; an agent counts as
+  having no run only when its full record has none. A row is listed only
+  for an agent the profile allows; others are counted in `keepReasons` and `withheld` and
+  never listed. `checkArtifacts` adds one artifact read per delete candidate. A plan is a
+  preview: the job checks again with fresh reads.
 - **Choosing ids.** List with `includeArchived: false`. When `cursor_list_agents` reports
   agents it could not check, re-list with `limit` of 20 or less: unchecked rows are counted
   but their ids are not returned. Finish paging before archiving; unarchive moved an agent
@@ -947,6 +1015,22 @@ semantics bumps the minor version; a behavior fix with no contract change bumps 
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
+
+### Changes in 0.23.0
+
+Bulk jobs can delete. Cursor has no bulk delete endpoint and refuses more than about
+1,000 deletes an hour per account, so deletion is a paced background job like archiving.
+
+- `cursor_plan_agent_cleanup` is new (a read; `read:*` grants it). It builds a preview of
+  which agents a delete would remove in the background and is read by `planId`.
+- `cursor_start_bulk_job` accepts `action: "delete"` with `agentIds` or `planId`, `confirm`
+  and `requireArchived`. Its registration is unchanged; a delete is refused at call time
+  unless `deleteEnabled` is true and the profile permits `cursor_delete_agent`. New item
+  state `skipped` (codes `NOT_ARCHIVED`, `RUN_ACTIVE`, `HAS_PR`) and done code
+  `ALREADY_GONE`; the tool is annotated destructive only where a delete could run;
+  `cursor_get_bulk_job` takes `state: "skipped"`.
+- Policy `bulk.deletesPerHour` (default 900, maximum 1,000) paces deletes. Archive and
+  unarchive jobs behave as before, and a policy without the setting loads unchanged.
 
 ### Changes in 0.22.0
 

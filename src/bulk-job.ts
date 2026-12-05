@@ -1,5 +1,5 @@
 /**
- * Bulk archive/unarchive as a paced background job.
+ * Bulk archive/unarchive/delete as a paced background job.
  *
  * Cursor has no bulk endpoint: every agent is one scope GET plus one POST. A
  * tool call must return within the host's request timeout, so a job outlives
@@ -21,6 +21,13 @@
  * Cursor may have applied it. Archive and unarchive are idempotent, so
  * re-sending is harmless, but the job does not do it on its own.
  *
+ * Delete is the same job with two differences. The agent is read again just
+ * before the DELETE and skipped unless it is still archived (`requireArchived`)
+ * and its latest run is finished; a 404 anywhere means it is already gone. And
+ * deletes also draw on an hourly budget, because Cursor allows about 1,000
+ * deletes per hour per account. A DELETE whose response was lost is `uncertain`;
+ * re-submitting the id reports `ALREADY_GONE` if it did apply.
+ *
  * A job lives in this process. Shutdown aborts in-flight requests and the
  * record is gone; recovery is re-submitting the original ids.
  */
@@ -38,9 +45,17 @@ import {
   CursorContractError,
   CursorTransportError,
 } from "./errors.js";
-import { AgentSchema, IdResponseSchema } from "./schemas.js";
+import {
+  type Agent,
+  AgentSchema,
+  IdResponseSchema,
+  isTerminal,
+  pullRequestUrl,
+  type Run,
+  RunSchema,
+} from "./schemas.js";
 
-export type BulkAction = "archive" | "unarchive";
+export type BulkAction = "archive" | "unarchive" | "delete";
 
 export type ItemState =
   | "pending"
@@ -51,7 +66,8 @@ export type ItemState =
   | "unresolved"
   | "failed"
   | "uncertain"
-  | "notSubmitted";
+  | "notSubmitted"
+  | "skipped";
 
 export type JobState = "running" | "cancelling" | "completed" | "cancelled" | "stopped";
 export type StopReason = "usage-exhausted" | "timeout" | "shutdown";
@@ -92,14 +108,19 @@ export const realClock: Clock = {
 };
 
 const WINDOW_MS = 60_000;
+const HOUR_MS = 3_600_000;
+/** Agent, latest run, agent again. */
+const READS_PER_DELETE = 3;
 /** A scope verdict older than this is re-read before the POST it authorizes. */
 const FRESHNESS_MS = 15_000;
+/** Times a delete re-checks an agent whose latest run keeps changing before calling it active. */
+const MAX_RUN_CHANGES = 2;
 /** Finished jobs kept for status reads. The running job is never evicted. */
 const MAX_RETAINED = 5;
 
 /**
- * At most `limit` attempts in any 60-second window, plus a shared cooldown a
- * 429 sets. A slot is taken synchronously when granted, so concurrent callers
+ * At most `limit` attempts in any `windowMs` window (60 seconds unless stated),
+ * plus a shared cooldown a 429 sets. A slot is taken synchronously when granted, so concurrent callers
  * cannot both see the last one.
  */
 export class RateWindow {
@@ -110,6 +131,7 @@ export class RateWindow {
   constructor(
     readonly limit: number,
     readonly clock: Clock,
+    readonly windowMs = WINDOW_MS,
   ) {}
 
   get blockedUntil(): number {
@@ -121,22 +143,33 @@ export class RateWindow {
   }
 
   /** An expired scope verdict leaves the newly available slot uncharged. */
-  async acquire(signal: AbortSignal, validUntil = Infinity): Promise<boolean> {
+  acquire(signal: AbortSignal, validUntil = Infinity): Promise<boolean> {
+    return this.#slot(signal, validUntil, true);
+  }
+
+  /** Wait until a slot is free without taking it, so a long wait precedes a read, not follows it. */
+  untilAvailable(signal: AbortSignal): Promise<boolean> {
+    return this.#slot(signal, Infinity, false);
+  }
+
+  async #slot(signal: AbortSignal, validUntil: number, charge: boolean): Promise<boolean> {
     for (;;) {
       if (signal.aborted) return false;
       const now = this.clock.now();
-      while (this.#stamps.length > 0 && this.#stamps[0]! <= now - WINDOW_MS) {
+      while (this.#stamps.length > 0 && this.#stamps[0]! <= now - this.windowMs) {
         this.#stamps.shift();
       }
       let waitMs: number;
       if (now < this.#blockedUntil) {
         waitMs = this.#blockedUntil - now;
       } else if (this.#stamps.length >= this.limit) {
-        waitMs = this.#stamps[0]! + WINDOW_MS - now;
+        waitMs = this.#stamps[0]! + this.windowMs - now;
       } else {
         if (now > validUntil) return false;
-        this.#stamps.push(now);
-        this.attempts += 1;
+        if (charge) {
+          this.#stamps.push(now);
+          this.attempts += 1;
+        }
         return true;
       }
       if (!(await this.clock.sleep(waitMs, signal))) return false;
@@ -181,7 +214,13 @@ export interface JobSnapshot {
   finishedAt?: string;
   elapsedMs: number;
   attempts: { reads: number; writes: number; rateLimited: number };
-  limits: { readsPerMinute: number; writesPerMinute: number; maxInFlight: number };
+  limits: {
+    readsPerMinute: number;
+    writesPerMinute: number;
+    maxInFlight: number;
+    /** Delete jobs only. */
+    deletesPerHour?: number;
+  };
   cooldownUntil?: { reads?: string; writes?: string };
 }
 
@@ -214,7 +253,12 @@ export class BulkJob {
       settings: BulkSettings;
       reads: RateWindow;
       writes: RateWindow;
+      deletes: RateWindow;
       clock: Clock;
+      /** Delete only: skip an agent that is no longer archived. */
+      requireArchived: boolean;
+      /** Delete only, from a plan that kept agents with a pull request: skip one that has gained one. */
+      excludePullRequests: boolean;
     },
   ) {
     this.items = agentIds.map((agentId) => ({ agentId, state: "pending", attempts: 0 }));
@@ -229,13 +273,35 @@ export class BulkJob {
     return this.finishedAt !== undefined;
   }
 
+  /**
+   * The job timeout, plus for deletes the time its budgets can take one after the
+   * other: reads per minute, writes per minute and deletes per hour (rounded up to
+   * whole hours, since the window slides). They are added, not maximized, because
+   * an agent waits for a read slot and then for a write slot, and with few workers
+   * those waits do not overlap. Over-sizing is harmless; a timeout shorter than the
+   * pace strands the tail of a job that is running as configured. `maxInFlight` is
+   * not a rate, and request latency is not a setting, so neither enters; the job
+   * timeout covers them.
+   */
+  get lifetimeMs(): number {
+    const { settings } = this.deps;
+    const n = this.items.length;
+    const pace = this.action === "delete"
+      ? Math.ceil((n * READS_PER_DELETE) / settings.readsPerMinute) * WINDOW_MS +
+        Math.ceil(n / settings.writesPerMinute) * WINDOW_MS +
+        Math.ceil(n / settings.deletesPerHour) * HOUR_MS
+      : 0;
+    return settings.jobTimeoutMinutes * 60_000 + pace;
+  }
+
   /** Start the workers. Not awaited by the caller: the job outlives the request. */
   run(): void {
     const { settings, clock } = this.deps;
-    const lifetime = createWaitScope({ timeoutMs: settings.jobTimeoutMinutes * 60_000, signal: this.#admission.signal, clock: { now: () => clock.now(), wallNow: () => clock.wallNow?.() ?? clock.now() } });
-    void waitFor(lifetime, () => clock.sleep(settings.jobTimeoutMinutes * 60_000, lifetime.signal)).then(result => {
-      if (!this.finished && ((result.kind === "completed" && result.value) || (result.kind === "stopped" && result.reason === "deadline"))) this.#stop("timeout");
-    }).finally(() => lifetime.dispose());
+    // `clock.sleep` chains timers, so a lifetime past Node's single-timer limit
+    // (about 24.8 days, reachable at a few deletes an hour) does not fire at once.
+    void clock.sleep(this.lifetimeMs, this.#admission.signal).then((elapsed) => {
+      if (elapsed && !this.finished) this.#stop("timeout");
+    });
     let next = 0;
     const worker = async () => {
       while (next < this.items.length) {
@@ -276,6 +342,7 @@ export class BulkJob {
       failed: 0,
       uncertain: 0,
       notSubmitted: 0,
+      skipped: 0,
     } satisfies Record<ItemState, number>;
     for (const item of this.items) counts[item.state] += 1;
     const now = clock.now();
@@ -304,6 +371,7 @@ export class BulkJob {
         readsPerMinute: settings.readsPerMinute,
         writesPerMinute: settings.writesPerMinute,
         maxInFlight: settings.maxInFlight,
+        ...(this.action === "delete" ? { deletesPerHour: settings.deletesPerHour } : {}),
       },
       ...(Object.keys(cooldown).length === 0 ? {} : { cooldownUntil: cooldown }),
     };
@@ -361,8 +429,98 @@ export class BulkJob {
     return capped / 2 + Math.random() * (capped / 2);
   }
 
+  /**
+   * Read an agent for the paced loop. Settles the item and returns undefined when
+   * it cannot go on: stopped, an identity mismatch, or a scope verdict against it.
+   * API errors propagate to the caller's retry handling.
+   */
+  async #readAgent(item: BulkItem): Promise<Agent | undefined> {
+    const { client, scope, reads } = this.deps;
+    if (!(await reads.acquire(this.#admission.signal))) {
+      this.#notSubmitted(item);
+      return undefined;
+    }
+    item.state = "inFlight";
+    delete item.nextAttemptAt;
+    item.attempts += 1;
+    this.#readAttempts += 1;
+    const agent = await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
+      signal: this.#shutdown.signal,
+      retry: false,
+    });
+    if (agent.id !== item.agentId) {
+      this.#settle(item, "failed", "IDENTITY_MISMATCH");
+      return undefined;
+    }
+    const verdict = scope.classify(agent);
+    if (verdict === "denied") this.#settle(item, "denied", "POLICY_DENIED");
+    else if (verdict === "unresolved") this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
+    else if (this.deps.requireArchived && agent.status.toUpperCase() !== "ARCHIVED") {
+      this.#settle(item, "skipped", "NOT_ARCHIVED");
+    } else return agent;
+    return undefined;
+  }
+
+  /**
+   * Everything a delete checks, in the order that keeps the last read last: the
+   * agent (to learn its latest run), that run, then the agent again. The archive
+   * and scope verdict the DELETE acts on is the final read's, and if the latest
+   * run changed in between the agent is working again and the checks start over.
+   * `status` is not execution state and the agent record has no active-run field,
+   * so the run is the only signal that a VM is still working.
+   *
+   * Returns when the final read finished, for the freshness bound on the DELETE.
+   */
+  async #verifyForDelete(item: BulkItem): Promise<number | undefined> {
+    const { client, reads, clock, excludePullRequests } = this.deps;
+    for (let changes = 0; ; changes += 1) {
+      const first = await this.#readAgent(item);
+      if (first === undefined) return undefined;
+      const runId = first.latestRunId;
+      let run: Run | undefined;
+      let last = first;
+      if (runId !== undefined) {
+        if (!(await reads.acquire(this.#admission.signal))) {
+          this.#notSubmitted(item);
+          return undefined;
+        }
+        item.attempts += 1;
+        this.#readAttempts += 1;
+        run = await client.get(
+          `/v1/agents/${seg(item.agentId)}/runs/${seg(runId)}`,
+          RunSchema,
+          { signal: this.#shutdown.signal, retry: false },
+        ).catch((error: unknown) => {
+          // A run that is gone cannot be active.
+          if (error instanceof CursorApiError && error.status === 404) return undefined;
+          throw error;
+        });
+        if (run !== undefined && !isTerminal(run.status)) {
+          this.#settle(item, "skipped", "RUN_ACTIVE");
+          return undefined;
+        }
+        const second = await this.#readAgent(item);
+        if (second === undefined) return undefined;
+        if (second.latestRunId !== runId) {
+          if (changes >= MAX_RUN_CHANGES) {
+            this.#settle(item, "skipped", "RUN_ACTIVE");
+            return undefined;
+          }
+          continue;
+        }
+        last = second;
+      }
+      if (excludePullRequests && pullRequestUrl(last, run) !== undefined) {
+        this.#settle(item, "skipped", "HAS_PR");
+        return undefined;
+      }
+      return clock.now();
+    }
+  }
+
   async #process(item: BulkItem): Promise<void> {
-    const { client, scope, settings, reads, writes, clock } = this.deps;
+    const { client, scope, settings, reads, writes, deletes, clock } = this.deps;
+    const deleting = this.action === "delete";
     const admission = this.#admission.signal;
     const shutdown = this.#shutdown.signal;
     let rateLimited = 0;
@@ -384,6 +542,11 @@ export class BulkJob {
 
     for (;;) {
       if (admission.aborted) return this.#notSubmitted(item);
+      // An exhausted hourly budget can take most of an hour to free a slot. Wait
+      // for it here, not between the read and the DELETE it would make stale.
+      if (deleting && !(await deletes.untilAvailable(admission) && await writes.untilAvailable(admission))) {
+        return this.#notSubmitted(item);
+      }
       // Reading scope while writes are cooling down would only produce a verdict
       // that is stale by the time a write slot opens.
       const writeCooldown = writes.blockedUntil - clock.now();
@@ -392,30 +555,41 @@ export class BulkJob {
       }
 
       // Fresh scope read. A GET mutates nothing, so any failure before the POST
-      // leaves the agent as it was.
-      if (!(await reads.acquire(admission))) return this.#notSubmitted(item);
-      item.state = "inFlight";
-      delete item.nextAttemptAt;
-      item.attempts += 1;
-      this.#readAttempts += 1;
+      // leaves the agent as it was. A delete reads for itself in `#verifyForDelete`.
       let readAt = 0;
+      if (!deleting) {
+        if (!(await reads.acquire(admission))) return this.#notSubmitted(item);
+        item.state = "inFlight";
+        delete item.nextAttemptAt;
+        item.attempts += 1;
+        this.#readAttempts += 1;
+      }
       try {
-        const agent = await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
-          signal: shutdown,
-          retry: false,
-        });
-        readAt = clock.now();
-        if (agent.id !== item.agentId) {
-          return this.#settle(item, "failed", "IDENTITY_MISMATCH");
-        }
-        const verdict = scope.classify(agent);
-        if (verdict === "denied") return this.#settle(item, "denied", "POLICY_DENIED");
-        if (verdict === "unresolved") {
-          return this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
+        if (deleting) {
+          const verified = await this.#verifyForDelete(item);
+          if (verified === undefined) return;
+          readAt = verified;
+        } else {
+          const agent = await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
+            signal: shutdown,
+            retry: false,
+          });
+          readAt = clock.now();
+          if (agent.id !== item.agentId) {
+            return this.#settle(item, "failed", "IDENTITY_MISMATCH");
+          }
+          const verdict = scope.classify(agent);
+          if (verdict === "denied") return this.#settle(item, "denied", "POLICY_DENIED");
+          if (verdict === "unresolved") {
+            return this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
+          }
         }
       } catch (error) {
         if (shutdown.aborted) return this.#notSubmitted(item);
         const failure = classify(error);
+        if (deleting && failure.kind === "final" && failure.httpStatus === 404) {
+          return this.#settle(item, "done", "ALREADY_GONE");
+        }
         if (failure.kind === "usage") {
           this.#stop("usage-exhausted");
           return this.#notSubmitted(item);
@@ -442,16 +616,22 @@ export class BulkJob {
         if (admission.aborted) return this.#notSubmitted(item);
         continue; // Refresh scope before claiming a write slot.
       }
+      if (deleting && !(await deletes.acquire(admission, readAt + FRESHNESS_MS))) {
+        if (admission.aborted) return this.#notSubmitted(item);
+        continue;
+      }
 
       item.state = "inFlight";
       item.attempts += 1;
       this.#writeAttempts += 1;
       try {
-        const response = await client.post(
-          `/v1/agents/${seg(item.agentId)}/${this.action}`,
-          IdResponseSchema,
-          { signal: shutdown },
-        );
+        const response = deleting
+          ? await client.delete(`/v1/agents/${seg(item.agentId)}`, IdResponseSchema, { signal: shutdown })
+          : await client.post(
+            `/v1/agents/${seg(item.agentId)}/${this.action}`,
+            IdResponseSchema,
+            { signal: shutdown },
+          );
         if (response.id !== item.agentId) {
           return this.#settle(item, "uncertain", "IDENTITY_MISMATCH");
         }
@@ -466,6 +646,9 @@ export class BulkJob {
           // Refused, so re-sent; the loop re-reads scope before the retry.
           if (onRateLimit(writes, failure.waitMs)) continue;
           return;
+        }
+        if (deleting && failure.kind === "final" && failure.httpStatus === 404) {
+          return this.#settle(item, "done", "ALREADY_GONE");
         }
         if (failure.kind === "final" && failure.httpStatus !== undefined) {
           return this.#settle(item, "failed", failure.code, failure.httpStatus);
@@ -489,6 +672,7 @@ export class BulkJobs {
   readonly #jobs = new Map<string, BulkJob>();
   readonly #reads: RateWindow;
   readonly #writes: RateWindow;
+  readonly #deletes: RateWindow;
   #active: BulkJob | undefined;
 
   constructor(
@@ -499,13 +683,18 @@ export class BulkJobs {
   ) {
     this.#reads = new RateWindow(settings.readsPerMinute, clock);
     this.#writes = new RateWindow(settings.writesPerMinute, clock);
+    this.#deletes = new RateWindow(settings.deletesPerHour, clock, HOUR_MS);
   }
 
   get active(): BulkJob | undefined {
     return this.#active?.finished === false ? this.#active : undefined;
   }
 
-  start(action: BulkAction, agentIds: readonly string[]): BulkJob {
+  start(
+    action: BulkAction,
+    agentIds: readonly string[],
+    options: { requireArchived?: boolean; excludePullRequests?: boolean } = {},
+  ): BulkJob {
     const running = this.active;
     if (running !== undefined) {
       throw new Error(
@@ -519,7 +708,10 @@ export class BulkJobs {
       settings: this.settings,
       reads: this.#reads,
       writes: this.#writes,
+      deletes: this.#deletes,
       clock: this.clock,
+      requireArchived: options.requireArchived ?? true,
+      excludePullRequests: options.excludePullRequests ?? false,
     });
     this.#evict();
     this.#jobs.set(job.jobId, job);

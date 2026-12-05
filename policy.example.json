@@ -5,6 +5,7 @@
   "maxResponseBytes": 32768,
   "bulk": {
     "writesPerMinute": 80,
+    "deletesPerHour": 900,
     "readsPerMinute": 240,
     "maxInFlight": 4
   },
