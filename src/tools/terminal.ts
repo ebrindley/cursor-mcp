@@ -8,7 +8,7 @@ import { createWaitScope, within, WaitStoppedError } from '../wait.js';
 import { CursorTerminalConnector } from '../terminal-gateway.js';
 import { TerminalSessions } from '../terminal-sessions.js';
 import { TerminalService } from '../terminal.js';
-import { getFile, MAX_TRANSFER_BYTES, MAX_TRANSFER_MS, putFile } from '../terminal-transfer.js';
+import { fitTransferResult, getFile, MAX_TRANSFER_BYTES, MAX_TRANSFER_MS, putFile } from '../terminal-transfer.js';
 import { defineTool } from './register.js';
 import { fitTerminalPage, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS, terminalCost, terminalText } from '../terminal-output.js';
 import { ok } from './result.js';
@@ -98,7 +98,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
           : getFile(env, { exportRoot: resolveExportRoot(policy), remotePath: String(args.remotePath),
             ...(typeof args.localName === 'string' ? { localName: args.localName } : {}) });
       });
-      return render({ ...result, agentId: admitted.agentId });
+      return render(fitTransferResult({ ...result, agentId: admitted.agentId }, policy.maxResponseBytes));
     } finally { budget.dispose(); }
   };
   const invokeBounded = async (operation: string, args: Record<string, unknown>) => {

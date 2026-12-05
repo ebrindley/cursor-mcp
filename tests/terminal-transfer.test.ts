@@ -9,9 +9,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { PolicySchema } from '../src/config.js';
 import { MAX_COMMAND_BYTES, TerminalService } from '../src/terminal.js';
-import { machineFingerprint } from '../src/terminal-output.js';
+import { machineFingerprint, terminalCost } from '../src/terminal-output.js';
 import { TerminalFailure, type TerminalConnector, type TerminalPeer } from '../src/terminal-gateway.js';
-import { DOWNLOAD_CHUNK_BYTES, getFile, MAX_TRANSFER_BYTES, putFile, UPLOAD_CHUNK_BYTES, writeLocalFile, type TransferEnv } from '../src/terminal-transfer.js';
+import { DOWNLOAD_CHUNK_BYTES, fitTransferResult, getFile, MAX_TRANSFER_BYTES, putFile, UPLOAD_CHUNK_BYTES, writeLocalFile, type TransferEnv } from '../src/terminal-transfer.js';
 import { registerTerminalTools } from '../src/tools/terminal.js';
 import { createWaitScope } from '../src/wait.js';
 
@@ -397,6 +397,50 @@ test('a transfer whose spawn receipt was lost on a VM with a live shell is relea
   expect(await execute('c')).toMatchObject({ status: 'command' });
   // A reset with nothing to release says nothing about transfers.
   expect(await f.service.handle({ operation: 'reset', sessionId: f.service.sessionId })).not.toHaveProperty('transferReleased');
+});
+
+test('a long destination path never pushes the recovery fields out of a small response budget', { timeout: 60000 }, async () => {
+  const f = vm(), input = localFile('data.bin', randomBytes(300));
+  const nested = join(f.root, 'dst', 'a'.repeat(200), 'b'.repeat(200), 'c'.repeat(200), 'd'.repeat(200));
+  mkdirSync(nested, { recursive: true });
+  const remotePath = join(nested, 'data.bin');
+  expect(remotePath.length).toBeGreaterThan(700);
+  expect(remotePath.length).toBeLessThanOrEqual(1024);
+  f.hooks.lose = command => command.includes('XFER mv done');
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, maxResponseBytes: 1024, terminal: { agentId: 'bc-test', executeEnabled: true, inputRoot: input },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    // Status lists PTYs too, so the machine is replaced only once the lost rename's own cleanup lists them.
+    f.hooks.afterInventory = () => f.switchMachineNow();
+    const put = await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath } });
+    const text = (put.content as Array<{ text: string }>)[0]!.text;
+    for (const shown of [put.structuredContent as Record<string, unknown>, JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as Record<string, unknown>]) {
+      expect(shown).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });
+      // The caller knows the destination, so the echo and the part path give way; the part's id is enough to rebuild it.
+      expect(shown.remotePath).toBeUndefined();
+      expect(shown.partPath).toBeUndefined();
+      expect(shown).toMatchObject({ remotePathOmitted: true, partPathOmitted: true, partId: expect.stringMatching(/^[0-9a-f]{16}$/) });
+    }
+    expect(readdirSync(nested).some(name => name === `data.bin.cursor-mcp-${(put.structuredContent as { partId: string }).partId}.part`)).toBe(false);
+  } finally { await client.close(); await server.close(); f.service.close(); }
+});
+
+test('a transfer result shortens the echoed path first and keeps the part path when it fits', () => {
+  const part = (path: string) => `${path}.cursor-mcp-0123456789abcdef.part`;
+  const result = (path: string) => ({ status: 'unfinished', operation: 'put_file', remotePath: path, machine: 'm', reason: 'rename_unconfirmed',
+    partPath: part('/x/data.bin'), renameMayHaveRun: true, destinationChecked: true });
+  const small = fitTransferResult(result('/x/data.bin'), 1024);
+  expect(small).toEqual(result('/x/data.bin'));
+  const long = '/' + 'p'.repeat(900);
+  const fit = fitTransferResult(result(long), 1024);
+  expect(terminalCost(fit)).toBeLessThanOrEqual(1024);
+  expect(fit).toMatchObject({ remotePathTruncated: true, partPath: part('/x/data.bin'), renameMayHaveRun: true, destinationChecked: true });
+  expect(String(fit.remotePath).startsWith('/ppp')).toBe(true);
+  expect(fit.remotePath).not.toBe(long);
 });
 
 test('a pinned step waits for the machine verdict only as long as the transfer has left', { timeout: 20000 }, async () => {

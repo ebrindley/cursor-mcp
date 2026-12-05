@@ -14,6 +14,7 @@ import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { EXPORT_ID, publish, writeFully } from './export-store.js';
 import { PolicyError } from './errors.js';
+import { terminalCost } from './terminal-output.js';
 import { MAX_COMMAND_BYTES, type PinnedRun } from './terminal.js';
 import { readTrustedFile } from './trusted-folder.js';
 import type { WaitScope } from './wait.js';
@@ -356,4 +357,31 @@ export async function writeLocalFile(final: string, bytes: Buffer, guard: LocalG
     await discard();
     return error instanceof PolicyError ? 'local_file_exists' : 'local_write_failed';
   }
+}
+
+/**
+ * Make a transfer result fit the response budget without losing what recovery needs. The echoed destination path is
+ * the only long field the caller already knows, so it is shortened first and then dropped; `partPath` follows only when
+ * it alone cannot fit, leaving `partId` (the staging name is `<destination>.cursor-mcp-<partId>.part`).
+ */
+export function fitTransferResult(result: Record<string, unknown>, maxBytes: number): Record<string, unknown> {
+  if (terminalCost(result) <= maxBytes) return result;
+  let fit = result;
+  if (typeof result.remotePath === 'string') {
+    const points = [...result.remotePath];
+    const shortened = (kept: number) => ({ ...result, remotePath: `${points.slice(0, kept).join('')}...`, remotePathTruncated: true });
+    let low = 0, high = points.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (terminalCost(shortened(mid)) <= maxBytes) low = mid; else high = mid - 1;
+    }
+    const { remotePath: _echo, ...without } = result;
+    fit = low > 0 && terminalCost(shortened(low)) <= maxBytes ? shortened(low) : { ...without, remotePathOmitted: true };
+  }
+  if (terminalCost(fit) > maxBytes && typeof fit.partPath === 'string') {
+    const { partPath, ...rest } = fit;
+    const id = /\.cursor-mcp-([0-9a-f]{16})\.part$/.exec(partPath)?.[1];
+    fit = { ...rest, partPathOmitted: true, ...(id ? { partId: id } : {}) };
+  }
+  return fit;
 }
