@@ -892,6 +892,42 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.20.0
+
+New tools `cursor_terminal_put_file` and `cursor_terminal_get_file` copy one file of up
+to about 1 MiB between this host and an agent's VM over the terminal bridge. Upload
+reads only from the new `terminal.inputRoot` folder, stages a `.part` file, checks its
+sha256 and renames it into place, and replaces an existing file only with
+`overwrite: true`. Download writes into the export root. Like execute, both need `executeEnabled` and
+the destructive grant (`deleteEnabled`). Both stay on the VM they started on, and
+report `machine_changed` if it is replaced. The final rename needs GNU `mv` on the VM.
+
+`cursor_terminal_execute` and `cursor_terminal_read` accept `waitMs` to wait for
+output in one call. Retained output keeps the first 16 KiB and the last 48 KiB, and
+reports any gap with `outputGapStart` and `outputGapLength`. Status and execute report
+an opaque `machineFingerprint`; passing `expectedMachineFingerprint` to execute
+refuses with `machine_mismatch` before anything runs on a different VM. Reattach,
+proxy 5xx and credential refresh are more tolerant, and `cursor_terminal_reset` can
+release a transfer whose start was never confirmed.
+
+`cursor_keep_awake` reports `terminalBefore` as well as `terminal`, no longer forces
+agent mode, and finishes inside one 55 second deadline. With too little time left it
+sends nothing and reports `not_submitted`.
+
+`cursor_get_build_logs` reads the published REST logs endpoint and launches no agent.
+A resume handle from the old delegated read gets a retired outcome. For a
+repository-limited profile, log text is withheld unless every repository is in
+scope and the environment has not changed since the Build started.
+
+`cursor_trigger_build` accepts `kind: "rebuild"`, one non-draft Build of the saved
+configuration that new agents boot from once it succeeds. It needs the
+`activationEnabled` policy gate and `confirmNonDraft: true`. The Cursor CLI write
+path detects the 2026.11 command shapes and reports `CLI_FEATURE_GATED` when the
+installed CLI lacks them.
+
+`npm run smoke:terminal -- --agent <id>` checks the terminal bridge on one existing VM
+with one command and one shell, and starts no agent run. Reconnect existing MCP clients to load the new tool schemas.
+
 ### Changes in 0.19.0
 
 A confirmed `cursor_trigger_build` or eligible `cursor_refresh_environment_toolchain`
