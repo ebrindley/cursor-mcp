@@ -250,7 +250,7 @@ export class BulkJob {
     readonly duplicatesIgnored: number,
     private readonly deps: {
       client: CursorClient;
-      scope: Pick<AgentScope, "classify">;
+      scope: Pick<AgentScope, "classify" | "classifyForDelete">;
       settings: BulkSettings;
       reads: RateWindow;
       writes: RateWindow;
@@ -453,7 +453,7 @@ export class BulkJob {
       this.#settle(item, "failed", "IDENTITY_MISMATCH");
       return undefined;
     }
-    const verdict = scope.classify(agent);
+    const verdict = scope.classifyForDelete(agent);
     if (verdict === "denied") this.#settle(item, "denied", "POLICY_DENIED");
     else if (verdict === "unresolved") this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
     else if (this.deps.requireArchived && agent.status.toUpperCase() !== "ARCHIVED") {
@@ -710,7 +710,7 @@ export class BulkJobs {
 
   constructor(
     private readonly client: CursorClient,
-    private readonly scope: Pick<AgentScope, "classify">,
+    private readonly scope: Pick<AgentScope, "classify" | "classifyForDelete">,
     readonly settings: BulkSettings,
     private readonly clock: Clock = realClock,
   ) {

@@ -122,7 +122,7 @@ export class PlanBuild {
     readonly options: PlanOptions,
     private readonly deps: {
       client: CursorClient;
-      scope: Pick<AgentScope, "classify" | "resolve" | "enforcing">;
+      scope: Pick<AgentScope, "classify" | "classifyForDelete" | "resolve" | "enforcing">;
       settings: BulkSettings;
       clock: Clock;
     },
@@ -293,6 +293,9 @@ export class PlanBuild {
     });
 
     const view = (agent: Agent): Agent => records.get(agent.id) ?? agent;
+    // Only a full record may stand for an agent with no `repos`; a summary may just omit them.
+    const verdictOf = (agent: Agent) =>
+      records.has(agent.id) ? scope.classifyForDelete(agent) : scope.classify(agent);
     const live = (): Agent[] => agents.filter((agent) => !gone.has(agent.id));
     // Everything the checks that need no run settle in favour of deleting.
     const candidatesNow = (): Agent[] => live().filter((listed) => {
@@ -300,7 +303,7 @@ export class PlanBuild {
       return (
         archived(agent) &&
         !recent(agent) &&
-        scope.classify(agent) === "allowed" &&
+        verdictOf(agent) === "allowed" &&
         (this.options.includeWithPr || pullRequestUrl(agent) === undefined)
       );
     });
@@ -341,7 +344,7 @@ export class PlanBuild {
     for (const listed of live()) {
       const agent = view(listed);
       const run = runs.get(agent.id);
-      const verdict = scope.classify(agent);
+      const verdict = verdictOf(agent);
       const prUrl = pullRequestUrl(agent, run);
       let reason: KeepReason | undefined;
       if (!archived(agent)) reason = "NOT_ARCHIVED";

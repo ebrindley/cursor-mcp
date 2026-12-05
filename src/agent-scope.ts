@@ -10,7 +10,7 @@
 import type { CursorClient } from "./client.js";
 import { seg } from "./client.js";
 import type { Profile } from "./config.js";
-import { assertAgentAccess } from "./policy.js";
+import { allowsAnyRepo, allowsNoRepository, assertAgentAccess } from "./policy.js";
 import type { Agent } from "./schemas.js";
 import { AgentSchema } from "./schemas.js";
 
@@ -102,6 +102,37 @@ export class AgentScope {
       return "unresolved";
     }
     return this.permits(agent) ? "allowed" : "denied";
+  }
+
+  /**
+   * The verdict a delete acts on, for an agent's full record.
+   *
+   * Some older archived agents have no `repos` field even in their full record,
+   * so `classify` can never place them and no cleanup could remove them. Missing
+   * metadata fails closed so an agent cannot slip past a profile's repository or
+   * environment limits; a profile that grants every repository and every
+   * environment has no such limit, except that `*` covers GitHub repositories
+   * only, and a run could name another host. So only an agent that never ran, is
+   * archived and has no named environment counts as a no-repository agent there,
+   * and only in a profile that allows those; the no-repository rules (a cloud
+   * environment) then decide. Every other operation, and every narrower profile,
+   * still fails closed.
+   */
+  classifyForDelete(agent: Agent): "allowed" | "denied" | "unresolved" {
+    const profile = this.#profile;
+    if (
+      profile !== undefined &&
+      agent.repos === undefined &&
+      agent.status.toUpperCase() === "ARCHIVED" &&
+      agent.latestRunId === undefined &&
+      !agent.env?.name?.trim() &&
+      allowsAnyRepo(profile.repos) &&
+      profile.environmentAccess === "account" &&
+      allowsNoRepository(profile)
+    ) {
+      return this.permits({ ...agent, repos: [] }) ? "allowed" : "denied";
+    }
+    return this.classify(agent);
   }
 
   /**

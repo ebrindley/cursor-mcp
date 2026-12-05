@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentScope } from "../src/agent-scope.js";
 import { type BulkJob, BulkJobs, realClock } from "../src/bulk-job.js";
 import { CursorClient } from "../src/client.js";
-import { activeProfile, BulkSchema, type BulkSettings, type Policy } from "../src/config.js";
+import { activeProfile, BulkSchema, type BulkSettings, type Policy, type Profile } from "../src/config.js";
 import { registerBulkTools } from "../src/tools/bulk.js";
 
 const REPO = "https://github.com/ExampleOrg/ExampleRepo";
@@ -25,6 +25,12 @@ const policy = (tools: string[], bulk?: Partial<BulkSettings>, deleteEnabled = f
   maxResponseBytes: 32_768,
   profiles: { p: { repos: ["ExampleOrg/ExampleRepo"], tools } },
   ...(bulk === undefined ? {} : { bulk: BulkSchema.parse(bulk) }),
+});
+
+/** A profile that grants every repository and every environment, as the cleanup profile does. */
+const accountWide = (profile: Partial<Profile> = {}): Policy => ({
+  ...policy(["*"], undefined, true),
+  profiles: { p: { repos: ["*"], tools: ["*"], environmentAccess: "account", allowNoRepository: true, ...profile } },
 });
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -90,8 +96,7 @@ function fakeCursor(handlers: {
   return { fetchImpl: fetchImpl as unknown as typeof fetch, calls };
 }
 
-function setup(fake: ReturnType<typeof fakeCursor>, bulk: Partial<BulkSettings> = {}) {
-  const p = policy(["*"], bulk);
+function setup(fake: ReturnType<typeof fakeCursor>, bulk: Partial<BulkSettings> = {}, p: Policy = policy(["*"], bulk)) {
   const client = new CursorClient({
     apiKey: "sk-test",
     baseUrl: "https://api.example.test",
@@ -720,6 +725,15 @@ describe("cursor_plan_agent_cleanup", () => {
     expect(verdicts(withPr)).toMatchObject({ "bc-runpr": "delete", "bc-pr": "delete", "bc-busy": "ACTIVE_RUN" });
   });
 
+  it("plans an archived agent with no repos in its full record for deletion only under an account-wide profile", async () => {
+    const legacy = [agent("bc-legacy", "ARCHIVED", 5, {}, null)];
+    const wide = planned(await plan(await connect(accountWide(), serve([legacy]))));
+    expect(verdicts(wide)).toEqual({ "bc-legacy": "delete" });
+    const narrow = planned(await plan(await connect(policy(["*"]), serve([legacy]))));
+    expect(narrow).toMatchObject({ withheld: 1, items: [] });
+    expect(narrow.keepReasons).toMatchObject({ OUT_OF_PROFILE: 1 });
+  });
+
   it("honours olderThanDays", async () => {
     const client = await connect(policy(["*"]), serve([mixed]));
     const result = planned(await plan(client, { includeWithPr: true, olderThanDays: 0 }));
@@ -965,6 +979,34 @@ describe("the checks before a delete", () => {
     const plain = setup(fake).start("delete", ["bc-repo", "bc-run"]);
     await finish(plain);
     expect(plain.items.every((i) => i.state === "done")).toBe(true);
+  });
+});
+
+describe("an archived agent whose full record has no repos", () => {
+  const legacy = (id: string, extra: Record<string, unknown> = {}) => json(record(id, null, { ...ARCHIVED, ...extra }));
+
+  it.each([
+    ["an account-wide profile", accountWide(), {}, "done", undefined],
+    ["a profile that names its repositories", policy(["*"], undefined, true), {}, "unresolved", "SCOPE_UNRESOLVED"],
+    ["a profile without account environment access", accountWide({ environmentAccess: undefined }), {}, "unresolved", "SCOPE_UNRESOLVED"],
+    ["a profile that refuses no-repository agents", accountWide({ allowNoRepository: false }), {}, "unresolved", "SCOPE_UNRESOLVED"],
+    ["an agent that has run", accountWide(), { latestRunId: "r1" }, "unresolved", "SCOPE_UNRESOLVED"],
+    ["an agent that is not archived", accountWide(), { status: "IDLE" }, "unresolved", "SCOPE_UNRESOLVED"],
+    ["an agent with a named environment", accountWide(), { env: { type: "cloud", name: "ExampleOrg/env" } }, "unresolved", "SCOPE_UNRESOLVED"],
+  ])("is deleted only under %s", async (_label, p, extra, state, code) => {
+    const fake = fakeCursor({ get: (id) => legacy(id, extra) });
+    const job = setup(fake, {}, p).start("delete", ["bc-legacy"]);
+    await finish(job);
+    expect(job.items[0]).toMatchObject({ state, ...(code === undefined ? {} : { code }) });
+    expect(deletes(fake)).toHaveLength(state === "done" ? 1 : 0);
+  });
+
+  it("is still unresolved for an archive job under an account-wide profile", async () => {
+    const fake = fakeCursor({ get: (id) => legacy(id) });
+    const job = setup(fake, {}, accountWide()).start("archive", ["bc-legacy"]);
+    await finish(job);
+    expect(job.items[0]).toMatchObject({ state: "unresolved", code: "SCOPE_UNRESOLVED" });
+    expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
   });
 });
 

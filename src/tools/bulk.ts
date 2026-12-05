@@ -81,7 +81,7 @@ export function registerBulkTools(
   server: McpServer,
   client: CursorClient,
   policy: Policy,
-  scope: Pick<AgentScope, "classify" | "resolve" | "enforcing">,
+  scope: Pick<AgentScope, "classify" | "classifyForDelete" | "resolve" | "enforcing">,
   clock: Clock = realClock,
 ): string[] {
   const profile = activeProfile(policy);

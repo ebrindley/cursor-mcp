@@ -699,6 +699,16 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   original `uncertain` code and status. The DELETE is never re-sent; the read takes a
   read slot, has no client retries, and does not start after cancel or timeout. A
   deletion is permanent and does not touch the agent's GitHub branches or pull requests.
+- **Archived agents with no repository metadata.** Some older archived agents have no
+  `repos` field even in their full record, which leaves them `unresolved` everywhere. A
+  bulk delete, in a plan or a job, treats such an agent as a no-repository agent when its
+  full record is `ARCHIVED` with no `latestRunId` and no named environment, and the profile
+  grants every repository (`repos: ["*"]`), `environmentAccess: "account"` and
+  `allowNoRepository`; a non-cloud environment type is still refused. Such a profile has no
+  limit an agent that never ran could fall outside (`*` covers GitHub only, and a run could
+  name another host). Narrower profiles, agents that ran, unarchived agents, list summaries,
+  `cursor_delete_agent` and every other operation still treat missing metadata as
+  unresolved.
 - **Delete pacing.** Cursor refuses deletes past 1,000 an hour per account with HTTP 429
   (`rate_limit_exceeded`, observed 2026-12-05). `deletesPerHour` (default 900, maximum
   1,000) caps DELETE attempts in any 60-minute window, retries included, on top of
@@ -734,7 +744,8 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   (default 1) that the profile allows and that has no pull request in `repos[].prUrl` has
   its latest run read; the first matching reason keeps an agent: `NOT_ARCHIVED` (status
   not `ARCHIVED`), `OUT_OF_PROFILE` (the profile does not cover it, or its record does not
-  say), `RECENT` (created less than `olderThanDays` ago, or an unreadable date),
+  say; see archived agents with no repository metadata above), `RECENT` (created less
+  than `olderThanDays` ago, or an unreadable date),
   `ACTIVE_RUN` (the latest run is not finished) and `HAS_PR` (a pull request in
   `repos[].prUrl` or, since a PR opened during a run appears only there, the run's
   `git.branches[].prUrl`; skipped with `includeWithPr`). A list entry without `repos`, or a
@@ -1019,6 +1030,15 @@ semantics bumps the minor version; a behavior fix with no contract change bumps 
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
+
+### Changes in 0.26.0
+
+A bulk delete (`cursor_plan_agent_cleanup` and `cursor_start_bulk_job`) under a profile
+that grants every repository and environment (`repos: ["*"]`, `environmentAccess:
+"account"`, `allowNoRepository`) now admits an archived agent whose full record has no
+`repos`, no `latestRunId` and no named environment, as a no-repository agent. Such legacy
+agents were `OUT_OF_PROFILE` in every cleanup plan and `SCOPE_UNRESOLVED` in every delete
+job. `cursor_delete_agent`, other operations and narrower profiles are unchanged.
 
 ### Migration in 0.25.0
 
