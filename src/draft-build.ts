@@ -5,7 +5,7 @@ import { environmentRepositoryVisibility, readEnvironment, type Environment } fr
 import { isTerminalBuild } from "./environment-operations.js";
 import { CursorApiError, CursorResponseTooLargeError, PolicyError } from "./errors.js";
 import { assertEnvironmentIdentity, assertEnvironmentReposAllowed } from "./policy.js";
-import { BuildPageSchema, BuildSchema, publicBuildView } from "./public-build.js";
+import { ActiveBuildSchema, BuildPageSchema, BuildSchema, publicBuildView } from "./public-build.js";
 import { independently, requestScope, withWaitScope } from "./request-context.js";
 import { AgentListSchema, AgentSchema, RunListSchema, RunSchema, isTerminal, type Agent } from "./schemas.js";
 import { sleep } from "./wait.js";
@@ -114,7 +114,7 @@ async function recentBuildIds(client: CursorClient, path: string, environmentId:
   }
 }
 
-async function baseline(client: CursorClient, path: string, environmentId: string, name: string) {
+async function baseline(client: CursorClient, path: string, environmentId: string, name: string, kind = "draft") {
   const ids = await recentBuildIds(client, path, environmentId);
   // These account-wide reads answer only a yes/no question. Upstream detail
   // errors can contain private identifiers of unrelated agents.
@@ -126,7 +126,7 @@ async function baseline(client: CursorClient, path: string, environmentId: strin
       if (!await permitsDraft(client, agent, name)) { clear = false; break; }
     }
   } catch { clear = false; }
-  if (!clear) throw new PolicyError("An active run or an incomplete inventory of visible runs prevents a draft Build. No Build was requested.");
+  if (!clear) throw new PolicyError(`An active run or an incomplete inventory of visible runs prevents a ${kind} Build. No Build was requested.`);
 
   // A long historical list costs one baseline page. The server can find a
   // running Build anywhere in that history without paging through terminal rows.
@@ -143,7 +143,9 @@ async function baseline(client: CursorClient, path: string, environmentId: strin
   return ids;
 }
 
-async function observe(client: CursorClient, profile: Profile | undefined, environment: Environment, buildId: string, call: DraftBuildCall) {
+type MonitorCall = Pick<DraftBuildCall, "monitorAttempts" | "monitorIntervalSeconds" | "previousStatus" | "waitMs">;
+
+async function observe(client: CursorClient, profile: Profile | undefined, environment: Environment, buildId: string, call: MonitorCall, draft = true) {
   const requested = call.waitMs !== 0 && (call.waitMs !== undefined || call.monitorAttempts !== undefined ||
     call.monitorIntervalSeconds !== undefined || call.previousStatus !== undefined);
   if (!requested) {
@@ -171,7 +173,7 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
           build = publicBuildView(row, environment, visible);
           stale = call.previousStatus !== undefined && isTerminalBuild(call.previousStatus) && call.previousStatus !== build.status;
           reason = stale ? "The exact read conflicts with the previous terminal status." : `Exact Build read returned ${build.status}.`;
-          if (stale || build.terminal || !build.isDraft || (build.source !== undefined && build.source !== "API")) break;
+          if (stale || build.terminal || build.isDraft !== draft || (build.source !== undefined && build.source !== "API")) break;
         } catch (error) {
           if (!(error instanceof CursorApiError && error.status === 404)) {
             reason = "Exact Build observation stopped. The trigger receipt remains valid.";
@@ -213,7 +215,7 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
       // dispatched, give this single POST its own bounded HTTP receipt wait.
       receipt = await independently(() => client.post(path, Receipt, { body: { draft: true }, retry: false }));
     } catch (error) {
-      if (error instanceof CursorApiError && [400, 401, 403, 404, 429].includes(error.status)) throw error;
+      if (error instanceof CursorApiError && [400, 401, 403, 404, 429].includes(error.status)) throw namedRefusal(error);
       // A lost or malformed receipt cannot disprove acceptance.
     }
     return { environment, ids, receipt };
@@ -254,4 +256,172 @@ function preflightFailure(error: unknown): never {
   const detail = error instanceof CursorApiError
     ? ` (HTTP ${error.status}${error.code ? ` ${error.code}` : ""})` : "";
   throw new Error(`Draft Build preflight could not complete${detail}. No Build was requested.`);
+}
+
+/* ------------------------------------------------------------ build refusals */
+
+export type BuildRefusalCode =
+  | "TEAM_ADMIN_REQUIRED" | "KEY_NOT_SUPPORTED" | "BUILD_COUNT_LIMIT" | "USAGE_LIMITED" | "RATE_LIMITED"
+  | "ENVIRONMENT_NOT_FOUND" | "VALIDATION_ERROR" | "UNAUTHORIZED" | "FORBIDDEN";
+
+export interface BuildRefusal { code: BuildRefusalCode; httpStatus: number; wireCode?: string; reason: string }
+
+const BUILDS_IN_PROGRESS = /builds?\b[^.]*\b(in[ -]progress|already)\b|\b(in[ -]progress|already)\b[^.]*\bbuilds?\b/i;
+
+// The documented 429 carries one wire code for request rate and for too many
+// Builds in progress, so the message is the only separator. When it does not
+// name Builds the result stays RATE_LIMITED and says the cause is unresolved.
+export function classifyBuildRefusal(error: CursorApiError): BuildRefusal {
+  const base = { httpStatus: error.status, ...(error.code ? { wireCode: error.code } : {}) };
+  const refusal = (code: BuildRefusalCode, reason: string): BuildRefusal => ({ code, ...base, reason });
+  if (error.status === 403 && error.code === "team_admin_required") {
+    return refusal("TEAM_ADMIN_REQUIRED",
+      "The team lets only admins edit environments, so a non-draft Build needs an admin. A draft Build does not.");
+  }
+  if (error.status === 403 && error.code === "key_not_supported") {
+    return refusal("KEY_NOT_SUPPORTED",
+      "An API key limited to certain repositories, or a user token it minted, cannot start Builds on this environment.");
+  }
+  if (error.status === 429) {
+    if (error.classification === "usage-limited") {
+      return refusal("USAGE_LIMITED", "Included Cloud Agent usage is exhausted. Retrying cannot succeed.");
+    }
+    return BUILDS_IN_PROGRESS.test(error.message)
+      ? refusal("BUILD_COUNT_LIMIT", "Too many Builds are already in progress for this environment. Wait for one to finish.")
+      : refusal("RATE_LIMITED",
+        "Cursor reported too many requests, or too many Builds in progress under the same code. Read IN_PROGRESS Builds to tell which.");
+  }
+  if (error.status === 404) return refusal("ENVIRONMENT_NOT_FOUND", "The environment does not exist or is not visible to this API key.");
+  if (error.status === 400) return refusal("VALIDATION_ERROR", "Cursor rejected the request body.");
+  if (error.status === 401) return refusal("UNAUTHORIZED", "The API key was not accepted.");
+  return refusal("FORBIDDEN", "Cursor refused this key or role for starting a Build.");
+}
+
+// The draft path reports a refusal as a failed tool call. The named reason is
+// put ahead of Cursor's own message so a distinct cause is not left to its text.
+function namedRefusal(error: CursorApiError): CursorApiError {
+  const refusal = classifyBuildRefusal(error);
+  return new CursorApiError(error.status, `${refusal.code}: ${refusal.reason} ${error.message}`,
+    error.code, error.retryAfterMs, error.classification);
+}
+
+/* ---------------------------------------------------------- non-draft rebuild */
+
+export interface RebuildCall extends MonitorCall {
+  environment: string;
+  environmentPublicId: string;
+  /** The operator's activationEnabled setting. Off refuses before any read. */
+  activationEnabled: boolean;
+  /** Explicit consent to a Build that can change what new agents boot from. */
+  confirmNonDraft?: boolean;
+}
+
+type ActiveState = z.infer<typeof ActiveBuildSchema>;
+
+async function readActive(client: CursorClient, environmentId: string) {
+  return client.get(`/v1/environments/${seg(environmentId)}/builds/active`, ActiveBuildSchema, { retry: false });
+}
+
+function describeActive(active: ActiveState) {
+  return active.type === "build" ? { type: active.type, buildId: active.buildId } : { type: active.type };
+}
+
+// Activation is claimed only when this exact successful Build is the one new
+// agents boot from at the moment of the read. Anything else is reported as observed.
+async function observeActivation(client: CursorClient, environmentId: string, buildId: string,
+  build: { status: string } | undefined) {
+  if (build?.status !== "SUCCEEDED") {
+    return { status: "NOT_OBSERVED", buildId,
+      reason: build ? `The exact Build is ${build.status}. Activation is not claimed before it succeeds.`
+        : "The exact Build was not read, so activation is not claimed." };
+  }
+  const scope = requestScope(15_000);
+  try {
+    const active = await withWaitScope(scope, () => readActive(client, environmentId));
+    const observedAtMs = Date.now();
+    return active.type === "build" && active.buildId === buildId
+      ? { status: "ACTIVE", buildId, observedAtMs, activeBuild: describeActive(active),
+        reason: "The exact successful Build equals the active Build at observation time." }
+      : { status: "NOT_ACTIVE", buildId, observedAtMs, activeBuild: describeActive(active),
+        reason: "The exact Build succeeded but is not the active Build at observation time. Another Build or the default image is selected." };
+  } catch {
+    return { status: "UNKNOWN", buildId, reason: "The active Build could not be read after the Build succeeded." };
+  } finally { scope.dispose(); }
+}
+
+export async function startRebuild(client: CursorClient, profile: Profile | undefined, call: RebuildCall) {
+  if (!call.activationEnabled) {
+    throw new PolicyError("A non-draft rebuild can change what new agents boot from and needs activationEnabled in the policy. No Build was requested.");
+  }
+  if (call.confirmNonDraft !== true) throw new PolicyError("A non-draft rebuild requires confirmNonDraft: true. No Build was requested.");
+  const scope = requestScope(45_000);
+  const path = `/v1/environments/${seg(call.environmentPublicId)}/builds`;
+  const submitted = await withWaitScope(scope, async () => {
+    const binding = assertEnvironmentIdentity(profile, call.environment, call.environmentPublicId);
+    const environment = await readEnvironment(client, profile, call.environmentPublicId).catch(preflightFailure);
+    if (environment.name !== binding.name ||
+        (binding.scope !== undefined && binding.scope !== environment.owner)) {
+      throw new PolicyError("The requested environment identity and ownership could not be verified.");
+    }
+    assertEnvironmentReposAllowed(profile, binding.name, environment.repos.map(repo => repo.url));
+    const ids = await baseline(client, path, environment.id, binding.name, "non-draft").catch(preflightFailure);
+    const predecessor = await readActive(client, environment.id).catch(preflightFailure);
+    if (scope.stopReason()) throw new PolicyError("Rebuild preflight stopped before dispatch. No Build was requested.");
+    const submittedAtMs = Date.now();
+    let receipt: z.infer<typeof Receipt> | undefined;
+    let failure: CursorApiError | undefined;
+    try {
+      // One POST, never retried: it has no idempotency key. No refs are sent, so
+      // every repository builds its default branch from the saved configuration.
+      receipt = await independently(() => client.post(path, Receipt, { body: { draft: false }, retry: false }));
+    } catch (error) {
+      if (error instanceof CursorApiError) failure = error;
+      // A lost or malformed receipt cannot disprove acceptance.
+    }
+    return { environment, ids, predecessor, submittedAtMs, receipt, failure };
+  }).finally(() => scope.dispose());
+
+  const { environment, ids, predecessor, submittedAtMs, receipt, failure } = submitted;
+  const target = { environmentPublicId: environment.id,
+    ...(environment.versionId ? { environmentVersionPublicId: environment.versionId } : {}) };
+  const reads = recoveryReads(profile);
+  const base = { trust: "api-key", requestedDraft: false };
+  const common = { authority: "api-key", environment: target, evidence: { trust: "api-key" },
+    predecessor: { activeBuild: describeActive(predecessor), recentBuildIds: [...ids] } };
+
+  if (failure && [400, 401, 403, 404, 429].includes(failure.status)) {
+    const refusal = classifyBuildRefusal(failure);
+    const reason = `The rebuild was refused (${refusal.code}). ${refusal.reason} No Build was started and nothing was retried.`;
+    return { status: "REBUILD_REFUSED", trigger: { ...base, status: "REBUILD_REFUSED", dispatched: false,
+      refusal, reason, nextSteps: [] }, ...common, activation: { status: "NOT_OBSERVED", reason: "No Build was started." }, text: `REBUILD_REFUSED  ${refusal.code}\n${reason}` };
+  }
+
+  if (!receipt || receipt.environmentId !== environment.id || ids.has(receipt.id) ||
+      (predecessor.type === "build" && predecessor.buildId === receipt.id)) {
+    const upstream = failure?.status === 503 && failure.code === "upstream_error";
+    const submittedAt = new Date(submittedAtMs).toISOString();
+    const reason = upstream
+      ? "Cursor could not confirm whether the rebuild started (upstream_error). A Build may exist. It was not retried."
+      : "The rebuild request did not return a new Build id bound to the requested environment. Its outcome is unknown.";
+    const nextSteps = [`${reads.reconcile} List Builds created after ${submittedAt} that are not in predecessor.recentBuildIds, and read the active Build before deciding anything.`];
+    return { status: "NEEDS_RECONCILIATION", trigger: { ...base, status: "NEEDS_RECONCILIATION", dispatched: null,
+      upstreamError: upstream, submittedAt, submittedAtMs, source: "none", reason, nextSteps },
+      ...common, activation: { status: "NOT_OBSERVED", reason: "No Build id was adopted." },
+      text: `NEEDS_RECONCILIATION\n${reason} ${nextSteps.join(" ")}` };
+  }
+
+  const { build, monitor } = await observe(client, profile, environment, receipt.id, call, false);
+  const activation = await observeActivation(client, environment.id, receipt.id, build);
+  const sourceVerification = build?.source === undefined ? "unverified" : build.source === "API" ? "verified" : "mismatch";
+  const draftVerification = !build ? "unverified" : build.isDraft ? "mismatch" : "verified";
+  const mismatch = draftVerification === "mismatch" || sourceVerification === "mismatch";
+  const status = mismatch ? "READBACK_MISMATCH" : "REBUILD_ACCEPTED";
+  let reason = "Cursor accepted the non-draft request and returned this exact Build id.";
+  if (draftVerification === "mismatch") reason += " The exact row reports draft:true, which contradicts the request.";
+  if (sourceVerification === "mismatch") reason += " The exact row's source conflicts with the API submission.";
+  const nextSteps = [reads.monitor, reads.active];
+  return { status, trigger: { buildId: receipt.id, ...base, status, dispatched: true, source: "trigger-result",
+    sourceVerification, draftVerification, ...(build ? { isDraft: build.isDraft } : {}), submittedAtMs, reason, nextSteps },
+    ...common, monitor, activation, ...(build ? { build } : {}),
+    text: `${status}  build=${receipt.id}  activation=${activation.status}\n${reason} ${monitor.reason} ${activation.reason} ${nextSteps.join(" ")}` };
 }

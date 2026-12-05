@@ -109,7 +109,9 @@ export function defineTool<C extends GateableConfig, A extends unknown[]>(
     log.debug(`${spec.name} is destructive and deleteEnabled is off; not registered`);
     return false;
   }
-  // Reserved for a future promotion tool; no current registration uses it.
+  // Reserved for a future promotion tool; no current registration uses it. The
+  // non-draft rebuild is gated inside its handler, because the same tool also
+  // serves draft Builds and must stay registered without this flag.
   // Promotion is a second high-impact class with its own gate, for the same
   // reason: `tools: ["*"]` must not silently also grant making a Build the one
   // every future agent boots from. `deleteEnabled` does not grant it either.

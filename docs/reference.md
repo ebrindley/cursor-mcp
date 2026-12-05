@@ -95,9 +95,11 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   `tools: ["*"]`. It is a second gate behind the allowlist, keyed on the tool's
   `destructiveHint` annotation rather than a name list, so `cursor_delete_agent` simply does
   not appear until you set it. Archive is reversible and is the normal path.
-- `activationEnabled` — accepted for compatibility and reserved for a future
-  promotion authority. It gates no current tool; setting it does not enable Build
-  activation, deactivation, or rollback.
+- `activationEnabled` — a second gate, off by default, for one operation: the non-draft
+  rebuild (`cursor_trigger_build` with `kind: "rebuild"`), whose successful Build is what new
+  agents boot from. It also needs `confirmNonDraft: true` on the call, and the handler
+  refuses without either before it reads anything. It does not enable Build activation,
+  deactivation, or rollback, which stay owner actions.
 - `exportRoot` — an absolute directory where `cursor_export_run` may write. Absent is the
   normal state and means that tool is not registered at all, so no run replay can reach
   this filesystem; `CURSOR_MCP_EXPORT_ROOT` is the environment equivalent, and the policy
@@ -106,6 +108,16 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   grant to write local files. A relative path is refused rather than resolved against
   whatever directory the host happened to launch the server in.
 - `cursorCli` — the optional adapter used by environment publication, Save, and deletion.
+  The adapter reads the command shape from `env --help`, never from root help, because
+  CLI 2026.11.22 registers `env` but hides it there. When root help omits `env`, readiness
+  probes `env --help` and accepts only genuine env help (its own usage line and a `list`
+  subcommand). That build lists `list`, `get <repoUrl>`, `deploy` and `delete`, has no
+  `save` or `publish`, and takes `--format` where earlier builds took `--output`, so the
+  identity check uses `status --format json` for it. Publish, Save and delete are refused
+  there with `CLI_FEATURE_GATED`, before any list or write: `deploy` is not used as a
+  substitute write path, and `get` takes a repository URL rather than a public id. Read
+  environments over REST instead. A build whose root help lists `env` keeps the checked
+  `--output` shape and its existing behavior.
   Saved-environment discovery and configuration reads use REST without this adapter.
   Present grants nothing on its own: `environmentReads`, `publishEnabled`,
   `databaseSaveEnabled`, and `deleteEnabled` are independent gates inside the block;
@@ -302,7 +314,7 @@ which this server does not do.
 | `cursor_get_build` | `GET /v1/environments/{id}/builds/{buildId}` | no |
 | `cursor_get_active_build` | `GET /v1/environments/{id}/builds/active` | no |
 | `cursor_get_build_logs` | `GET /v1/environments/{id}/builds/{buildId}/logs` | no agent; the body is off unless `includeText: true`; writes a file only when an export root is configured, so `read:*` does not grant it |
-| `cursor_trigger_build` | `POST /v1/environments/{id}/builds` | yes, one draft Build, needs `confirm: true` |
+| `cursor_trigger_build` | `POST /v1/environments/{id}/builds` | yes, one draft Build, needs `confirm: true`; `kind: "rebuild"` submits one non-draft Build and needs `activationEnabled` and `confirmNonDraft: true` |
 | `cursor_list_owner_actions` | local catalog | no; the exact owner action for Build cancel, activate, deactivate, rollback, Restore, and host-wide trigger |
 | `cursor_qualify_environment` | delegated run in the named environment | yes, it launches one |
 | `cursor_save_environment` | configured Cursor CLI, owner action, or `repo-commit` | yes for a confirmed CLI database Save; otherwise returns or verifies `SAVE_ENVIRONMENT` |
@@ -460,8 +472,8 @@ answer "do it in the dashboard" costs a tool slot and, worse, invited a paid del
 read first. The rows keep the distinctions the verbs enforced: deactivation names no
 replacement, so it is not the inverse of activation, and Restore is never offered as an
 equivalent to Build rollback, because it changes saved Install/Start and may mint a *new*
-Build id. `activationEnabled` is still accepted in the policy file and gates nothing today;
-it is reserved for a promotion authority that has not appeared. Pass `verify` to
+Build id. `activationEnabled` gates only the non-draft rebuild described below; activation,
+deactivation and rollback stay owner actions. Pass `verify` to
 `cursor_save_environment` to judge a Save an owner performed: a configuration-change Build
 is adopted only when it is the sole candidate in an attested exclusive change window,
 absent from the recorded Build and numeric-version baselines, and a version comparison
@@ -474,7 +486,36 @@ current boot selection through the public API. Delegated inspection still report
 `activeBuild` as `{ readable: false }` with its authority-specific reason.
 `environment-info.build.buildId` is the Build the delegate's own pod booted from, and
 `userFacingSnapshotId` is set on failed Builds too, so neither proves anything about
-activation. `cursor_trigger_build` requests a draft. An owner can later activate it.
+activation. `cursor_trigger_build` requests a draft by default. An owner can later activate it.
+
+**A gated non-draft rebuild.** `kind: "rebuild"` submits `{"draft": false}` with no refs, so
+every repository builds its default branch from the saved configuration, and a successful
+Build is then what new agents boot from. It needs `activationEnabled` in the policy and
+`confirmNonDraft: true` on the call; `confirm` alone does not authorize it. Before the
+single POST it records the predecessor active Build (`GET .../builds/active`) and the
+recent Build ids, and withholds if an agent run or an in-progress Build is visible. The
+POST is sent once and never retried:
+
+- A refusal is returned as an error with a distinct reason: `TEAM_ADMIN_REQUIRED` (403
+  `team_admin_required`, a non-draft Build from a non-admin when the team limits
+  environment edits to admins), `KEY_NOT_SUPPORTED` (403 `key_not_supported`),
+  `BUILD_COUNT_LIMIT` (429, too many Builds in progress), `USAGE_LIMITED`, or
+  `RATE_LIMITED`. The 429 carries one wire code for request rate and for Build count, so
+  the message decides; a message that does not name Builds stays `RATE_LIMITED`. The same
+  names prefix the error on the draft path.
+- A 503 `upstream_error`, a lost or malformed receipt, or an id that is not new and bound
+  to the environment is `NEEDS_RECONCILIATION`. A Build may exist. The result carries
+  `submittedAt` and the baseline ids; list Builds created after that time that are not in
+  `predecessor.recentBuildIds`. Nothing is retried and no second Build is fired.
+- With `waitMs` or `monitorAttempts`, the exact Build id is polled (at most 45 s per call).
+  An early 404 on that read keeps the receipt and reports `READBACK_UNAVAILABLE`.
+  `activation.status` is `ACTIVE` only when the exact Build is `SUCCEEDED` and
+  `GET .../builds/active` returns that same id at observation time. A succeeded Build that
+  is not the active one is `NOT_ACTIVE` with the observed active Build; anything else is
+  `NOT_OBSERVED` or `UNKNOWN`. The result never infers activation from status alone.
+
+`cursor_refresh_environment_toolchain` is unchanged and stays draft-only.
+
 Ask for `kind: "manual"` and you get a
 `TRIGGER_BUILD` owner action instead of a fake one. `SKIPPED` is terminal, informative, and
 neither a failure nor a licence to trigger again — there is no idempotency key on the

@@ -96,7 +96,7 @@ export async function main(): Promise<void> {
   log.info(
     `ready: profile=${policy.defaultProfile ?? "(none, read-only)"} ` +
       `delete=${policy.deleteEnabled ? "enabled" : "disabled"} ` +
-      `activation=reserved(configured:${policy.activationEnabled}) ` +
+      `activation=${policy.activationEnabled ? "enabled" : "disabled"} ` +
       `cli=${
         policy.cursorCli === undefined
           ? "absent"

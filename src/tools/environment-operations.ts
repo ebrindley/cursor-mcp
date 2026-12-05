@@ -23,15 +23,16 @@
  * describes Build cancellation, activation, deactivation, rollback, version
  * Restore, and host-wide triggering without launching a delegate. They are not
  * separate callable mutation tools. `cursor_save_environment` has a gated CLI
- * path and can also judge readback of an owner Save. `activationEnabled` is
- * reserved and enables no current operation.
+ * path and can also judge readback of an owner Save. `activationEnabled` gates
+ * one operation: the non-draft `kind: "rebuild"` of `cursor_trigger_build`.
+ * Activation, deactivation and rollback remain owner actions.
  */
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
-import { startDraftBuild } from "../draft-build.js";
+import { startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
 import type { Policy } from "../config.js";
 import { activeProfile } from "../config.js";
@@ -810,17 +811,23 @@ export function registerEnvironmentOperationTools(
     config: {
       title: "Cursor Cloud: trigger Build",
       description:
-        "Request one draft Build through the public API using saved configuration and default branches. Requires confirmation. Read its exact id to monitor progress.",
+        "Request one draft Build through the public API using saved configuration and default branches. Requires confirmation. Read its exact id to monitor progress. kind rebuild instead requests one non-draft Build of the saved configuration, which new agents boot from once it succeeds. It needs activationEnabled and confirmNonDraft, and reports activation only when that exact Build is the active one.",
       inputSchema: {
         environment: EnvironmentArg.describe("Named environment allowed by the active profile."),
         environmentPublicId: TargetIdArg,
         kind: z
-          .enum(["draft", "manual"])
+          .enum(["draft", "rebuild", "manual"])
           .optional()
           .describe(
-            "draft (default) submits a draft with the API key. manual returns TRIGGER_BUILD owner guidance.",
+            "draft (default) submits a draft with the API key. rebuild submits a non-draft Build and needs activationEnabled plus confirmNonDraft. manual returns TRIGGER_BUILD owner guidance.",
           ),
         confirm: ConfirmArg,
+        confirmNonDraft: z
+          .boolean()
+          .optional()
+          .describe(
+            "Must be true for kind rebuild. Acknowledges that a successful non-draft Build becomes what new agents boot from. confirm does not substitute for it.",
+          ),
         ...MonitorArgs,
         resume: ResumeArg,
         waitMs: WaitArg.describe("A positive value requests exact Build readback for up to 45000 ms. Zero suppresses readback even when monitorAttempts is set. A legacy resume waits on its existing run."),
@@ -831,6 +838,8 @@ export function registerEnvironmentOperationTools(
         trigger: Block.optional(),
         build: Block.optional(),
         monitor: Block.optional(),
+        activation: Block.optional(),
+        predecessor: Block.optional(),
         environment: Block.optional(),
       },
       annotations: CREATE,
@@ -838,8 +847,9 @@ export function registerEnvironmentOperationTools(
     handler: async (call: {
       environment: string;
       environmentPublicId: string;
-      kind?: "draft" | "manual";
+      kind?: "draft" | "rebuild" | "manual";
       confirm?: boolean;
+      confirmNonDraft?: boolean;
       monitorAttempts?: number;
       monitorIntervalSeconds?: number;
       previousStatus?: string;
@@ -850,6 +860,12 @@ export function registerEnvironmentOperationTools(
       // authority, so spending a VM to discover that would be dishonest.
       if (call.kind === "manual") {
         throw new CapabilityError(manualTriggerResidual(call.environmentPublicId));
+      }
+      if (call.kind === "rebuild") {
+        if (call.resume !== undefined) throw new PolicyError("A rebuild has no delegated run to resume.");
+        const { text, ...result } = await startRebuild(client, profile, { ...call, activationEnabled: policy.activationEnabled });
+        const out = ok({ source: "POST /v1/environments/{id}/builds", policy, text, structured: result });
+        return result.status === "REBUILD_REFUSED" ? { ...out, isError: true } : out;
       }
       if (call.resume === undefined) {
         const { text, ...result } = await startDraftBuild(client, profile, call);

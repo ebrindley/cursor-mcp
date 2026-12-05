@@ -765,6 +765,41 @@ export function parseHelpCommands(stdout: string): string[] {
   return [...commands].sort();
 }
 
+/**
+ * The environment command shape a CLI build exposes.
+ *
+ * `legacy` is the checked shape: `env publish` and `env save` exist and structured
+ * output is requested with `--output`. `current` is the 2026.11 shape: `env list`,
+ * `get <repoUrl>`, `deploy` and `delete`, with no `save` or `publish`, and `--format`
+ * instead of `--output`. It is read from `env --help`, never from root help,
+ * because the current build hides `env` there.
+ */
+export type CliEnvShape = "legacy" | "current";
+
+export interface EnvHelpClassification {
+  /** The output is `env` subcommand help, not root agent help printed for a prompt. */
+  registered: boolean;
+  commands: string[];
+  shape: CliEnvShape;
+}
+
+const ENV_USAGE = /^\s*usage:\s+\S+\s+env\b/im;
+
+export function classifyEnvHelp(stdout: string): EnvHelpClassification {
+  const commands = parseHelpCommands(stdout);
+  return {
+    registered: ENV_USAGE.test(stdout) && commands.includes("list"),
+    commands,
+    shape: commands.includes("deploy") && !commands.includes(ENV_SAVE_COMMAND) &&
+      !commands.includes(ENV_PUBLISH_COMMAND) ? "current" : "legacy",
+  };
+}
+
+/** Structured-output arguments for `status`, by shape. */
+export function statusArgs(shape: CliEnvShape = "legacy"): string[] {
+  return [IDENTITY_COMMAND, shape === "current" ? "--format" : "--output", "json"];
+}
+
 /* -------------------------------------------------------------- capability */
 
 /**
@@ -794,6 +829,8 @@ export interface CliCapability {
   commands: string[];
   environmentCommandRegistered: boolean;
   identityCommandRegistered: boolean;
+  /** Command shape read from `env --help` when `env` is hidden from root help; otherwise legacy. */
+  envShape?: CliEnvShape;
   /** Digest over version plus the advertised command set. */
   contractFingerprint?: string;
   reason: string;
@@ -809,6 +846,8 @@ function capability(args: {
   compatible: boolean;
   commands: string[];
   contractFingerprint?: string | undefined;
+  /** `env` answered `env --help` although root help does not list it. */
+  hiddenEnvironment?: CliEnvShape | undefined;
   reason: string;
   nextSteps: string[];
 }): CliCapability {
@@ -817,11 +856,13 @@ function capability(args: {
     authority: CLI_AUTHORITY,
     compatible: args.compatible,
     commands: args.commands,
-    environmentCommandRegistered: args.commands.includes(ENVIRONMENT_COMMAND),
+    environmentCommandRegistered:
+      args.commands.includes(ENVIRONMENT_COMMAND) || args.hiddenEnvironment !== undefined,
     identityCommandRegistered: args.commands.includes(IDENTITY_COMMAND),
     reason: args.reason,
     nextSteps: args.nextSteps,
   };
+  if (args.hiddenEnvironment !== undefined) result.envShape = args.hiddenEnvironment;
   if (args.version !== undefined) result.version = args.version;
   if (args.contractFingerprint !== undefined) {
     result.contractFingerprint = args.contractFingerprint;
@@ -991,7 +1032,19 @@ export async function detectCursorCliCapability(args: {
     });
   }
 
+  let hiddenEnvironment: CliEnvShape | undefined;
   if (!commands.includes(ENVIRONMENT_COMMAND)) {
+    // A build can register `env` and leave it out of root help. `env --help` is
+    // safe to ask either way: help short-circuits before any prompt is submitted,
+    // and only genuine env help (its own usage line plus a list subcommand)
+    // counts. Root help echoed back for an unknown word does not.
+    const envHelp = await run(ENV_HELP_ARGS);
+    const classified = envHelp.outcome === "exited" && envHelp.exitCode === 0 && !envHelp.truncated
+      ? classifyEnvHelp(envHelp.stdout) : undefined;
+    if (classified?.registered) hiddenEnvironment = classified.shape;
+  }
+
+  if (!commands.includes(ENVIRONMENT_COMMAND) && hiddenEnvironment === undefined) {
     return capability({
       availability: "FEATURE_GATED",
       version,
@@ -1013,8 +1066,13 @@ export async function detectCursorCliCapability(args: {
     version,
     compatible: true,
     commands,
-    contractFingerprint: fingerprint,
-    reason: `The CLI advertises \`${ENVIRONMENT_COMMAND}\` and reports a compatible version.`,
+    contractFingerprint: hiddenEnvironment === undefined
+      ? fingerprint
+      : cliDigest(`${version}\n${commands.join(",")}\nenv:${hiddenEnvironment}`),
+    hiddenEnvironment,
+    reason: hiddenEnvironment === undefined
+      ? `The CLI advertises \`${ENVIRONMENT_COMMAND}\` and reports a compatible version.`
+      : `The CLI answers \`${ENVIRONMENT_COMMAND} --help\` with the ${hiddenEnvironment} command shape although root help omits it, and reports a compatible version.`,
     nextSteps: [],
   });
 }
@@ -1097,7 +1155,7 @@ export async function verifyCursorCliIdentity(args: {
     };
   }
 
-  const identityRun = await run([IDENTITY_COMMAND, "--output", "json"]);
+  const identityRun = await run(statusArgs(cap.envShape));
   if (identityRun.outcome === "timed-out") {
     return {
       state: "unreadable",
@@ -1485,6 +1543,26 @@ export async function cursorCliWriteReadiness(args: {
 
   const envCommands = parseHelpCommands(helpRun.stdout);
   const needed = writeSubcommand(args.operation);
+  if (classifyEnvHelp(helpRun.stdout).shape === "current") {
+    // `deploy` is a different write: it takes a file and a repository rather than
+    // a pinned public id, and `get` takes a repository URL. This adapter maps none
+    // of them, so every operation is refused before a list, a read or a write.
+    return {
+      ready: false,
+      status: "CLI_FEATURE_GATED",
+      capability: read.capability,
+      identity: read.identity,
+      reason:
+        `This CLI's \`${ENVIRONMENT_COMMAND}\` help lists ${envCommands.join(", ")} with no \`${ENV_SAVE_COMMAND}\` ` +
+        `or \`${ENV_PUBLISH_COMMAND}\`, and its \`get\`, \`deploy\` and \`delete\` take different arguments ` +
+        `than the checked contract. The ${args.operation} operation is refused. \`deploy\` is not used as a substitute write path.`,
+      nextSteps: [
+        "Read environments over REST: cursor_list_environments and cursor_get_environment_configuration.",
+        "Save and publish the environment in the Cursor dashboard, or use a CLI build that lists them.",
+        NO_WRITE_FALLBACK,
+      ],
+    };
+  }
   if (!envCommands.includes(needed)) {
     return {
       ready: false,

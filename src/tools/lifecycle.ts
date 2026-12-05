@@ -11,9 +11,8 @@
  *
  * Delete is separate and opt-in: it needs `deleteEnabled` in the policy file, and
  * `defineTool` enforces that from the `destructiveHint` annotation, so a profile
- * with `tools: ["*"]` still does not get it. Build promotion has no current
- * executable authority; `activationEnabled` is reserved and gates no current
- * tool. Granting deletion does not grant promotion.
+ * with `tools: ["*"]` still does not get it. `activationEnabled` gates only the
+ * non-draft rebuild in `cursor_trigger_build`. Granting deletion does not grant it.
  *
  * Every lifecycle operation resolves the agent's repositories and named
  * environment through the shared session cache before mutating it. Agents created

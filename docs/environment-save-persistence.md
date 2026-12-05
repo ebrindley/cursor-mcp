@@ -161,6 +161,7 @@ Save, if it behaves as documented, is a **two-effect mutation** — a new versio
 |---|---|---|
 | Save or secret change | `CONFIG_CHANGE` | Do not rely on `source` for this |
 | Agent-requested draft | `MANUAL` | `AGENT` |
+| API-key request, draft or non-draft (this server's trigger) | `MANUAL` | `API` |
 | Dashboard Trigger build | `MANUAL` | `WEBSITE` |
 | Schedule | `RECURRING` | `SYSTEM` |
 

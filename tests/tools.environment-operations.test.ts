@@ -980,3 +980,99 @@ describe("cursor_qualify_environment", () => {
     expect(result.text).toContain("Refused by policy");
   });
 });
+
+describe("cursor_trigger_build kind rebuild", () => {
+  const activePath = `${buildPath}/active`;
+  const newRow = { ...draftRow, id: "bld-new", draft: false };
+  const submit = [{ route: `POST ${buildPath}`, body: { draft: false } }];
+  const base = { [`GET ${activePath}`]: { type: "build", buildId: "bld-before" },
+    [`POST ${buildPath}`]: { id: newRow.id, environmentId: ENV_ID },
+    [`GET ${buildPath}/${newRow.id}`]: newRow };
+
+  async function rebuild(overrides: Record<string, unknown> = {}, args: Record<string, unknown> = {}, config = PROMOTE) {
+    const api = draftApi({ ...base, ...overrides });
+    const { runner } = reporting({ mission: "trigger-build" });
+    const client = await connect(config, runner, undefined, api.client);
+    const result = await client.callTool({ name: "cursor_trigger_build", arguments: {
+      environment: ENV_NAME, environmentPublicId: ENV_ID, kind: "rebuild", confirmNonDraft: true, ...args,
+    } });
+    return { result, api, text: JSON.stringify(result.content), structured: result.structuredContent as Record<string, any> };
+  }
+
+  it.each([
+    ["activationEnabled is off", WRITE, {}],
+    ["confirmNonDraft is missing", PROMOTE, { confirmNonDraft: undefined, confirm: true }],
+  ])("sends nothing when %s", async (_name, config, args) => {
+    const { result, api } = await rebuild({}, args, config);
+    expect(result.isError).toBe(true);
+    expect(api.calls).toEqual([]);
+  });
+
+  it("records the predecessor before one non-draft POST and reports activation only for the exact active Build", async () => {
+    let reads = 0;
+    const { structured, api } = await rebuild({ [`GET ${activePath}`]: () => ({ type: "build",
+      buildId: ++reads === 1 ? "bld-before" : newRow.id }) }, { monitorAttempts: 1 });
+    expect(api.writes()).toEqual(submit);
+    const routes = api.calls.map(c => c.route);
+    expect(routes.indexOf(`GET ${activePath}`)).toBeLessThan(routes.indexOf(`POST ${buildPath}`));
+    expect(structured).toMatchObject({ status: "REBUILD_ACCEPTED", trigger: { buildId: newRow.id, requestedDraft: false,
+      draftVerification: "verified" }, predecessor: { activeBuild: { type: "build", buildId: "bld-before" }, recentBuildIds: [] },
+      monitor: { status: "TERMINAL" }, activation: { status: "ACTIVE", buildId: newRow.id } });
+  });
+
+  it("reports the observed active Build when the exact Build is not the active one", async () => {
+    const { structured, api } = await rebuild({}, { monitorAttempts: 1 });
+    expect(api.writes()).toEqual(submit);
+    expect(structured).toMatchObject({ status: "REBUILD_ACCEPTED", activation: { status: "NOT_ACTIVE",
+      activeBuild: { type: "build", buildId: "bld-before" } } });
+  });
+
+  it("does not claim activation before the Build succeeds or when no readback was requested", async () => {
+    const running = await rebuild({ [`GET ${buildPath}/${newRow.id}`]: { ...newRow, status: "IN_PROGRESS" } }, { monitorAttempts: 1 });
+    expect(running.structured).toMatchObject({ monitor: { status: "PENDING" }, activation: { status: "NOT_OBSERVED" } });
+    const none = await rebuild();
+    expect(none.structured).toMatchObject({ status: "REBUILD_ACCEPTED", monitor: { status: "NOT_REQUESTED" }, activation: { status: "NOT_OBSERVED" } });
+    expect(none.api.calls.filter(c => c.route === `GET ${activePath}`)).toHaveLength(1);
+  });
+
+  it("keeps the receipt through an early 404 on the exact Build", async () => {
+    const { structured, api } = await rebuild({ [`GET ${buildPath}/${newRow.id}`]: Response.json({}, { status: 404 }) }, { monitorAttempts: 1 });
+    expect(api.writes()).toEqual(submit);
+    expect(structured).toMatchObject({ status: "REBUILD_ACCEPTED", trigger: { buildId: newRow.id, dispatched: true },
+      monitor: { status: "READBACK_UNAVAILABLE" }, activation: { status: "NOT_OBSERVED" } });
+  });
+
+  it("needs reconciliation after a 503 upstream_error and never retries", async () => {
+    const { structured, api, text } = await rebuild({ [`POST ${buildPath}`]:
+      Response.json({ error: { code: "upstream_error" } }, { status: 503 }) }, { monitorAttempts: 3 });
+    expect(api.writes()).toEqual(submit);
+    expect(structured).toMatchObject({ status: "NEEDS_RECONCILIATION", trigger: { dispatched: null, upstreamError: true,
+      submittedAt: expect.any(String) }, predecessor: { activeBuild: { buildId: "bld-before" } } });
+    expect(text).toContain("created after");
+    expect(api.calls.map(c => c.route)).not.toContain(`GET ${buildPath}/${newRow.id}`);
+  });
+
+  it.each([
+    [403, "team_admin_required", "Admins only", "TEAM_ADMIN_REQUIRED"],
+    [403, "key_not_supported", "Key limited", "KEY_NOT_SUPPORTED"],
+    [429, "rate_limit_exceeded", "Too many builds already in progress for this environment", "BUILD_COUNT_LIMIT"],
+    [429, "rate_limit_exceeded", "Too many requests", "RATE_LIMITED"],
+  ])("reports HTTP %s %s as %s, once", async (status, code, message, expected) => {
+    const { result, structured, api } = await rebuild({ [`POST ${buildPath}`]: Response.json({ error: { code, message } }, { status }) },
+      { monitorAttempts: 1 });
+    expect(api.writes()).toEqual(submit);
+    expect(result.isError).toBe(true);
+    expect(structured).toMatchObject({ status: "REBUILD_REFUSED", trigger: { dispatched: false, refusal: { code: expected, httpStatus: status } } });
+  });
+
+  it("names the refusal on the draft path too", async () => {
+    const api = draftApi({ [`POST ${buildPath}`]: Response.json({ error: { code: "key_not_supported" } }, { status: 403 }) });
+    const { runner } = reporting({ mission: "trigger-build" });
+    const client = await connect(WRITE, runner, undefined, api.client);
+    const result = await client.callTool({ name: "cursor_trigger_build", arguments: {
+      environment: ENV_NAME, environmentPublicId: ENV_ID, confirm: true } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("KEY_NOT_SUPPORTED");
+    expect(api.writes()).toEqual([{ route: `POST ${buildPath}`, body: { draft: true } }]);
+  });
+});

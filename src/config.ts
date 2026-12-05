@@ -217,8 +217,9 @@ export const PolicySchema = z.strictObject({
   /** Permanent deletion is off unless the operator turns it on. */
   deleteEnabled: z.boolean().default(false),
   /**
-   * Reserved for a future Build promotion authority. Accepted for compatibility,
-   * but no current tool uses this gate and setting it enables no operation.
+   * Gates the non-draft rebuild of `cursor_trigger_build` (`kind: "rebuild"`),
+   * whose successful Build becomes what new agents boot from. It does not
+   * enable Build activation, deactivation or rollback.
    */
   activationEnabled: z.boolean().default(false),
   /** Profile used when a call does not name one. */

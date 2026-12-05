@@ -30,6 +30,9 @@ import {
   boundedCliRunner,
   cursorCliReadiness,
   cursorCliRunner,
+  cursorCliWriteReadiness,
+  classifyEnvHelp,
+  statusArgs,
   detectCursorCliCapability,
   envGetArgs,
   isCompatibleCliVersion,
@@ -38,6 +41,7 @@ import {
   parseHelpCommands,
   verifyCursorCliIdentity,
   type CliRun,
+  type CliRunner,
   type CursorCli,
 } from "../src/cursor-cli.js";
 
@@ -542,5 +546,69 @@ describe("parsing", () => {
         ].join("\n"),
       ),
     ).toEqual(["agent", "status"]);
+  });
+});
+
+describe("current command shape (env hidden from root help)", () => {
+  const run = (stdout: string, exitCode = 0): CliRun => ({
+    outcome: "exited", exitCode, signal: null, stdout, stderr: "", truncated: false,
+  });
+  const ROOT = ["Usage: agent [options] [command] [prompt...]", "", "Commands:", "  status  View authentication status",
+    "  login   Sign in"].join("\n");
+  const CURRENT_ENV = ["Usage: agent env [options] [command]", "", "Commands:", "  list [options]       List cloud-agent environments",
+    "  get [options] <repoUrl>  Show your personal environments for a repo", "  deploy [options] <file>  Save an environment.json file",
+    "  delete [options] <publicId>  Delete an environment"].join("\n");
+
+  function fake(envHelp: string | CliRun = CURRENT_ENV) {
+    const calls: string[] = [];
+    const runner: CliRunner = async args => {
+      const key = args.join(" ");
+      calls.push(key);
+      if (key === "--version") return run("cursor 1.2.3\n");
+      if (key === "--help") return run(ROOT);
+      if (key === "env --help") return typeof envHelp === "string" ? run(envHelp) : envHelp;
+      if (key === "status --format json") return run(JSON.stringify({ user: { email: OWNER } }));
+      return run("unexpected " + key, 64);
+    };
+    const cli = CursorCliSchema.parse({ path: "/opt/cursor/bin/cursor", compatibleVersions: ["1.2.3"],
+      environmentReads: true, publishEnabled: true, databaseSaveEnabled: true, deleteEnabled: true });
+    return { calls, runner, cli };
+  }
+
+  it("registers env from its own help and verifies identity with --format", async () => {
+    const { calls, runner, cli } = fake();
+    const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
+    expect(readiness.ready).toBe(true);
+    expect(readiness.capability).toMatchObject({ availability: "REGISTERED", envShape: "current", environmentCommandRegistered: true });
+    expect(calls).toEqual(["--version", "--help", "env --help", "status --format json"]);
+  });
+
+  it.each(["publish", "save", "delete"] as const)("refuses %s cleanly before any list or write", async operation => {
+    const { calls, runner, cli } = fake();
+    const readiness = await cursorCliWriteReadiness({ cli, runner, operation, scope: "personal", restEmail: OWNER });
+    expect(readiness.ready).toBe(false);
+    if (readiness.ready) return;
+    expect(readiness.status).toBe("CLI_FEATURE_GATED");
+    expect(readiness.reason).toContain("deploy` is not used as a substitute");
+    expect(calls.filter(c => c.startsWith("env ") && c !== "env --help")).toEqual([]);
+  });
+
+  it.each([
+    ["root help echoed for an unknown word", run(ROOT)],
+    ["a failed help call", run("", 1)],
+  ])("stays FEATURE_GATED when env --help is %s", async (_name, envHelp) => {
+    const { runner, cli } = fake(envHelp);
+    const readiness = await cursorCliReadiness({ cli, runner, restEmail: OWNER });
+    expect(readiness.ready).toBe(false);
+    if (readiness.ready) return;
+    expect(readiness.status).toBe("CLI_FEATURE_GATED");
+    expect(readiness.capability.environmentCommandRegistered).toBe(false);
+  });
+
+  it("classifies the checked save/publish shape as legacy and keeps --output", () => {
+    expect(classifyEnvHelp("Usage: cursor env [command]\n\nCommands:\n  list  x\n  get  x\n  publish  x\n  save  x\n  delete  x"))
+      .toMatchObject({ registered: true, shape: "legacy" });
+    expect(statusArgs()).toEqual(["status", "--output", "json"]);
+    expect(statusArgs("current")).toEqual(["status", "--format", "json"]);
   });
 });
