@@ -25,8 +25,9 @@
  * before the DELETE and skipped unless it is still archived (`requireArchived`)
  * and its latest run is finished; a 404 anywhere means it is already gone. And
  * deletes also draw on an hourly budget, because Cursor allows about 1,000
- * deletes per hour per account. A DELETE whose response was lost is `uncertain`;
- * re-submitting the id reports `ALREADY_GONE` if it did apply.
+ * deletes per hour per account. A DELETE whose response was lost is `uncertain`,
+ * and is never re-sent. It is read back once: a 404 means it did apply and the
+ * item is `done` with `ALREADY_GONE`; any other answer leaves it `uncertain`.
  *
  * A job lives in this process. Shutdown aborts in-flight requests and the
  * record is gone; recovery is re-submitting the original ids.
@@ -109,8 +110,8 @@ export const realClock: Clock = {
 
 const WINDOW_MS = 60_000;
 const HOUR_MS = 3_600_000;
-/** Agent, latest run, agent again. */
-const READS_PER_DELETE = 3;
+/** Agent, latest run, agent again, and the readback of a delete that came back uncertain. */
+const READS_PER_DELETE = 4;
 /** A scope verdict older than this is re-read before the POST it authorizes. */
 const FRESHNESS_MS = 15_000;
 /** Times a delete re-checks an agent whose latest run keeps changing before calling it active. */
@@ -661,8 +662,40 @@ export class BulkJob {
             : failure.httpStatus !== undefined
               ? "SERVER_ERROR"
               : "OUTCOME_UNKNOWN";
+        if (deleting && await this.#confirmGone(item)) {
+          return this.#settle(item, "done", "ALREADY_GONE");
+        }
         return this.#settle(item, "uncertain", code, failure.httpStatus);
       }
+    }
+  }
+
+  /**
+   * Read an agent whose DELETE came back uncertain, once, to see whether it
+   * applied. True only for a 404. Every other result (it still exists, the read
+   * failed, or shutdown cut it off) is false, and the caller keeps the original
+   * uncertain outcome. Unlike `#readAgent` this never settles the item: a
+   * submitted delete is not "not submitted" or "skipped". It takes a read slot
+   * like any read, and cancel or timeout stops it from starting.
+   */
+  async #confirmGone(item: BulkItem): Promise<boolean> {
+    const { client, reads } = this.deps;
+    if (!(await reads.acquire(this.#admission.signal))) return false;
+    item.attempts += 1;
+    this.#readAttempts += 1;
+    try {
+      await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
+        signal: this.#shutdown.signal,
+        retry: false,
+      });
+      return false;
+    } catch (error) {
+      const failure = classify(error);
+      if (failure.kind === "rate") {
+        this.rateLimited += 1;
+        reads.cooldown(this.#backoff(1, failure.waitMs));
+      }
+      return failure.kind === "final" && failure.httpStatus === 404;
     }
   }
 }

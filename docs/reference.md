@@ -693,17 +693,21 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   has a pull request in `repos[].prUrl` or the run's `git.branches[].prUrl`. A 404 on any
   agent read or the DELETE is `done` with `ALREADY_GONE`, so re-submitting a job that
   partly ran is safe. An `agentIds` job applies no pull-request rule. Scope checks,
-  `uncertain` and the other outcomes are as for archive. A deletion is permanent and does
-  not touch the agent's GitHub branches or pull requests.
+  `uncertain` and the other outcomes are as for archive, except that a DELETE with no
+  usable answer is followed by one read of that agent: a 404 settles it `done` with
+  `ALREADY_GONE`, and a 200, a failed read or a read cut off by shutdown leaves the
+  original `uncertain` code and status. The DELETE is never re-sent; the read takes a
+  read slot, has no client retries, and does not start after cancel or timeout. A
+  deletion is permanent and does not touch the agent's GitHub branches or pull requests.
 - **Delete pacing.** Cursor refuses deletes past 1,000 an hour per account with HTTP 429
   (`rate_limit_exceeded`, observed 2026-12-05). `deletesPerHour` (default 900, maximum
   1,000) caps DELETE attempts in any 60-minute window, retries included, on top of
   `writesPerMinute`. When the hour is full the job waits before the next read, so the read
   it acts on is fresh. A `Retry-After` is honoured in full. A delete job's lifetime is
-  `jobTimeoutMinutes` plus the sum of `ceil(3n / readsPerMinute)` minutes,
+  `jobTimeoutMinutes` plus the sum of `ceil(4n / readsPerMinute)` minutes,
   `ceil(n / writesPerMinute)` minutes and `ceil(n / deletesPerHour)` hours (summed, because
   an agent waits for a read slot and then a write slot and few workers cannot overlap
-  those waits), so 1,500 agents at the defaults get 60 + 19 + 19 + 120 minutes and finish
+  those waits), so 1,500 agents at the defaults get 60 + 25 + 19 + 120 minutes and finish
   instead of stopping with `JOB_TIMEOUT`. The deadline is a chain of timers, so a lifetime of weeks (a low
   `deletesPerHour` on a large job) is honoured rather than firing at once. Archive and
   unarchive jobs keep `jobTimeoutMinutes`. Other processes using the same key share

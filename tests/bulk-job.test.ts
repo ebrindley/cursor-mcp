@@ -428,8 +428,8 @@ describe("a bulk delete job", () => {
     const fake = fakeCursor({ get: archivedGet });
     const job = setup(fake).start("delete", ids(1_500));
     // 1,500 deletes at 900 an hour cannot finish inside the default 60 minutes: reads, writes and
-    // the hourly budget add up to 19 + 19 + 120 minutes on top of it.
-    expect(job.lifetimeMs).toBe((60 + 19 + 19 + 2 * 60) * 60_000);
+    // the hourly budget add up to 25 + 19 + 120 minutes on top of it.
+    expect(job.lifetimeMs).toBe((60 + 25 + 19 + 2 * 60) * 60_000);
     await finish(job, 5_000);
     expect(job.state).toBe("completed");
     expect(job.snapshot().counts.done).toBe(1_500);
@@ -454,17 +454,81 @@ describe("a bulk delete job", () => {
     expect(fake.calls.map((c) => c.method)).toEqual(["GET", "DELETE", "GET", "DELETE"]);
   });
 
-  it("reports a delete with no usable answer as uncertain and never re-sends it", async () => {
-    const fake = fakeCursor({
-      get: archivedGet,
-      delete: () => {
-        throw new TypeError("fetch failed");
-      },
+  describe("a delete with no usable answer", () => {
+    const lost = () => {
+      throw new TypeError("fetch failed");
+    };
+    // An agent with no latest run is verified by one GET; the next GET is the readback.
+    const verifyThenReadBack = (readback: () => Response) => (id: string, n: number) =>
+      n === 1 ? archivedGet(id) : readback();
+
+    it("settles done as already gone when the readback finds a 404", async () => {
+      const fake = fakeCursor({
+        get: verifyThenReadBack(() => json({ error: { code: "not_found" } }, 404)),
+        delete: lost,
+      });
+      const job = setup(fake).start("delete", ["bc-1"]);
+      await finish(job);
+      expect(job.items[0]).toMatchObject({ state: "done", code: "ALREADY_GONE" });
+      expect(deletes(fake)).toHaveLength(1);
+      expect(fake.calls.map((c) => c.method)).toEqual(["GET", "DELETE", "GET"]);
+      expect(job.snapshot().attempts).toMatchObject({ reads: 2, writes: 1 });
+      expect(job.items[0]!.attempts).toBe(3);
     });
-    const job = setup(fake).start("delete", ["bc-1"]);
-    await finish(job);
-    expect(job.items[0]).toMatchObject({ state: "uncertain", code: "OUTCOME_UNKNOWN" });
-    expect(deletes(fake)).toHaveLength(1);
+
+    it("stays uncertain, with its own code, when the agent is still there", async () => {
+      const fake = fakeCursor({ get: archivedGet, delete: lost });
+      const job = setup(fake).start("delete", ["bc-1"]);
+      await finish(job);
+      expect(job.items[0]).toMatchObject({ state: "uncertain", code: "OUTCOME_UNKNOWN" });
+      expect(deletes(fake)).toHaveLength(1);
+      expect(fake.calls.filter((c) => c.method === "GET")).toHaveLength(2);
+    });
+
+    it("stays uncertain, with its own code and status, when the readback fails", async () => {
+      for (const readback of [() => json({ error: { code: "boom" } }, 503), lost]) {
+        const fake = fakeCursor({
+          get: verifyThenReadBack(readback),
+          delete: () => json({ error: { code: "boom" } }, 502),
+        });
+        const job = setup(fake).start("delete", ["bc-1"]);
+        await finish(job);
+        expect(job.items[0]).toMatchObject({ state: "uncertain", code: "SERVER_ERROR", httpStatus: 502 });
+        expect(deletes(fake)).toHaveLength(1);
+        // Client retries are off: one readback, not several.
+        expect(fake.calls.filter((c) => c.method === "GET")).toHaveLength(2);
+      }
+    });
+
+    it("does not start a readback after cancel", async () => {
+      let job!: BulkJob;
+      const fake = fakeCursor({
+        get: archivedGet,
+        delete: () => {
+          job.cancel();
+          throw new TypeError("fetch failed");
+        },
+      });
+      job = setup(fake).start("delete", ["bc-1"]);
+      await finish(job);
+      expect(job.items[0]).toMatchObject({ state: "uncertain", code: "OUTCOME_UNKNOWN" });
+      expect(fake.calls.map((c) => c.method)).toEqual(["GET", "DELETE"]);
+    });
+
+    it("waits for a read slot and leaves the item uncertain when cancelled meanwhile", async () => {
+      const fake = fakeCursor({
+        get: verifyThenReadBack(() => json({ error: { code: "not_found" } }, 404)),
+        delete: lost,
+      });
+      // One read a minute: the agent read takes the slot, so the readback has to wait.
+      const job = setup(fake, { readsPerMinute: 1 }).start("delete", ["bc-1"], { requireArchived: false });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fake.calls.map((c) => c.method)).toEqual(["GET", "DELETE"]);
+      job.cancel();
+      await finish(job);
+      expect(job.items[0]).toMatchObject({ state: "uncertain", code: "OUTCOME_UNKNOWN" });
+      expect(fake.calls.map((c) => c.method)).toEqual(["GET", "DELETE"]);
+    });
   });
 
   it("leaves archive jobs as they were", async () => {
@@ -910,8 +974,8 @@ describe("a delete job's lifetime", () => {
   it("covers a slow writesPerMinute", async () => {
     const fake = fakeCursor({ get: ARCH });
     const job = setup(fake, { writesPerMinute: 5, jobTimeoutMinutes: 1 }).start("delete", ids(500));
-    // 7 minutes of reads, 100 of writes and 60 for the hourly budget, one after the other.
-    expect(job.lifetimeMs).toBe((1 + 7 + 100 + 60) * 60_000);
+    // 9 minutes of reads, 100 of writes and 60 for the hourly budget, one after the other.
+    expect(job.lifetimeMs).toBe((1 + 9 + 100 + 60) * 60_000);
     await finish(job, 1_000);
     expect(job.state).toBe("completed");
     expect(job.snapshot().counts.done).toBe(500);
@@ -920,8 +984,8 @@ describe("a delete job's lifetime", () => {
   it("covers read waits and write waits that happen one after the other", async () => {
     const fake = fakeCursor({ get: ARCH });
     const job = setup(fake, { maxInFlight: 1, readsPerMinute: 2, writesPerMinute: 1, jobTimeoutMinutes: 1 }).start("delete", ids(100));
-    // 300 reads at 2 a minute, 100 writes at 1 a minute and the hourly floor, added.
-    expect(job.lifetimeMs).toBe((1 + 150 + 100 + 60) * 60_000);
+    // 400 reads at 2 a minute, 100 writes at 1 a minute and the hourly floor, added.
+    expect(job.lifetimeMs).toBe((1 + 200 + 100 + 60) * 60_000);
     await finish(job, 1_000);
     expect(job.state).toBe("completed");
     expect(job.snapshot().counts.done).toBe(100);
@@ -938,13 +1002,13 @@ describe("a delete job's lifetime", () => {
     expect(Math.max(...times.map((t) => times.filter((u) => u >= t && u < t + 3_600_000).length))).toBeLessThanOrEqual(2);
   });
 
-  it("covers the reads each delete makes", () => {
+  it("covers the reads each delete makes, including a readback", () => {
     const job = setup(fakeCursor(), { readsPerMinute: 10, jobTimeoutMinutes: 1 }).start("delete", ids(200));
-    // 600 reads at 10 a minute is 60 minutes, then 3 of writes and the 60-minute hourly floor.
-    expect(job.lifetimeMs).toBe((1 + 60 + 3 + 60) * 60_000);
+    // 800 reads at 10 a minute is 80 minutes, then 3 of writes and the 60-minute hourly floor.
+    expect(job.lifetimeMs).toBe((1 + 80 + 3 + 60) * 60_000);
     job.cancel();
     const more = setup(fakeCursor(), { readsPerMinute: 10, jobTimeoutMinutes: 1 }).start("delete", ids(300));
-    expect(more.lifetimeMs).toBe((1 + 90 + 4 + 60) * 60_000);
+    expect(more.lifetimeMs).toBe((1 + 120 + 4 + 60) * 60_000);
     more.cancel();
     job.cancel();
   });
