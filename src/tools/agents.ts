@@ -199,8 +199,8 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
  * agent run can be and the caller has no prompt to get wrong.
  */
 const KEEP_AWAKE_PROMPT = "Reply exactly: READY";
-/** Time past `waitMs` the tool may spend on creation, the terminal probe and the usage read. */
-const KEEP_AWAKE_TAIL_MS = 45_000;
+/** Time past `waitMs` the tool may spend on creation, both terminal probes and the usage read. */
+const KEEP_AWAKE_TAIL_MS = 65_000;
 const KEEP_AWAKE_PROBE_MS = 20_000;
 const KEEP_AWAKE_USAGE_MS = 10_000;
 
@@ -1452,7 +1452,7 @@ export function registerAgentTools(
     config: {
       title: "Cursor Cloud: keep awake",
       description:
-        "Send one minimal agent run to keep an agent's VM up or bring a suspended one back; reports terminal status. Starts paid agent work; scheduling is the caller's.",
+        "Send one minimal run, keeping the conversation mode, to keep a VM up or resume it; terminalBefore vs terminal shows which. Paid; scheduling is the caller's.",
       inputSchema: {
         agentId: AgentId,
         waitMs: z
@@ -1468,6 +1468,7 @@ export function registerAgentTools(
         outcome: z.enum(["run_finished", "run_pending", "run_failed", "already_active", "agent_archived"]),
         runId: z.string().nullable(),
         runStatus: z.string().nullable(),
+        terminalBefore: z.string().nullable(),
         terminal: z.string().nullable(),
         usage: z
           .object({
@@ -1484,12 +1485,28 @@ export function registerAgentTools(
     },
     handler: async (args: { agentId: string; waitMs?: number }) => {
       const waitMs = Math.min(args.waitMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS);
+      // Read-only probes and reads. None may discard a run that was already created.
+      const bounded = async <T>(ms: number, read: () => Promise<T>): Promise<T | undefined> => {
+        const stage = requestScope(ms);
+        try {
+          return await withWaitScope(stage, () => within(stage, read));
+        } catch (error) {
+          if (error instanceof CursorCancelledError || currentRequestSignal()?.aborted === true) throw error;
+          return undefined;
+        } finally {
+          stage.dispose();
+        }
+      };
+      const probe = terminalProbe?.status;
+      // Before the run, so the caller can tell a VM that was already up from one
+      // the run resumed. Skipped when the terminal is not configured for the agent.
+      const terminalBefore = probe === undefined ? undefined : await bounded(KEEP_AWAKE_PROBE_MS, () => probe(args.agentId));
       // The same path, model pin and policy checks as `cursor_create_run`, once.
       // Nothing here retries it: a refusal below is an answer, not a failure.
       let created: Awaited<ReturnType<typeof createRun>>["created"] | undefined;
       let refusal: "already_active" | "agent_archived" | undefined;
       try {
-        ({ created } = await createRun({ agentId: args.agentId, prompt: KEEP_AWAKE_PROMPT, mode: "agent" }));
+        ({ created } = await createRun({ agentId: args.agentId, prompt: KEEP_AWAKE_PROMPT }));
       } catch (error) {
         if (error instanceof CursorApiError && error.status === 409 && error.code === "agent_busy") {
           refusal = "already_active";
@@ -1523,19 +1540,6 @@ export function registerAgentTools(
         }
       }
 
-      // Read-only follow-ups. Neither may discard a run that was already created.
-      const bounded = async <T>(ms: number, read: () => Promise<T>): Promise<T | undefined> => {
-        const stage = requestScope(ms);
-        try {
-          return await withWaitScope(stage, () => within(stage, read));
-        } catch (error) {
-          if (error instanceof CursorCancelledError || currentRequestSignal()?.aborted === true) throw error;
-          return undefined;
-        } finally {
-          stage.dispose();
-        }
-      };
-      const probe = terminalProbe?.status;
       const terminal = probe === undefined ? undefined : await bounded(KEEP_AWAKE_PROBE_MS, () => probe(args.agentId));
 
       let usage: {
@@ -1573,6 +1577,7 @@ export function registerAgentTools(
         outcome,
         runId: run?.id ?? null,
         runStatus: run?.status ?? null,
+        terminalBefore: terminalBefore ?? null,
         terminal: terminal ?? null,
         usage,
       };

@@ -4034,7 +4034,7 @@ describe("cursor_keep_awake", () => {
     client.callTool({ name: "cursor_keep_awake", arguments: { agentId: "bc-1", waitMs: 0, ...args } });
   const ready: TerminalStatusProbe = { status: async () => "ready" };
 
-  it("sends one fixed agent-mode prompt and reports a finished run, terminal and usage", async () => {
+  it("sends one fixed prompt with no mode and reports a finished run, both terminal reads and usage", async () => {
     api({});
     const probed: string[] = [];
     const client = await connectKeepAwake(policy(["cursor_keep_awake"]), {
@@ -4047,6 +4047,7 @@ describe("cursor_keep_awake", () => {
       outcome: "run_finished",
       runId: "run-1",
       runStatus: "FINISHED",
+      terminalBefore: "ready",
       terminal: "ready",
       usage: {
         inputTokens: 5,
@@ -4062,10 +4063,30 @@ describe("cursor_keep_awake", () => {
     expect(urls()[0]).toBe("https://api.example.test/v1/agents/bc-1/runs");
     expect(JSON.parse(String(posts()[0]![1]!.body))).toEqual({
       prompt: { text: "Reply exactly: READY" },
-      mode: "agent",
     });
     expect(urls().find((u) => u.includes("/usage"))).toContain("runId=run-1");
-    expect(probed).toEqual(["bc-1"]);
+    expect(probed).toEqual(["bc-1", "bc-1"]);
+  });
+
+  it("reads the terminal before the run so a resumed VM differs from one kept awake", async () => {
+    const order: string[] = [];
+    fetchImpl.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST") { order.push("post"); return json({ run: run("CREATING") }); }
+      if (url.includes("/usage")) return json(usagePayload({ rawCostCents: 3 }));
+      return json(run("FINISHED"));
+    });
+    const reads = ["gateway_unavailable", "ready"];
+    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), {
+      status: async () => { order.push("probe"); return reads.shift(); },
+    });
+    const result = await keepAwake(client);
+    expect(order).toEqual(["probe", "post", "probe"]);
+    expect(result.structuredContent).toMatchObject({ terminalBefore: "gateway_unavailable", terminal: "ready" });
+    expect(JSON.parse(text(result).split("\n").find((line) => line.startsWith("{"))!)).toMatchObject({
+      terminalBefore: "gateway_unavailable",
+      terminal: "ready",
+    });
   });
 
   it("reports run_pending without waiting, and reads no usage for an unfinished run", async () => {
@@ -4077,6 +4098,7 @@ describe("cursor_keep_awake", () => {
       outcome: "run_pending",
       runId: "run-1",
       runStatus: "RUNNING",
+      terminalBefore: "ready",
       terminal: "ready",
       usage: null,
     });
@@ -4105,6 +4127,7 @@ describe("cursor_keep_awake", () => {
       outcome: "already_active",
       runId: null,
       runStatus: null,
+      terminalBefore: "gateway_unavailable",
       terminal: "gateway_unavailable",
       usage: null,
     });
@@ -4135,7 +4158,7 @@ describe("cursor_keep_awake", () => {
     const client = await connectKeepAwake(policy(["cursor_keep_awake"]));
     const result = await keepAwake(client);
     expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toMatchObject({ outcome: "run_finished", terminal: null, usage: null });
+    expect(result.structuredContent).toMatchObject({ outcome: "run_finished", terminalBefore: null, terminal: null, usage: null });
   });
 
   it("keeps rawCostCents null when Cursor returns no cost", async () => {
@@ -4163,7 +4186,8 @@ describe("cursor_keep_awake", () => {
     api({});
     const client = await connectKeepAwake(pinned);
     await keepAwake(client);
-    expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ model: { id: "grok-4.6" }, mode: "agent" });
+    expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ model: { id: "grok-4.6" } });
+    expect(JSON.parse(String(posts()[0]![1]!.body))).not.toHaveProperty("mode");
 
     fetchImpl.mockReset();
     fetchImpl.mockResolvedValue(json({
