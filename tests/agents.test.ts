@@ -31,7 +31,7 @@ import {
   resolveEnvironmentBinding,
 } from "../src/policy.js";
 import { registerArtifactTools } from "../src/tools/artifacts.js";
-import { registerAgentTools } from "../src/tools/agents.js";
+import { DEFAULT_RUN_WAIT_MS, KEEP_AWAKE_BUDGET_MS, KEEP_AWAKE_TAIL_MS, registerAgentTools } from "../src/tools/agents.js";
 import type { TerminalStatusProbe } from "../src/tools/terminal.js";
 
 const json = (body: unknown, status = 200) =>
@@ -4087,6 +4087,34 @@ describe("cursor_keep_awake", () => {
       terminalBefore: "gateway_unavailable",
       terminal: "ready",
     });
+  });
+
+  it("keeps the default call inside the client timeout and skips the late terminal read when the budget is gone", async () => {
+    const { probeBefore, probeAfter, usage, create } = KEEP_AWAKE_BUDGET_MS;
+    expect(KEEP_AWAKE_TAIL_MS).toBe(probeBefore + probeAfter + usage + create);
+    // The MCP SDK's default request timeout is 60 s.
+    expect(DEFAULT_RUN_WAIT_MS + KEEP_AWAKE_TAIL_MS).toBeLessThan(60_000);
+
+    let clock = 0;
+    fetchImpl.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST") { clock += DEFAULT_RUN_WAIT_MS + KEEP_AWAKE_TAIL_MS; return json({ run: run("CREATING") }); }
+      if (url.includes("/usage")) return json(usagePayload({ rawCostCents: 3 }));
+      return json(run("FINISHED"));
+    });
+    const reads: string[] = [];
+    const server = new McpServer({ name: "cursor-mcp", version: "test" });
+    const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
+    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), { sleep: async () => {}, now: () => clock }, {
+      status: async () => { reads.push("probe"); return "ready"; },
+    });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "test" });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const result = await keepAwake(client);
+    expect(reads).toEqual(["probe"]);
+    expect(result.structuredContent).toMatchObject({ runId: "run-1", terminalBefore: "ready", terminal: null, usage: null });
+    expect(text(result)).toContain("terminal read after the run was skipped");
   });
 
   it("reports run_pending without waiting, and reads no usage for an unfinished run", async () => {

@@ -199,10 +199,18 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
  * agent run can be and the caller has no prompt to get wrong.
  */
 const KEEP_AWAKE_PROMPT = "Reply exactly: READY";
-/** Time past `waitMs` the tool may spend on creation, both terminal probes and the usage read. */
-const KEEP_AWAKE_TAIL_MS = 65_000;
-const KEEP_AWAKE_PROBE_MS = 20_000;
-const KEEP_AWAKE_USAGE_MS = 10_000;
+/**
+ * Time past `waitMs` the tool may spend. Sized so the default call returns well
+ * inside the MCP client's 60 s request timeout: a caller who times out after
+ * Cursor accepted the run loses its run id.
+ */
+export const KEEP_AWAKE_BUDGET_MS = {
+  create: 6_000,
+  probeBefore: 6_000,
+  probeAfter: 8_000,
+  usage: 5_000,
+};
+export const KEEP_AWAKE_TAIL_MS = Object.values(KEEP_AWAKE_BUDGET_MS).reduce((sum, ms) => sum + ms, 0);
 
 /**
  * Detail reads one `cursor_list_agents` call may spend resolving thin summaries.
@@ -1452,7 +1460,7 @@ export function registerAgentTools(
     config: {
       title: "Cursor Cloud: keep awake",
       description:
-        "Send one minimal run, keeping the conversation mode, to keep a VM up or resume it; terminalBefore vs terminal shows which. Paid; scheduling is the caller's.",
+        "Send one minimal run, keeping the conversation mode, to keep a VM up or resume it. Reports terminal status before and after. Paid; scheduling is the caller's.",
       inputSchema: {
         agentId: AgentId,
         waitMs: z
@@ -1485,6 +1493,8 @@ export function registerAgentTools(
     },
     handler: async (args: { agentId: string; waitMs?: number }) => {
       const waitMs = Math.min(args.waitMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS);
+      const startedAt = hooks.now();
+      const deadline = startedAt + waitMs + KEEP_AWAKE_TAIL_MS;
       // Read-only probes and reads. None may discard a run that was already created.
       const bounded = async <T>(ms: number, read: () => Promise<T>): Promise<T | undefined> => {
         const stage = requestScope(ms);
@@ -1500,7 +1510,7 @@ export function registerAgentTools(
       const probe = terminalProbe?.status;
       // Before the run, so the caller can tell a VM that was already up from one
       // the run resumed. Skipped when the terminal is not configured for the agent.
-      const terminalBefore = probe === undefined ? undefined : await bounded(KEEP_AWAKE_PROBE_MS, () => probe(args.agentId));
+      const terminalBefore = probe === undefined ? undefined : await bounded(KEEP_AWAKE_BUDGET_MS.probeBefore, () => probe(args.agentId));
       // The same path, model pin and policy checks as `cursor_create_run`, once.
       // Nothing here retries it: a refusal below is an answer, not a failure.
       let created: Awaited<ReturnType<typeof createRun>>["created"] | undefined;
@@ -1540,7 +1550,11 @@ export function registerAgentTools(
         }
       }
 
-      const terminal = probe === undefined ? undefined : await bounded(KEEP_AWAKE_PROBE_MS, () => probe(args.agentId));
+      // The run id must reach the caller inside the overall budget, so a slow
+      // creation or poll shortens the later reads and may skip the terminal read.
+      const afterMs = Math.min(KEEP_AWAKE_BUDGET_MS.probeAfter, deadline - hooks.now() - KEEP_AWAKE_BUDGET_MS.usage);
+      const terminalSkipped = probe !== undefined && afterMs < 1_000;
+      const terminal = probe === undefined || terminalSkipped ? undefined : await bounded(afterMs, () => probe(args.agentId));
 
       let usage: {
         inputTokens: number;
@@ -1552,7 +1566,8 @@ export function registerAgentTools(
       } | null = null;
       if (outcome === "run_finished" && run !== undefined) {
         const runId = run.id;
-        const read = await bounded(KEEP_AWAKE_USAGE_MS, () => readUsage(args.agentId, runId));
+        const usageMs = Math.min(KEEP_AWAKE_BUDGET_MS.usage, deadline - hooks.now());
+        const read = usageMs < 1_000 ? undefined : await bounded(usageMs, () => readUsage(args.agentId, runId));
         if (read !== undefined) {
           const entry = read.payload.runs.find((item) => item.id === runId);
           // The query is scoped to the run, so an unlisted run falls back to the
@@ -1587,7 +1602,8 @@ export function registerAgentTools(
           JSON.stringify(structured) +
           (outcome === "agent_archived"
             ? "\nThe agent is archived, so no run was created; unarchive it (cursor_unarchive_agent) first."
-            : ""),
+            : "") +
+          (terminalSkipped ? "\nThe terminal read after the run was skipped because the time budget was used." : ""),
         structured,
         policy,
       });
