@@ -360,11 +360,14 @@ export async function writeLocalFile(final: string, bytes: Buffer, guard: LocalG
 }
 
 /**
- * Make a transfer result fit the response budget without losing what recovery needs. The echoed destination path is
- * the only long field the caller already knows, so it is shortened first and then dropped; `partPath` follows only when
- * it alone cannot fit, leaving `partId` (the staging name is `<destination>.cursor-mcp-<partId>.part`).
+ * Make a transfer result fit the response budget without losing what recovery needs. The optional `hint` goes first.
+ * The echoed destination path is the only long field the caller already knows, so it is shortened next and then
+ * dropped; `partPath` follows only when it alone cannot fit, leaving `partId` (the staging name is
+ * `<destination>.cursor-mcp-<partId>.part`).
  */
-export function fitTransferResult(result: Record<string, unknown>, maxBytes: number): Record<string, unknown> {
+export function fitTransferResult(full: Record<string, unknown>, maxBytes: number): Record<string, unknown> {
+  if (terminalCost(full) <= maxBytes) return full;
+  const { hint: _hint, ...result } = full;
   if (terminalCost(result) <= maxBytes) return result;
   let fit = result;
   if (typeof result.remotePath === 'string') {

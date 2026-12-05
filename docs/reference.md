@@ -714,6 +714,17 @@ requests precisely so the `Authorization` header cannot follow an API-supplied U
 elsewhere. **That URL is itself a bearer credential for the object** — do not pass it to a
 third-party fetcher and do not paste it anywhere durable.
 
+To collect a job's deliverables with no terminal access: ask the job, in its prompt, to
+save its outputs under a job-specific folder such as `/opt/cursor/artifacts/<job-id>/`;
+list them with `cursor_list_artifacts`; then pass the exact `artifacts/...` path it
+returns to `cursor_get_artifact_url`. Keep the folder job-specific because the list covers
+the whole agent, not one run, so it can include files from earlier jobs. Without a
+truncation note, an empty list means only that the API returned none yet. With one, the
+listing may omit the path you want, even when it shows none: raise `maxResponseBytes`
+before treating the file as absent. For other VM files (logs, telemetry, crash
+dumps), `cursor_vm_get_file` reads any path when the terminal file grant is configured;
+see [File transfer](terminal.md#file-transfer).
+
 **Bounded activity is optional.** `cursor_tail_run` reads an excerpt and returns a
 resume cursor, with REST status checked separately. It consumes at most 1 MiB of
 stream input and 200 events per call, with bounded text and a 45-second total

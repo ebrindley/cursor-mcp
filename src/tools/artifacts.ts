@@ -57,7 +57,7 @@ export function registerArtifactTools(
     config: {
       title: "Cursor Cloud: list artifacts",
       description:
-        "List files an agent saved to its workspace artifacts directory. Code changes land on the branch, not here.",
+        "List files an agent saved under /opt/cursor/artifacts; the way to collect job outputs, with no terminal access needed. Code changes land on the branch.",
       inputSchema: { agentId: AgentId },
       outputSchema: {
         artifacts: z.array(
@@ -76,7 +76,7 @@ export function registerArtifactTools(
       const payload = await client.get(path, ArtifactListSchema);
       return ok({
         source: `GET ${path}`,
-        text: payload.items.map(artifactLine).join("\n") || "(no artifacts)",
+        text: payload.items.map(artifactLine).join("\n") || "(no artifacts: files appear only after something on the VM writes under /opt/cursor/artifacts)",
         structured: {
           artifacts: payload.items.map((a) => ({
             path: a.path,

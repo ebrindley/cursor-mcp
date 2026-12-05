@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { activeProfile, resolveExportRoot, type Policy } from '../config.js';
+import { activeProfile, isToolAllowed, resolveExportRoot, type Policy } from '../config.js';
 import type { AgentScope } from '../agent-scope.js';
 import { TerminalTargets } from '../terminal-targets.js';
 import { currentRequestProgress, currentRequestSignal, independently, requestScope, withWaitScope } from '../request-context.js';
@@ -21,6 +21,11 @@ const FOREGROUND_MS = 45000;
 /** Operations that act on the VM itself rather than on a terminal command or session; registered as `cursor_vm_*`. */
 const VM_OPERATIONS: ReadonlySet<string> = new Set(['status', 'wake', 'put_file', 'get_file']);
 
+/** Pointers to artifacts on the two get_file refusals that artifacts solve; kept here so terminal-transfer.ts names no MCP tools. */
+const GET_FILE_HINTS: Readonly<Record<string, string>> = {
+  remote_file_too_large: 'Over the 1 MiB transfer limit. If the job saved this file under /opt/cursor/artifacts, collect it with cursor_list_artifacts; otherwise ask the job to save it there, or fetch a smaller excerpt.',
+  export_root_not_configured: 'Files the job saved under /opt/cursor/artifacts can be downloaded without an export root: cursor_list_artifacts, then cursor_get_artifact_url.',
+};
 const STREAM_LOSS_HINT = 'Output stream failed; see reason and cleanup. Do not resubmit uncertain work. For future jobs needing results after MCP restart, use caller-owned detached tmux with output and exit-status files, polled by short commands.';
 
 /**
@@ -90,6 +95,8 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     }
     return { agentId };
   };
+  // A hint that names tools this profile hides would send the caller nowhere.
+  const artifactsReachable = isToolAllowed(profile, 'cursor_list_artifacts', true) && isToolAllowed(profile, 'cursor_get_artifact_url', true);
   /** A transfer runs many internal commands, so it has its own ceiling instead of the 45 s foreground budget. */
   const transfer = async (operation: 'put_file' | 'get_file', args: Record<string, unknown>) => {
     // Replacing a remote file is a deletion in effect, so it keeps the deleteEnabled gate that the
@@ -111,7 +118,8 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
           : getFile(env, { exportRoot: resolveExportRoot(policy), remotePath: String(args.remotePath),
             ...(typeof args.localName === 'string' ? { localName: args.localName } : {}) });
       });
-      return render(fitTransferResult({ ...result, agentId: admitted.agentId }, policy.maxResponseBytes));
+      const hint = operation === 'get_file' && artifactsReachable && result.status === 'refused' && 'reason' in result && typeof result.reason === 'string' ? GET_FILE_HINTS[result.reason] : undefined;
+      return render(fitTransferResult({ ...result, agentId: admitted.agentId, ...(hint ? { hint } : {}) }, policy.maxResponseBytes));
     } finally { budget.dispose(); }
   };
   const invokeBounded = async (operation: string, args: Record<string, unknown>) => {
@@ -177,7 +185,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const remotePath = z.string().min(1).max(1024);
   add('put_file', `Upload one local file to an absolute path on the selected Cursor Cloud Agent VM. localPath must be inside the operator-configured vm.files.inputRoot, otherwise the call is refused. Up to ${MAX_TRANSFER_BYTES} bytes. Chunks are positioned writes into a .part file beside the destination, verified by sha256 on the VM, then renamed; an existing destination is refused unless overwrite is true, which also needs deleteEnabled. Pinned to the machine seen at the start: a change stops with status unfinished and the steps done. Rerunning the same call is safe. Results carry counts and digests, never file bytes. No prior status call is needed.`,
     { localPath: z.string().min(1).max(4096), remotePath, overwrite: z.boolean().default(false) }, CREATE, args => transfer('put_file', args));
-  add('get_file', `Download one regular file from the selected Cursor Cloud Agent VM into the configured export root (exportRoot or CURSOR_MCP_EXPORT_ROOT), under <agentId>/files/<localName>. Up to ${MAX_TRANSFER_BYTES} bytes, verified by sha256 locally, never overwriting an existing local file. localName defaults to the remote file name. Pinned to the machine seen at the start. Results carry counts and digests, never file bytes. No prior status call is needed.`,
+  add('get_file', `Download one regular file from the selected VM into the configured export root (exportRoot or CURSOR_MCP_EXPORT_ROOT), under <agentId>/files/<localName>. Up to ${MAX_TRANSFER_BYTES} bytes, verified by sha256 locally, never overwriting an existing file. localName defaults to the remote name. For a job's deliverables, prefer artifacts (cursor_list_artifacts): no terminal grant or 1 MiB cap. Use this for other files, such as logs or telemetry.`,
     { remotePath, localName: z.string().min(1).max(128).optional() }, LOCAL_WRITE, args => transfer('get_file', args));
   const owned = { sessionId, terminalId: z.string().uuid() };
   const sequence = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);

@@ -95,7 +95,15 @@ describe("cursor_list_artifacts", () => {
       name: "cursor_list_artifacts",
       arguments: { agentId: "bc-1" },
     });
-    expect(text(empty)).toContain("(no artifacts)");
+    expect(text(empty)).toContain("files appear only after something on the VM writes under /opt/cursor/artifacts");
+    expect(empty.structuredContent).toEqual({ artifacts: [] });
+  });
+
+  it("describes artifacts as the way to collect job outputs, in under 160 characters", async () => {
+    const client = await connect(fetchImpl, policy(["read:*"]));
+    const tool = (await client.listTools()).tools.find((t) => t.name === "cursor_list_artifacts");
+    expect(tool?.description).toContain("/opt/cursor/artifacts");
+    expect(tool?.description?.length).toBeLessThan(160);
   });
 });
 

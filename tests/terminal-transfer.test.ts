@@ -201,6 +201,43 @@ test('enforces the size cap in both directions before moving any chunk', { timeo
   expect(f.commands).toHaveLength(1);
 });
 
+test('get_file refusals that artifacts solve carry a hint, and the description steers deliverables to artifacts', { timeout: 60000 }, async () => {
+  const f = vm(), exportRoot = join(dir, 'exports');
+  mkdirSync(exportRoot);
+  writeFileSync(f.remote('big.bin'), Buffer.alloc(MAX_TRANSFER_BYTES + 1, 2));
+  const connect = async (root: string | undefined, tools = ['*']) => {
+    const server = new McpServer({ name: 'fixture', version: '1' });
+    registerTerminalTools(server, PolicySchema.parse({ ...(root ? { exportRoot: root } : {}), vm: { agentId: 'bc-test', files: { enabled: true } }, terminal: { executeEnabled: true },
+      defaultProfile: 'terminal', profiles: { terminal: { tools } } }), '', f.service);
+    const client = new Client({ name: 'fixture-client', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+    return { client, server };
+  };
+  const withRoot = await connect(exportRoot);
+  try {
+    const big = await withRoot.client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: f.remote('big.bin') } });
+    expect(big.structuredContent).toMatchObject({ status: 'refused', reason: 'remote_file_too_large', hint: expect.stringContaining('cursor_list_artifacts') });
+    const description = (await withRoot.client.listTools()).tools.find(tool => tool.name === 'cursor_vm_get_file')!.description!;
+    expect(description).toContain('logs or telemetry');
+    // Length of the description before the artifacts pointer was added; it must not grow.
+    expect(description.length).toBeLessThanOrEqual(432);
+  } finally { await withRoot.client.close(); await withRoot.server.close(); }
+  // An inherited export root would let this case write into the operator's real one.
+  vi.stubEnv('CURSOR_MCP_EXPORT_ROOT', '');
+  const noRoot = await connect(undefined);
+  const fileOnly = await connect(undefined, ['cursor_vm_get_file']);
+  try {
+    const result = await noRoot.client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: f.remote('big.bin') } });
+    expect(result.structuredContent).toMatchObject({ status: 'refused', reason: 'export_root_not_configured', hint: expect.stringContaining('cursor_get_artifact_url') });
+    const hidden = await fileOnly.client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: f.remote('big.bin') } });
+    expect(hidden.structuredContent).toMatchObject({ status: 'refused', reason: 'export_root_not_configured' });
+    expect(hidden.structuredContent).not.toHaveProperty('hint');
+  } finally {
+    vi.unstubAllEnvs();
+    await noRoot.client.close(); await noRoot.server.close(); await fileOnly.client.close(); await fileOnly.server.close(); f.service.close();
+  }
+});
+
 test('uploads only from the configured input root', async () => {
   const f = vm(), input = localFile('data.bin', randomBytes(10));
   writeFileSync(join(dir, 'secret.txt'), 'outside');
@@ -487,6 +524,15 @@ test('a transfer result shortens the echoed path first and keeps the part path w
   expect(fit).toMatchObject({ remotePathTruncated: true, partPath: part('/x/data.bin'), renameMayHaveRun: true, destinationChecked: true });
   expect(String(fit.remotePath).startsWith('/ppp')).toBe(true);
   expect(fit.remotePath).not.toBe(long);
+});
+
+test('a transfer result drops the optional hint before touching the destination path', () => {
+  const result = { status: 'refused', operation: 'get_file', remotePath: '/x/' + 'p'.repeat(200), reason: 'remote_file_too_large', hint: 'h'.repeat(300) };
+  const { hint: _hint, ...bare } = result;
+  const budget = terminalCost(bare);
+  expect(terminalCost(result)).toBeGreaterThan(budget);
+  expect(fitTransferResult(result, budget)).toEqual(bare);
+  expect(fitTransferResult(result, budget + 1000)).toEqual(result);
 });
 
 test('a pinned step waits for the machine verdict only as long as the transfer has left', { timeout: 20000 }, async () => {
