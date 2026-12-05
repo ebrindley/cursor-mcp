@@ -268,9 +268,11 @@ test('tools register only with the grants execute needs, and put and get run thr
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    expect((await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } })).structuredContent)
-      .toMatchObject({ status: 'not_retained' });
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    // A pinned target refuses another agent before any bytes move.
+    expect((await client.callTool({ name: 'cursor_terminal_put_file', arguments: { agentId: 'bc-other', localPath: 'data.bin', remotePath: f.remote('data.bin') } })).structuredContent)
+      .toMatchObject({ status: 'target_mismatch', agentId: 'bc-other' });
+    expect(existsSync(f.remote('data.bin'))).toBe(false);
+    // No prior status, wake or session_list: the transfer acquires its own context.
     const put = await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } });
     expect(put.structuredContent).toMatchObject({ status: 'transferred', agentId: 'bc-test', bytes: bytes.length });
     expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);

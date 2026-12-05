@@ -54,26 +54,33 @@ export class TerminalTargets {
     } finally { observer.dispose(); signal?.removeEventListener('abort', cancel); }
   }
 
+  /** Returns the retained context, creating one only when `create` is set and capacity allows. */
+  private acquire(agentId: string, create: boolean): RetainedTarget | { refusal: { status: string; agentId: string; maxTargets?: number; retainedTargets?: number } } {
+    let target = this.targets.get(agentId);
+    if (target) return target;
+    if (!create) return { refusal: { status: 'not_retained', agentId } };
+    let retired: [string, RetainedTarget] | undefined;
+    if (this.targets.size >= this.maxTargets) {
+      retired = [...this.targets.entries()].find(([, value]) => this.canRetire(value));
+      if (!retired) return { refusal: { status: 'target_capacity', agentId, maxTargets: this.maxTargets, retainedTargets: this.targets.size } };
+    }
+    // Admission and reservation are synchronous; factory construction must not perform I/O.
+    target = { ...this.factory(agentId), inFlight: 0 };
+    if (retired) {
+      this.targets.delete(retired[0]);
+      retired[1].terminal.close(); retired[1].sessions.close();
+    }
+    this.targets.set(agentId, target);
+    return target;
+  }
+
   private async dispatch(agentId: string, operation: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (this.closed) return { status: 'closed', agentId };
     if (signal?.aborted) return { status: 'request_cancelled', agentId };
-    let target = this.targets.get(agentId);
-    if (!target) {
-      // A retired session must never be recreated by a stale execute/create request.
-      if (operation !== 'status' && operation !== 'session_list' && operation !== 'wake') return { status: 'not_retained', agentId };
-      let retired: [string, RetainedTarget] | undefined;
-      if (this.targets.size >= this.maxTargets) {
-        retired = [...this.targets.entries()].find(([, value]) => this.canRetire(value));
-        if (!retired) return { status: 'target_capacity', agentId, maxTargets: this.maxTargets, retainedTargets: this.targets.size };
-      }
-      // Admission and reservation are synchronous; factory construction must not perform I/O.
-      target = { ...this.factory(agentId), inFlight: 0 };
-      if (retired) {
-        this.targets.delete(retired[0]);
-        retired[1].terminal.close(); retired[1].sessions.close();
-      }
-      this.targets.set(agentId, target);
-    }
+    // A retired session must never be recreated by a stale execute/create request.
+    const acquired = this.acquire(agentId, operation === 'status' || operation === 'session_list' || operation === 'wake');
+    if ('refusal' in acquired) return acquired.refusal;
+    const target = acquired;
     target.inFlight++;
     try {
       const result = operation.startsWith('session_')
@@ -83,11 +90,13 @@ export class TerminalTargets {
     } finally { target.inFlight--; }
   }
 
-  /** Run `work` against a retained target's command service, counted in flight so the context cannot retire under it. */
+  /** Run `work` against a target's command service, counted in flight so the context cannot retire under it. */
   async withTerminal<T>(agentId: string, work: (terminal: TerminalService) => Promise<T>): Promise<T | { status: string; agentId: string }> {
     if (this.closed) return { status: 'closed', agentId };
-    const target = this.targets.get(agentId);
-    if (!target) return { status: 'not_retained', agentId };
+    // An admitted transfer acquires its context exactly as status does.
+    const acquired = this.acquire(agentId, true);
+    if ('refusal' in acquired) return acquired.refusal;
+    const target = acquired;
     target.inFlight++;
     try { return await work(target.terminal); } finally { target.inFlight--; }
   }
