@@ -31,7 +31,7 @@ import {
   resolveEnvironmentBinding,
 } from "../src/policy.js";
 import { registerArtifactTools } from "../src/tools/artifacts.js";
-import { DEFAULT_RUN_WAIT_MS, KEEP_AWAKE_BUDGET_MS, KEEP_AWAKE_TAIL_MS, registerAgentTools } from "../src/tools/agents.js";
+import { KEEP_AWAKE_DEADLINE_MS, KEEP_AWAKE_REQUEST_BUDGET_MS, MAX_RUN_WAIT_MS, registerAgentTools } from "../src/tools/agents.js";
 import type { TerminalStatusProbe } from "../src/tools/terminal.js";
 
 const json = (body: unknown, status = 200) =>
@@ -4089,31 +4089,63 @@ describe("cursor_keep_awake", () => {
     });
   });
 
-  it("keeps the default call inside the client timeout and skips the late terminal read when the budget is gone", async () => {
-    const { probeBefore, probeAfter, usage, create } = KEEP_AWAKE_BUDGET_MS;
-    expect(KEEP_AWAKE_TAIL_MS).toBe(probeBefore + probeAfter + usage + create);
-    // The MCP SDK's default request timeout is 60 s.
-    expect(DEFAULT_RUN_WAIT_MS + KEEP_AWAKE_TAIL_MS).toBeLessThan(60_000);
+  it("keeps its deadline and request backstop under the client's 60 s timeout", () => {
+    expect(KEEP_AWAKE_DEADLINE_MS).toBeLessThanOrEqual(55_000);
+    expect(KEEP_AWAKE_REQUEST_BUDGET_MS).toBeGreaterThan(KEEP_AWAKE_DEADLINE_MS);
+    expect(KEEP_AWAKE_REQUEST_BUDGET_MS).toBeLessThan(60_000);
+  });
 
-    let clock = 0;
-    fetchImpl.mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (init?.method === "POST") { clock += DEFAULT_RUN_WAIT_MS + KEEP_AWAKE_TAIL_MS; return json({ run: run("CREATING") }); }
-      if (url.includes("/usage")) return json(usagePayload({ rawCostCents: 3 }));
-      return json(run("FINISHED"));
+  /** A keep-awake tool on a fake clock; `onPost` and `probe` advance it by what a slow step would take. */
+  async function connectFakeClock(opts: {
+    onPost: () => void;
+    probe: (call: number) => void;
+    clock: { now: number };
+  }) {
+    const { clock } = opts;
+    let calls = 0;
+    fetchImpl.mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") { opts.onPost(); return json({ run: run("CREATING") }); }
+      return json(run("RUNNING"));
     });
-    const reads: string[] = [];
     const server = new McpServer({ name: "cursor-mcp", version: "test" });
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
-    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), { sleep: async () => {}, now: () => clock }, {
-      status: async () => { reads.push("probe"); return "ready"; },
+    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), {
+      sleep: async (ms: number) => { clock.now += ms; },
+      now: () => clock.now,
+    }, {
+      status: async () => { calls += 1; opts.probe(calls); return "ready"; },
     });
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test", version: "test" });
     await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
-    const result = await keepAwake(client);
-    expect(reads).toEqual(["probe"]);
-    expect(result.structuredContent).toMatchObject({ runId: "run-1", terminalBefore: "ready", terminal: null, usage: null });
+    return { client, probeCalls: () => calls };
+  }
+
+  it("returns the run id inside the deadline in the worst case at the maximum wait", async () => {
+    // 6 s pre-probe, 4 s creation, a run that never finishes: the poll takes what
+    // the deadline leaves and the post-probe gets only the remainder.
+    const clock = { now: 0 };
+    const { client, probeCalls } = await connectFakeClock({
+      clock,
+      onPost: () => { clock.now += 4_000; },
+      probe: (call) => { clock.now += call === 1 ? 6_000 : 4_000; },
+    });
+    const result = await keepAwake(client, { waitMs: MAX_RUN_WAIT_MS });
+    expect(clock.now).toBeLessThanOrEqual(KEEP_AWAKE_DEADLINE_MS);
+    expect(probeCalls()).toBe(2);
+    expect(result.structuredContent).toMatchObject({ outcome: "run_pending", runId: "run-1", terminalBefore: "ready", terminal: "ready" });
+  });
+
+  it("skips the post-probe and still returns the run id when creation used the deadline", async () => {
+    const clock = { now: 0 };
+    const { client, probeCalls } = await connectFakeClock({
+      clock,
+      onPost: () => { clock.now += KEEP_AWAKE_DEADLINE_MS; },
+      probe: () => { clock.now += 6_000; },
+    });
+    const result = await keepAwake(client, { waitMs: MAX_RUN_WAIT_MS });
+    expect(probeCalls()).toBe(1);
+    expect(result.structuredContent).toMatchObject({ outcome: "run_pending", runId: "run-1", terminalBefore: "ready", terminal: null, usage: null });
     expect(text(result)).toContain("terminal read after the run was skipped");
   });
 

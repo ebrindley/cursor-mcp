@@ -200,17 +200,22 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
  */
 const KEEP_AWAKE_PROMPT = "Reply exactly: READY";
 /**
- * Time past `waitMs` the tool may spend. Sized so the default call returns well
- * inside the MCP client's 60 s request timeout: a caller who times out after
- * Cursor accepted the run loses its run id.
+ * One wall-clock deadline for the whole `cursor_keep_awake` call, a margin under
+ * the MCP client's 60 s request timeout: a caller who times out after Cursor
+ * accepted the run loses its run id. The poll and the later reads are sized from
+ * the time left, so a slow probe or creation shortens them instead of the call.
  */
+export const KEEP_AWAKE_DEADLINE_MS = 55_000;
+/** Outer backstop for the request scope, past the deadline and still under 60 s. */
+export const KEEP_AWAKE_REQUEST_BUDGET_MS = 58_000;
+/** Per-read caps; each read also gets no more than the time left. */
 export const KEEP_AWAKE_BUDGET_MS = {
-  create: 6_000,
   probeBefore: 6_000,
   probeAfter: 8_000,
   usage: 5_000,
 };
-export const KEEP_AWAKE_TAIL_MS = Object.values(KEEP_AWAKE_BUDGET_MS).reduce((sum, ms) => sum + ms, 0);
+/** A read with less time than this left is skipped rather than started. */
+const KEEP_AWAKE_MIN_READ_MS = 1_000;
 
 /**
  * Detail reads one `cursor_list_agents` call may spend resolving thin summaries.
@@ -1456,7 +1461,7 @@ export function registerAgentTools(
 
   define({
     name: "cursor_keep_awake",
-    waitBudgetMs: (args: { waitMs?: number }) => (args.waitMs ?? DEFAULT_RUN_WAIT_MS) + KEEP_AWAKE_TAIL_MS,
+    waitBudgetMs: KEEP_AWAKE_REQUEST_BUDGET_MS,
     config: {
       title: "Cursor Cloud: keep awake",
       description:
@@ -1494,7 +1499,8 @@ export function registerAgentTools(
     handler: async (args: { agentId: string; waitMs?: number }) => {
       const waitMs = Math.min(args.waitMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS);
       const startedAt = hooks.now();
-      const deadline = startedAt + waitMs + KEEP_AWAKE_TAIL_MS;
+      const deadline = startedAt + KEEP_AWAKE_DEADLINE_MS;
+      const remaining = () => deadline - hooks.now();
       // Read-only probes and reads. None may discard a run that was already created.
       const bounded = async <T>(ms: number, read: () => Promise<T>): Promise<T | undefined> => {
         const stage = requestScope(ms);
@@ -1510,7 +1516,9 @@ export function registerAgentTools(
       const probe = terminalProbe?.status;
       // Before the run, so the caller can tell a VM that was already up from one
       // the run resumed. Skipped when the terminal is not configured for the agent.
-      const terminalBefore = probe === undefined ? undefined : await bounded(KEEP_AWAKE_BUDGET_MS.probeBefore, () => probe(args.agentId));
+      const terminalBefore = probe === undefined
+        ? undefined
+        : await bounded(Math.min(KEEP_AWAKE_BUDGET_MS.probeBefore, remaining()), () => probe(args.agentId));
       // The same path, model pin and policy checks as `cursor_create_run`, once.
       // Nothing here retries it: a refusal below is an answer, not a failure.
       let created: Awaited<ReturnType<typeof createRun>>["created"] | undefined;
@@ -1535,7 +1543,9 @@ export function registerAgentTools(
           const polled = await pollRun({
             agentId: args.agentId,
             runId: created.run.id,
-            waitMs,
+            // What the deadline leaves after the probe and creation; the caller's
+            // waitMs is a ceiling, not a promise.
+            waitMs: Math.max(0, Math.min(waitMs, remaining())),
             interval: DEFAULT_POLL_INTERVAL_MS,
             assertScope: false,
           });
@@ -1550,10 +1560,11 @@ export function registerAgentTools(
         }
       }
 
-      // The run id must reach the caller inside the overall budget, so a slow
+      // The run id must reach the caller inside the deadline, so a slow probe,
       // creation or poll shortens the later reads and may skip the terminal read.
-      const afterMs = Math.min(KEEP_AWAKE_BUDGET_MS.probeAfter, deadline - hooks.now() - KEEP_AWAKE_BUDGET_MS.usage);
-      const terminalSkipped = probe !== undefined && afterMs < 1_000;
+      const usageReserve = outcome === "run_finished" ? KEEP_AWAKE_BUDGET_MS.usage : 0;
+      const afterMs = Math.min(KEEP_AWAKE_BUDGET_MS.probeAfter, remaining() - usageReserve);
+      const terminalSkipped = probe !== undefined && afterMs < KEEP_AWAKE_MIN_READ_MS;
       const terminal = probe === undefined || terminalSkipped ? undefined : await bounded(afterMs, () => probe(args.agentId));
 
       let usage: {
@@ -1566,8 +1577,8 @@ export function registerAgentTools(
       } | null = null;
       if (outcome === "run_finished" && run !== undefined) {
         const runId = run.id;
-        const usageMs = Math.min(KEEP_AWAKE_BUDGET_MS.usage, deadline - hooks.now());
-        const read = usageMs < 1_000 ? undefined : await bounded(usageMs, () => readUsage(args.agentId, runId));
+        const usageMs = Math.min(KEEP_AWAKE_BUDGET_MS.usage, remaining());
+        const read = usageMs < KEEP_AWAKE_MIN_READ_MS ? undefined : await bounded(usageMs, () => readUsage(args.agentId, runId));
         if (read !== undefined) {
           const entry = read.payload.runs.find((item) => item.id === runId);
           // The query is scoped to the run, so an unlisted run falls back to the
