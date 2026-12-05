@@ -301,7 +301,7 @@ which this server does not do.
 | `cursor_list_builds` | `GET /v1/environments/{id}/builds` | no |
 | `cursor_get_build` | `GET /v1/environments/{id}/builds/{buildId}` | no |
 | `cursor_get_active_build` | `GET /v1/environments/{id}/builds/active` | no |
-| `cursor_get_build_logs` | delegated run in the named environment | yes, it launches one; the log body is off unless `includeText: true` |
+| `cursor_get_build_logs` | `GET /v1/environments/{id}/builds/{buildId}/logs` | no agent; the body is off unless `includeText: true`; writes a file only when an export root is configured, so `read:*` does not grant it |
 | `cursor_trigger_build` | `POST /v1/environments/{id}/builds` | yes, one draft Build, needs `confirm: true` |
 | `cursor_list_owner_actions` | local catalog | no; the exact owner action for Build cancel, activate, deactivate, rollback, Restore, and host-wide trigger |
 | `cursor_qualify_environment` | delegated run in the named environment | yes, it launches one |
@@ -398,18 +398,37 @@ a complete lossless post-list. No write retries or falls back after dispatch: an
 result is `STATE_UNKNOWN`. Team writes need `teamWritesEnabled`, and the compound
 delete-personal-on-team-write option is never exposed.
 
+**Build logs are a REST read.** `cursor_get_build_logs` follows the `cursor` of
+`GET /v1/environments/{id}/builds/{buildId}/logs` and launches no agent. It reads up to
+`maxPages` pages per call (default 5, at most 20), accepts a page of up to 16 MB
+(the one endpoint with a larger body cap than the default 4 MB), and stops at the first
+page whose `complete` is true; `nextCursor` is present on every page, including the last.
+An empty page on a running Build ends the call with `caughtUp: true` rather than
+polling; call again with `nextCursor`. `complete` means complete as of that read: a
+cancelled Build counts as finished when cancellation is requested, and later lines can
+still arrive, so reading again from the returned `nextCursor` picks them up.
+The body is off unless `includeText: true`, and is withheld, with a reason, unless
+every repository the Build recorded is inside the active profile's repositories (a
+Build that recorded none is withheld too). When the fetched text does not fit
+`maxResponseBytes`, the result carries a tail (`inlineIs: "tail"`, with `inlineBytes` and
+`withheldBytes`) and the returned cursor still sits after everything fetched. If an export
+root is configured, the whole fetched text is written to
+`<root>/build-logs/<environmentId>/<buildId>.<digest>.log`, never over an existing file,
+and the result names it; otherwise `export.status` is `not_configured`. A `403
+repository_access` from Cursor returns the Build status with `LOGS_UNAVAILABLE`. A
+`resume` handle from the old delegated read returns `DELEGATION_RETIRED` with its
+agent and run ids; nothing is launched, read, or cancelled.
+
 **Delegated environment diagnostics launch paid cloud work.**
-Inspection, Build logs, and qualification use a bounded agent mission
-in the selected environment. Saved-environment catalog/configuration/history and Build
-list/get/active reads use REST without launching an agent. Each delegated launch is a
+Inspection and qualification use a bounded agent mission
+in the selected environment. Saved-environment catalog/configuration/history, Build
+list/get/active reads, and Build logs use REST without launching an agent. Each delegated launch is a
 secrets-and-egress grant: the environment must be listed under `profiles.*.environments`,
 every repository Cursor reports attaching must be listed under `profiles.*.repos`, and a
 profile that pins `autoCreatePR: true` refuses delegation outright. Delegated operations are not
 annotated read-only, so `read:*` does not grant them. Builds take minutes, so a call does
 not block: it returns `DELEGATION_PENDING` with a `resume` handle you pass back, and nothing
-is remembered for you between those calls beyond an in-process resume handle. Build
-logs come back without their body unless you pass `includeText: true`: install scripts
-print what they print, tokens included. A confirmed `cursor_trigger_build` call checks
+is remembered for you between those calls beyond an in-process resume handle. A confirmed `cursor_trigger_build` call checks
 the environment, recent Builds, the in-progress Build queue, and active runs on
 agents visible to the API key using REST, then submits one draft.
 The default response returns the accepted id immediately. Set `monitorAttempts`

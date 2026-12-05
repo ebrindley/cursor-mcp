@@ -367,7 +367,6 @@ describe("mission arguments", () => {
     expect(() => normalizeMissionRequest({ mission: "get-build" })).toThrow(
       /requires an exact buildId/,
     );
-    expect(() => normalizeMissionRequest({ mission: "build-logs" })).toThrow(PolicyError);
     expect(normalizeMissionRequest({ mission: "list-builds" }).buildId).toBeUndefined();
   });
 

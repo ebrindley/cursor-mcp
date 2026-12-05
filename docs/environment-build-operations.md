@@ -1,7 +1,7 @@
 # Environment Build operations
 
 Build reads and new draft triggers use the public API. The delegated contracts
-below record August 2026 observations and describe existing run handles and logs.
+below record August 2026 observations and describe existing run handles.
 
 ## Per-operation authority
 
@@ -9,7 +9,7 @@ below record August 2026 observations and describe existing run handles and logs
 |---|---|---|
 | List Builds | API-key `cursor_list_builds` | Paginated public read |
 | Monitor an exact Build | API-key `cursor_get_build` | Exact-id public read with bounded polling |
-| Build logs | `delegated-run` `environment-build-logs` | Supported for an exact `buildId` |
+| Build logs | API-key `cursor_get_build_logs` | Cursor-paged public read; no agent is launched |
 | Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft submission using saved configuration and default branches |
 | Cancel an in-progress Build | none | `OWNER_ACTION_REQUIRED` / `CANCEL_BUILD` |
 | Activate / deactivate a Build | none | Owner action; not supported by this adapter |
@@ -146,30 +146,56 @@ Page forward before concluding a row disappeared.
 
 ## Log contract
 
-`environment-build-logs` takes one required `buildId`. Logs cover the Docker
-image build plus clone, install, and setup output, and are retained for about
-**10 days**; older Builds return a retention note with no body. Only Builds of
-the run's own environment are accessible.
+`cursor_get_build_logs` reads `GET /v1/environments/{id}/builds/{buildId}/logs`.
+The log covers the Docker image build plus clone, install, and setup output, as
+two streams merged into one page text, oldest first. Cursor keeps a Build's log
+for 10 days after its last line; after that the first page has empty `text` and
+`complete: true`. No agent is launched, so a Build the key can read is readable
+whether or not it is running.
 
 | Case | Result |
 |---|---|
-| Terminal `SUCCEEDED` Build | Log text may exceed the response budget and be spilled to an in-VM file by the MCP framework; that is not a signed URL. |
-| Mid-flight `IN_PROGRESS` Build | Accepted, but `sizeBytes` 0 with no body. **Progress is not streamable**; logs materialise at terminal state. |
-| Baseline `SKIPPED` Build | Accepted, `sizeBytes` 0, no body, retention note present. |
-| Syntactically plausible nonexistent `buildId` | Rejected as prose not-found, with no body. |
+| Any page | `text`, `nextCursor` (always present, including on the last page), `complete`, `status`. A page never waits for output. |
+| Running Build, nothing new | Empty `text`, `complete: false`. The tool stops after that page with `caughtUp: true`; call again with `nextCursor`. |
+| `complete: true` | The Build had finished before the page was read and the page reached the end of its log. The tool stops paging. |
+| Cancelled Build | Counts as finished once cancellation is requested, so a few lines can arrive after `complete` is true. `complete` is therefore complete as of the read; reading again from the returned `nextCursor` collects late lines. |
+| `403 repository_access` | A repository-limited key read a Build that used a repository outside its limit, recorded none, or has no readable configuration; or a team member lacks access to the environment's repositories. The tool returns the Build status with `LOGS_UNAVAILABLE`. |
+| `404 build_not_found` / `environment_not_found` | An error, as for the other Build reads. |
+| `5xx upstream_error` | Retried by the client with the same cursor. If it persists after some pages were read, the call returns those pages with `stoppedBy: "read_failed"` and the cursor. |
 
-The terminal response is a **mixed envelope**: a prose header naming the log
-scope and a byte count, then log text, then a JSON trailer whose only keys are
-`build`, `environmentDeleted`, and `sizeBytes`.
+**Page size.** A page holds up to 2,000 entries and about 2 MiB from each of
+two streams, which exceeds the client's default 4,000,000-byte body ceiling.
+This endpoint alone is read with a 16,000,000-byte body cap. A call reads at most
+`maxPages` pages (default 5, at most 20) and at most 32 MiB of text, then returns the
+cursor with `stoppedBy`.
 
-**Install and start output are not separated.** There are no `installLog` or
-`startLog` keys; it is one combined install and setup stream.
+**Text is gated.** `includeText` is false by default. Even when true, the body is
+withheld unless the Build recorded at least one repository (`requestedRefs` or
+`repoCommits`) and every one is inside the active profile's repositories, using the
+same visibility rule as the Build projection. The result says why it was withheld and
+nothing is written to the export root in that case.
+
+**Tail, not prefix.** The returned cursor always follows every page the call fetched.
+When the fetched text exceeds `maxResponseBytes`, the inline body is the tail on a line
+boundary (`inlineIs: "tail"`, `inlineBytes`, `withheldBytes`). With an export root
+configured, the whole fetched text is written to
+`<root>/build-logs/<environmentId>/<buildId>.<sha256-prefix>.log`, created exclusively
+and never over an existing file; an identical read reports `reused`. Without one,
+`export.status` is `not_configured` and the earlier bytes are recoverable only by
+reading again from the cursor the call started at.
+
+**Retired delegated reads.** The `environment-build-logs` mission is gone. A `resume`
+handle from it returns `DELEGATION_RETIRED` with its agent and run ids. The tool
+does not read, resume, cancel, or relaunch it.
+
+**Install and start output are not separated.** It is one combined stream.
 
 Log text is untrusted, attacker-influenceable, and can exceed the response
-budget. It must pass the existing sanitize, byte-cap, and untrusted-wrap path
-before it reaches a client, and required identifiers must be emitted before
-optional log text. Sanitization is not credential redaction; do not assume logs
-are free of secrets.
+budget. It passes the existing sanitize, byte-cap, and untrusted-wrap path
+before it reaches a client, and identifiers are emitted before the optional text.
+Cursor redacts secret values as `[REDACTED]` and hides the bodies of its own install
+commands, but sanitization here is not credential redaction; do not assume logs are
+free of secrets. The exported file holds the text as fetched, including ANSI color codes.
 
 ## Cancellation: no-go
 
@@ -291,7 +317,7 @@ the repository list, the full environment JSON, a dashboard link,
 |---|---|
 | Trigger a draft Build from saved configuration | **GO**, API-key draft request, once |
 | Monitor an exact `buildId` to terminal | **GO**, public exact-id read with bounded polling |
-| Fetch sanitized logs | **GO**, terminal only, through the untrusted and byte-cap path |
+| Fetch sanitized logs | **GO**, `cursor_get_build_logs` over REST, running or terminal, through the untrusted and byte-cap path |
 | Cancel an in-progress Build | **NO-GO**, emit `CANCEL_BUILD` |
 | Activate, deactivate, restore, roll back | **NO-GO**, not supported by this adapter |
 | Read the active Build | **GO**, `cursor_get_active_build`; unavailable in delegated inspection |

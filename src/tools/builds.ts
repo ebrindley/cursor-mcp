@@ -13,6 +13,7 @@ import { BuildSchema, BuildPageSchema, ActiveBuildSchema, buildProvenance, publi
 import { READ } from "./annotations.js";
 import { sanitize } from "../untrusted.js";
 import { fitsStructuredResponse, ok } from "./result.js";
+import { registerBuildLogTool } from "./build-logs.js";
 
 // Metadata on public Build rows that downstream tools accept alongside their
 // own required evidence. Keep their row inputs strict so misspellings fail.
@@ -221,5 +222,6 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       });
     },
   })) names.push("cursor_get_active_build");
+  names.push(...registerBuildLogTool(server, client, policy));
   return names;
 }

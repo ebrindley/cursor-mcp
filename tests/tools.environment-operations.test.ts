@@ -123,7 +123,7 @@ async function invoke(
   cliRunner?: CliRunner,
 ) {
   const client = await connect(p, runner, cliRunner);
-  const delegated = ["cursor_inspect_environment", "cursor_get_build_logs", "cursor_trigger_build", "cursor_qualify_environment"].includes(name);
+  const delegated = ["cursor_inspect_environment", "cursor_trigger_build", "cursor_qualify_environment"].includes(name);
   const result = await client.callTool({ name, arguments: { ...(delegated ? { waitMs: 1 } : {}), ...args } });
   return {
     isError: result.isError === true,
@@ -388,9 +388,9 @@ describe("delegation lifecycle", () => {
       environment: ENV_NAME,
     });
     const resume = pending.structured.resume as { agentId: string; runId: string };
-    const result = await invoke(WRITE, runner, "cursor_get_build_logs", {
+    const result = await invoke(WRITE, runner, "cursor_inspect_environment", {
       environment: ENV_NAME,
-      buildId: "bld-1",
+      environmentPublicId: "env-other",
       resume,
     });
     expect(result.isError).toBe(true);
@@ -494,58 +494,6 @@ describe("cursor_inspect_environment", () => {
       environment: ENV_NAME,
     });
     expect(result.structured.identityGate).toBe("ungated");
-  });
-});
-
-describe("cursor_get_build_logs", () => {
-  it("keeps the identifiers when a long body exhausts the response budget", async () => {
-    const { runner } = reporting({
-      mission: "build-logs",
-      logs: { sizeBytes: 44_028, text: "x".repeat(4_000) },
-      builds: { builds: [buildRow()], hasMore: false },
-    });
-    const result = await invoke(
-      policy(["*"], 1_024),
-      runner,
-      "cursor_get_build_logs",
-      { environment: ENV_NAME, buildId: "bld-1", includeText: true },
-    );
-    expect(result.structured.status).toBe("TERMINAL_BODY");
-    expect(result.structured.delegation).toMatchObject({ runId: "run-1" });
-    expect(result.text).toContain("truncated");
-  });
-
-  it("leaves the log body out unless asked, at the delegate and in the result", async () => {
-    const { runner, starts } = reporting({
-      mission: "build-logs",
-      logs: { sizeBytes: 44_028, text: "export NPM_TOKEN=hunter2" },
-      builds: { builds: [buildRow()], hasMore: false },
-    });
-    const result = await invoke(WRITE, runner, "cursor_get_build_logs", {
-      environment: ENV_NAME,
-      buildId: "bld-1",
-    });
-    expect(starts[0]?.request.includeLogText).toBe(false);
-    const rendered = `${result.text}\n${JSON.stringify(result.structured)}`;
-    expect(rendered).not.toContain("hunter2");
-    expect(result.structured.logs).toMatchObject({ sizeBytes: 44_028 });
-  });
-
-  it("calls a mid-flight fetch a state rather than an error", async () => {
-    const { runner } = reporting({
-      mission: "build-logs",
-      logs: { sizeBytes: 0 },
-      builds: {
-        builds: [buildRow({ status: "IN_PROGRESS", userFacingSnapshotId: null })],
-        hasMore: false,
-      },
-    });
-    const result = await invoke(WRITE, runner, "cursor_get_build_logs", {
-      environment: ENV_NAME,
-      buildId: "bld-1",
-    });
-    expect(result.isError).toBe(false);
-    expect(result.structured.status).toBe("IN_PROGRESS_NO_BODY");
   });
 });
 

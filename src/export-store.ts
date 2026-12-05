@@ -19,8 +19,9 @@
  * See docs/run-export.md section 3 for the contract this implements.
  */
 
+import { createHash } from "node:crypto";
 import { link, mkdir, open, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { WaitStoppedError } from "./wait.js";
 import { PolicyError } from "./errors.js";
 
@@ -352,6 +353,86 @@ export async function discardEmptyPartial(paths: ExportPaths): Promise<boolean> 
     () => true,
     () => false,
   );
+}
+
+/** Where one Build log read lands, named by what it holds. */
+export interface BuildLogExport {
+  /** Absolute path of the published file. */
+  path: string;
+  /** Directory relative to the configured root. */
+  dirUnderRoot: string;
+  /** File name; it carries a digest of the text, so a different read is a different file. */
+  name: string;
+}
+
+export interface BuildLogWrite extends BuildLogExport {
+  bytes: number;
+  /** An identical read was already on disk, so nothing was written. */
+  reused: boolean;
+}
+
+/**
+ * Resolve the file for one Build log read.
+ *
+ * Same invariants as `exportPaths`: both identifiers are model-supplied, so they
+ * must match `EXPORT_ID` before they are joined. The digest in the name is what
+ * lets repeated reads of a running Build coexist without any being overwritten.
+ */
+export function buildLogExport(root: string, environmentId: string, buildId: string, digest: string): BuildLogExport {
+  for (const [what, value] of [["environment id", environmentId], ["Build id", buildId]] as const) {
+    if (!EXPORT_ID.test(value)) {
+      throw new PolicyError(
+        `refusing to export: the ${what} is not a safe file name. Export paths are ` +
+          "derived from identifiers matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$.",
+      );
+    }
+  }
+  const base = resolve(root);
+  const dirUnderRoot = join("build-logs", environmentId);
+  const name = `${buildId}.${digest}.log`;
+  const path = join(base, dirUnderRoot, name);
+  const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+  if (resolve(path) !== path || !path.startsWith(prefix)) {
+    throw new PolicyError(`refusing to export: ${path} is not inside the export root`);
+  }
+  return { path, dirUnderRoot, name };
+}
+
+/**
+ * Write a Build log read under the export root, never over an existing file.
+ *
+ * An identical read already on disk is reported as reused rather than refused:
+ * the content is the same bytes, and a re-read of a Build is an ordinary thing
+ * to do. The directory is compared with the resolved root before the write, so
+ * a symlink planted at `build-logs` or at the environment directory is refused.
+ */
+export async function writeBuildLog(
+  root: string,
+  environmentId: string,
+  buildId: string,
+  text: string,
+  stop?: () => string | undefined,
+): Promise<BuildLogWrite> {
+  const buffer = Buffer.from(text, "utf8");
+  const digest = createHash("sha256").update(buffer).digest("hex").slice(0, 16);
+  const target = buildLogExport(root, environmentId, buildId, digest);
+  const dir = dirname(target.path);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const realRoot = await realpath(resolve(root));
+  const realDir = await realpath(dir);
+  if (realDir !== join(realRoot, target.dirUnderRoot)) {
+    throw new PolicyError(
+      `refusing to export: ${dir} resolves to ${realDir}, which is not the expected ` +
+        "directory inside the configured export root. A symlinked directory is never followed.",
+    );
+  }
+  const existing = await stat(target.path).catch(() => undefined);
+  if (existing !== undefined) return { ...target, bytes: existing.size, reused: true };
+  const published = await writeSidecar(target.path, text, stop);
+  if (!published.linked) {
+    throw new PolicyError(published.detail ?? "the Build log was not published");
+  }
+  return { ...target, bytes: buffer.byteLength, reused: false };
 }
 
 function checkStop(stop?: () => string | undefined): void {

@@ -65,7 +65,6 @@ import {
   manualTriggerResidual,
   monitorOutcome,
   projectBuild,
-  projectBuildLogs,
   projectEnvironment,
   qualifyLayers,
   restoreEnvironmentVersionResidual,
@@ -806,97 +805,6 @@ export function registerEnvironmentOperationTools(
   });
 
   define({
-    name: "cursor_get_build_logs",
-    waitBudgetMs: null,
-    config: {
-      title: "Cursor Cloud: get Build logs",
-      description:
-        "Launch or rejoin a Cloud Agent diagnostic to fetch one Build's combined install-and-setup log. Terminal Builds only carry a body; retention is about ten days.",
-      inputSchema: {
-        environment: EnvironmentArg,
-        buildId: BuildIdArg,
-        environmentPublicId: DeclaredIdArg.optional(),
-        includeText: z
-          .boolean()
-          .optional()
-          .describe(
-            "Include the log body. Default false: install scripts print whatever they print, tokens included. Identifiers are emitted before it.",
-          ),
-        resume: ResumeArg,
-        waitMs: WaitArg,
-      },
-      outputSchema: {
-        ...RESULT_OUT,
-        logs: Block.optional(),
-        build: Block.optional(),
-      },
-      annotations: DELEGATED_READ,
-    },
-    handler: async (call: {
-      environment: string;
-      buildId: string;
-      environmentPublicId?: string;
-      includeText?: boolean;
-      resume?: { agentId: string; runId: string };
-      waitMs?: number;
-    }) => {
-      // Off unless asked for, at both ends: the delegate is told not to return
-      // the body, and the projection would drop it anyway.
-      const includeText = call.includeText ?? false;
-      const collected = await collectMission({
-        runner,
-        environment: call.environment,
-        request: request("build-logs", { ...call, includeText }),
-        resume: call.resume,
-        waitMs: call.waitMs,
-      });
-      if (collected.kind !== "report") return delegationResult(collected, policy);
-
-      const report = collected.report;
-      const identity = reportIdentity(report, call.environmentPublicId);
-      const { gate, reported } = identity;
-      if (gate === "failed" || gate === "unreadable") {
-        return identityFailure(
-          {
-            delegation: collected.delegation,
-            declared: call.environmentPublicId,
-            reported,
-            conflicting: identity.conflicting,
-          },
-          policy,
-        );
-      }
-      const environmentId = call.environmentPublicId ?? reported ?? "";
-      const match = findBuild(pagesOf(report), call.buildId, environmentId);
-      const logs = projectBuildLogs({
-        buildId: call.buildId,
-        environmentPublicId: environmentId,
-        logs: report.logs,
-        buildStatus: match.build?.status,
-        includeText,
-      });
-
-      return ok({
-        source: `delegated run ${collected.delegation.runId}`,
-        text: [
-          `${logs.availability}  ${call.buildId}  bytes=${logs.sizeBytes ?? "(unreported)"}`,
-          logs.reason,
-        ].join("\n"),
-        structured: {
-          status: logs.availability,
-          delegation: { ...collected.delegation },
-          ...(match.build === undefined ? {} : { build: { ...match.build } }),
-          evidence: EVIDENCE,
-          // Last: the body is the one field that can exhaust the byte budget on
-          // its own, and every identifier above must survive that.
-          logs: { ...logs },
-        },
-        policy,
-      });
-    },
-  });
-
-  define({
     name: "cursor_trigger_build",
     waitBudgetMs: null,
     config: {
@@ -1423,7 +1331,6 @@ function request(
     pages?: number | undefined;
     monitorAttempts?: number | undefined;
     monitorIntervalSeconds?: number | undefined;
-    includeText?: boolean | undefined;
   },
 ): MissionRequest {
   return {
@@ -1442,6 +1349,5 @@ function request(
     ...(call.monitorIntervalSeconds === undefined
       ? {}
       : { monitorIntervalSeconds: call.monitorIntervalSeconds }),
-    ...(call.includeText === undefined ? {} : { includeLogText: call.includeText }),
   };
 }

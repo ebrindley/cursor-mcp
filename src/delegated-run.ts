@@ -59,7 +59,6 @@ export const MISSIONS = [
   "inspect",
   "list-builds",
   "get-build",
-  "build-logs",
   "trigger-build",
   "qualify",
 ] as const;
@@ -79,7 +78,6 @@ export const BUILD_STATUS_FILTERS = [
 export const MAX_PAGES = 5;
 export const MAX_PAGE_LIMIT = 100;
 export const MAX_MONITOR_ATTEMPTS = 40;
-export const MAX_LOG_BODY_CHARS = 8_000;
 export const MAX_EXPECTED_NAMES = 32;
 /** Longest a tool call will block waiting for a delegate before handing back a handle. */
 export const MAX_WAIT_MS = 300_000;
@@ -96,7 +94,6 @@ export interface MissionRequest {
   pages?: number | undefined;
   monitorAttempts?: number | undefined;
   monitorIntervalSeconds?: number | undefined;
-  includeLogText?: boolean | undefined;
   expectations?: QualificationExpectations | undefined;
 }
 
@@ -289,30 +286,6 @@ export function missionPrompt(request: MissionRequest): string {
       ].join("\n");
     }
 
-    case "build-logs": {
-      const buildId = requireBuildId(request);
-      const body =
-        request.includeLogText === false
-          ? "   Do not put the log body in the report at all; report only its byte count."
-          : `   Put at most the first ${MAX_LOG_BODY_CHARS} characters of the body in the report, and report the full byte count separately.`;
-      return [
-        PREAMBLE,
-        "",
-        `1. Call environment-build-logs with buildId=${buildId}.`,
-        "   An accepted call that returns no body is a normal answer, not an error: logs materialise",
-        "   only at a terminal state, and Builds older than about ten days return a retention note.",
-        body,
-        ...listStep(request, 2),
-        `3. Find the row for buildId ${buildId} so the report carries its status.`,
-        reportContract(
-          '{ "mission": "build-logs", "logs": { "sizeBytes": <the reported byte count>, ' +
-            '"text": <the log body, or omitted>, ' +
-            '"retentionNote": <the retention sentence if there was one>, "notFound": <true only if Cursor did not recognise the buildId> }, ' +
-            '"builds": <the list-environment-builds page> }',
-        ),
-      ].join("\n");
-    }
-
     case "trigger-build": {
       const attempts = request.monitorAttempts ?? 1;
       const interval = request.monitorIntervalSeconds ?? 15;
@@ -448,7 +421,6 @@ export function normalizeMissionRequest(request: MissionRequest): MissionRequest
       "monitorIntervalSeconds",
     );
   }
-  if (request.includeLogText !== undefined) out.includeLogText = request.includeLogText;
 
   if (request.expectations !== undefined) {
     const expectations: QualificationExpectations = {};
@@ -488,10 +460,7 @@ export function normalizeMissionRequest(request: MissionRequest): MissionRequest
 
   // A mission that names a Build cannot run without one: the list has no buildId
   // filter, so the id is the only thing that identifies the target.
-  if (
-    (request.mission === "get-build" || request.mission === "build-logs") &&
-    out.buildId === undefined
-  ) {
+  if (request.mission === "get-build" && out.buildId === undefined) {
     throw new PolicyError(`the ${request.mission} mission requires an exact buildId`);
   }
   return out;

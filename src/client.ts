@@ -86,6 +86,13 @@ export interface RequestOptions {
    * own retry and pacing, so every attempt it counts is an attempt sent.
    */
   retry?: false;
+  /**
+   * Ceiling on this response body, replacing the default. For the one endpoint
+   * whose documented page can exceed it (Build logs: about 2 MiB of text per
+   * stream, two streams, before JSON escaping). Applies to a success body only;
+   * an error body keeps the default ceiling.
+   */
+  maxBodyBytes?: number;
 }
 
 const sleep = delay;
@@ -456,7 +463,7 @@ export class CursorClient {
       // like a write that definitely did not land.
       let text: string;
       try {
-        text = await within(scope, () => this.#readBody(response, method, path, signal));
+        text = await within(scope, () => this.#readBody(response, method, path, signal, response.ok ? options.maxBodyBytes ?? MAX_BODY_BYTES : MAX_BODY_BYTES));
       } catch (error) {
         if (error instanceof CursorContractError) throw error;
         if (scope.stopReason() === "caller_cancelled" || scope.stopReason() === "shutdown") {
@@ -551,15 +558,15 @@ export class CursorClient {
    * Describe a failure without echoing it. A fetch error can carry the full
    * request, headers included, in its message or cause.
    */
-  async #readBody(response: Response, method: Method, path: string, signal?: AbortSignal): Promise<string> {
+  async #readBody(response: Response, method: Method, path: string, signal?: AbortSignal, limit: number = MAX_BODY_BYTES): Promise<string> {
     const declared = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    if (Number.isFinite(declared) && declared > limit) {
       // Release the connection rather than leaving an unread body pinning a
       // keep-alive socket until the agent times it out.
       void response.body?.cancel().catch(() => undefined);
       throw new CursorResponseTooLargeError(
         `${method} ${path} declared ${declared} response bytes, over the ` +
-          `${MAX_BODY_BYTES} limit`, response.status,
+          `${limit} limit`, response.status,
       );
     }
     if (response.body === null) return "";
@@ -574,10 +581,10 @@ export class CursorClient {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > limit) {
         cancel();
         throw new CursorResponseTooLargeError(
-          `${method} ${path} exceeded the ${MAX_BODY_BYTES} response-byte limit`, response.status,
+          `${method} ${path} exceeded the ${limit} response-byte limit`, response.status,
         );
       }
       chunks.push(value);

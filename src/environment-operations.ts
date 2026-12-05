@@ -195,23 +195,6 @@ export const DelegatedTriggerResultSchema = z.looseObject({
 
 export type DelegatedTriggerResult = z.infer<typeof DelegatedTriggerResultSchema>;
 
-/**
- * `environment-build-logs`.
- *
- * One combined install-and-setup stream: there are no `installLog` or `startLog`
- * keys. `sizeBytes` 0 with no body is the honest mid-flight and skipped answer,
- * not a fetch error.
- */
-export const DelegatedLogResultSchema = z.looseObject({
-  sizeBytes: z.number().optional(),
-  text: z.string().optional(),
-  retentionNote: z.string().optional(),
-  notFound: z.boolean().optional(),
-  environmentDeleted: z.boolean().optional(),
-});
-
-export type DelegatedLogResult = z.infer<typeof DelegatedLogResultSchema>;
-
 /** `get-events`. An empty list is indeterminate, never a failed Start. */
 export const DelegatedEventsSchema = z.looseObject({
   count: z.number().optional(),
@@ -280,7 +263,6 @@ export const DelegatedReportSchema = z.looseObject({
   monitorAttempts: z.number().optional(),
   monitorElapsedMs: z.number().optional(),
   monitorDeadlineExceeded: z.boolean().optional(),
-  logs: DelegatedLogResultSchema.optional(),
   events: DelegatedEventsSchema.optional(),
   shell: DelegatedShellReportSchema.optional(),
   notes: z.string().optional(),
@@ -2201,103 +2183,6 @@ function divergences(layers: {
     }
   }
   return out;
-}
-
-/* ------------------------------------------------------------------------- logs */
-
-export type BuildLogAvailability =
-  | "TERMINAL_BODY"
-  | "IN_PROGRESS_NO_BODY"
-  | "SKIPPED_NO_BODY"
-  | "RETENTION_EXPIRED"
-  | "NOT_FOUND"
-  | "UNKNOWN";
-
-export interface BuildLogView {
-  buildId: string;
-  environmentPublicId: string;
-  availability: BuildLogAvailability;
-  available: boolean;
-  /** One stream. There are no separate install and start logs to ask for. */
-  combinedInstallAndStart: true;
-  sizeBytes?: number;
-  reason: string;
-  trust: typeof DELEGATED_TRUST;
-  /**
-   * Log text, last on purpose.
-   *
-   * `ok()` spends one byte budget over the whole structure in key order, so
-   * every identifier above is emitted before a body that can exceed the budget
-   * on its own.
-   */
-  text?: string;
-}
-
-/**
- * Project a log fetch.
- *
- * An empty body is a state, not an error: logs materialise at a terminal state,
- * so a mid-flight fetch is accepted and returns nothing. Retention is about ten
- * days, after which an older Build returns a note and no body.
- */
-export function projectBuildLogs(args: {
-  buildId: string;
-  environmentPublicId: string;
-  logs?: DelegatedLogResult | undefined;
-  /** The Build's own status, when a row for it was read. */
-  buildStatus?: string | undefined;
-  includeText?: boolean | undefined;
-}): BuildLogView {
-  const logs = args.logs;
-  const view: BuildLogView = {
-    buildId: args.buildId,
-    environmentPublicId: args.environmentPublicId,
-    availability: "UNKNOWN",
-    available: false,
-    combinedInstallAndStart: true,
-    reason: "No log result was collected.",
-    trust: DELEGATED_TRUST,
-  };
-  if (logs === undefined) return view;
-  if (logs.sizeBytes !== undefined) view.sizeBytes = logs.sizeBytes;
-
-  if (logs.notFound === true) {
-    view.availability = "NOT_FOUND";
-    view.reason = `Cursor did not recognise buildId ${args.buildId}. Only Builds of the delegated run's own environment are accessible.`;
-    return view;
-  }
-
-  const body = logs.text ?? "";
-  if (body !== "") {
-    view.availability = "TERMINAL_BODY";
-    view.available = true;
-    view.reason =
-      "Logs cover the Docker image build plus clone, install, and setup output as one combined stream.";
-    if (args.includeText !== false) view.text = body;
-    return view;
-  }
-
-  const outcome = args.buildStatus === undefined ? "unknown" : buildOutcome(args.buildStatus);
-  if (outcome === "in-progress") {
-    view.availability = "IN_PROGRESS_NO_BODY";
-    view.reason =
-      "The Build is still running. Progress is not streamable: logs materialise at a terminal state. An empty body here is not a fetch error.";
-    return view;
-  }
-  if (outcome === "skipped") {
-    view.availability = "SKIPPED_NO_BODY";
-    view.reason = "A skipped Build never ran, so it has no log body.";
-    return view;
-  }
-  if (logs.retentionNote !== undefined) {
-    view.availability = "RETENTION_EXPIRED";
-    view.reason =
-      "The fetch was accepted with no body and a retention note. Build logs are retained for about ten days.";
-    return view;
-  }
-  view.reason =
-    "The fetch was accepted and returned no body. That is not treated as success or as failure.";
-  return view;
 }
 
 /* ----------------------------------------------------------- CLI writes */

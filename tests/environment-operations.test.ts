@@ -30,7 +30,6 @@ import {
   manualTriggerResidual,
   monitorOutcome,
   projectBuild,
-  projectBuildLogs,
   projectEnvironment,
   promotionEligibility,
   qualifyLayers,
@@ -743,71 +742,6 @@ describe("qualification", () => {
       },
     });
     expect(result.preparedBuild).toBe("failed");
-  });
-});
-
-describe("Build logs", () => {
-  it("passes a terminal body through with its identifiers first", () => {
-    const view = projectBuildLogs({
-      buildId: "bld-1",
-      environmentPublicId: ENV,
-      logs: { sizeBytes: 44_028, text: "installing" },
-      buildStatus: "SUCCEEDED",
-    });
-    expect(view.availability).toBe("TERMINAL_BODY");
-    expect(view.available).toBe(true);
-    expect(view.combinedInstallAndStart).toBe(true);
-    expect(Object.keys(view).at(-1)).toBe("text");
-  });
-
-  it("omits the body when the caller did not ask for it", () => {
-    const view = projectBuildLogs({
-      buildId: "bld-1",
-      environmentPublicId: ENV,
-      logs: { sizeBytes: 44_028, text: "installing" },
-      buildStatus: "SUCCEEDED",
-      includeText: false,
-    });
-    expect(view.available).toBe(true);
-    expect(view.text).toBeUndefined();
-    expect(view.sizeBytes).toBe(44_028);
-  });
-
-  it("calls a mid-flight empty body a state, not a fetch error", () => {
-    const view = projectBuildLogs({
-      buildId: "bld-1",
-      environmentPublicId: ENV,
-      logs: { sizeBytes: 0 },
-      buildStatus: "IN_PROGRESS",
-    });
-    expect(view.availability).toBe("IN_PROGRESS_NO_BODY");
-    expect(view.reason).toContain("not streamable");
-  });
-
-  it("separates a skipped Build, an expired retention, and an unknown id", () => {
-    expect(
-      projectBuildLogs({
-        buildId: "bld-1",
-        environmentPublicId: ENV,
-        logs: { sizeBytes: 0, retentionNote: "logs are retained for 10 days" },
-        buildStatus: "SKIPPED",
-      }).availability,
-    ).toBe("SKIPPED_NO_BODY");
-    expect(
-      projectBuildLogs({
-        buildId: "bld-1",
-        environmentPublicId: ENV,
-        logs: { sizeBytes: 0, retentionNote: "logs are retained for 10 days" },
-        buildStatus: "SUCCEEDED",
-      }).availability,
-    ).toBe("RETENTION_EXPIRED");
-    expect(
-      projectBuildLogs({
-        buildId: "bld-1",
-        environmentPublicId: ENV,
-        logs: { notFound: true },
-      }).availability,
-    ).toBe("NOT_FOUND");
   });
 });
 
