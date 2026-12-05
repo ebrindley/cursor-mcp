@@ -343,8 +343,10 @@ export class TerminalService {
    *  by ID, takes no result slot, and is reclaimed once its cleanup settles. */
   async runPinned(command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope): Promise<PinnedRun> {
     const commandId = `internal-${randomUUID()}`;
-    const started = await this.dispatch({ operation: 'execute', sessionId: this.sessionId, commandId, command, timeoutMs,
-      ...(expectedFingerprint ? { expectedMachineFingerprint: expectedFingerprint } : {}) }, scope.signal, true);
+    // Admission waits for the fingerprint verdict; running it inside the transfer's scope bounds that wait by what the
+    // transfer has left instead of its own 30 s.
+    const started = await withWaitScope(scope, () => this.dispatch({ operation: 'execute', sessionId: this.sessionId, commandId, command, timeoutMs,
+      ...(expectedFingerprint ? { expectedMachineFingerprint: expectedFingerprint } : {}) }, scope.signal, true));
     const op = this.internals.get(commandId);
     if (!op) return { admitted: false, refusal: String(started.status) };
     while (op.state !== 'finished' && !scope.stopReason()) { try { await sleep(scope, 20); } catch { break; } }

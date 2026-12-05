@@ -39,7 +39,7 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
   const hooks: { beforeRun?: (command: string) => void; lose?: (command: string) => boolean; hang?: (command: string) => boolean;
     holdExit?: (command: string) => Promise<void> | undefined; afterInventory?: () => void;
     // The PTYs ListPtys reports, and spawns whose receipt never arrives although the command ran.
-    inventory?: () => { ptyId: string }[]; loseSpawn?: (command: string) => boolean } = {};
+    inventory?: () => { ptyId: string }[]; loseSpawn?: (command: string) => boolean; hangConnect?: boolean } = {};
   // PTYs whose output was lost for good: the pod no longer has their history, so a reattach finds nothing.
   const reaped = new Set<string>();
   let machine = 'machine-1';
@@ -87,7 +87,9 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
       close() {},
     };
   };
-  const connector: TerminalConnector = { async connect(expected) {
+  const connector: TerminalConnector = { async connect(expected, signal) {
+    // A gateway that never answers, until the caller gives up on it.
+    if (hooks.hangConnect) await new Promise<void>((_, reject) => signal?.addEventListener('abort', () => reject(new TerminalFailure('request_cancelled')), { once: true }));
     if (++connects > switchAfter) machine = 'machine-2';
     if (expected !== undefined && expected !== machine) throw new TerminalFailure('machine_changed');
     return { machineId: machine, peer: peer() };
@@ -395,6 +397,18 @@ test('a transfer whose spawn receipt was lost on a VM with a live shell is relea
   expect(await execute('c')).toMatchObject({ status: 'command' });
   // A reset with nothing to release says nothing about transfers.
   expect(await f.service.handle({ operation: 'reset', sessionId: f.service.sessionId })).not.toHaveProperty('transferReleased');
+});
+
+test('a pinned step waits for the machine verdict only as long as the transfer has left', { timeout: 20000 }, async () => {
+  const f = vm();
+  f.hooks.hangConnect = true;
+  const scope = createWaitScope({ timeoutMs: 300 }), started = performance.now();
+  // The verdict wait used to take its own 30 s allowance, so a spent transfer could sit here for half a minute.
+  const run = await f.service.runPinned('true', 5000, machineFingerprint('machine-1'), scope);
+  scope.dispose();
+  expect(run).toMatchObject({ admitted: true, finished: false });
+  expect(performance.now() - started).toBeLessThan(5000);
+  f.service.close();
 });
 
 test('cancelled transfers leave no result slot behind, so ordinary execute is never refused for capacity', { timeout: 60000 }, async () => {
