@@ -88,13 +88,29 @@ function looseRepoKey(url: string): string {
  * shown only when the profile allows any repository, or when every recorded
  * repository, every repository the environment currently saves, and a recorded
  * checkout for each saved repository all line up inside the profile.
+ *
+ * The saved repositories are today's. Neither the Build nor its history exposes
+ * the set the Build was made from, so a repository removed since then (one whose
+ * clone failed before a checkout was recorded) is invisible to those checks. The
+ * only evidence that today's set is the Build's set is that the environment has
+ * not been updated since the Build was created; anything else fails closed.
  */
 export function logRepositoryScope(
   build: z.infer<typeof BuildSchema>,
   visible: (url: string) => boolean,
-  environment: { unrestricted: boolean; savedRepoUrls: readonly string[] },
+  environment: { unrestricted: boolean; savedRepoUrls: readonly string[]; updatedAt: string },
 ): { established: true } | { established: false; reason: string } {
   if (environment.unrestricted) return { established: true };
+  const builtAt = Date.parse(build.createdAt);
+  const updatedAt = Date.parse(environment.updatedAt);
+  if (!Number.isFinite(builtAt) || !Number.isFinite(updatedAt) || updatedAt > builtAt) {
+    return {
+      established: false,
+      reason:
+        "The environment was updated after this Build started, or its times are unreadable, so the Build's repository " +
+        "set cannot be established from the environment's current repositories.",
+    };
+  }
   const checkedOut = new Set((build.repoCommits ?? []).map(entry => looseRepoKey(entry.repoUrl)));
   if (checkedOut.size === 0) {
     return { established: false, reason: "The Build recorded no checkout, so its log cannot be tied to the active profile's repositories." };
@@ -234,6 +250,7 @@ export function registerBuildLogTool(server: McpServer, client: CursorClient, po
           const scope = logRepositoryScope(row, visible, {
             unrestricted: environmentRepositoriesUnrestricted(profile, environment),
             savedRepoUrls: environment.repos.map(repo => repo.url),
+            updatedAt: environment.updatedAt,
           });
           const retain = includeText && scope.established;
 

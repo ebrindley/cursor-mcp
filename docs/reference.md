@@ -423,8 +423,9 @@ still arrive, so reading again from the returned `nextCursor` picks them up.
 The body is off unless `includeText: true`, and is withheld, with a reason, unless
 the profile allows any repository, or every recorded repository, every repository the
 environment currently saves, and a recorded checkout for each saved repository are all
-inside the profile (a Build's record can be incomplete, for example after a failed second
-clone). When the fetched text does not fit
+inside the profile and the environment has not been updated since the Build was created (a
+Build's record can be incomplete, for example after a failed second clone, and the Build's
+own repository set is not exposed, so a later repository removal fails closed). When the fetched text does not fit
 `maxResponseBytes`, the result carries a tail (`inlineIs: "tail"`, with `inlineBytes` and
 `withheldBytes`) and the returned cursor still sits after everything fetched. If an export
 root is configured, the whole fetched text is written to

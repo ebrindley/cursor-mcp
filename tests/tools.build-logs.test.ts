@@ -145,6 +145,27 @@ describe("cursor_get_build_logs", () => {
     expect(shown.structured.logs).toMatchObject({ textIncluded: true, text: "ok\n" });
   });
 
+  it("withholds the body when the environment changed after the Build, so a removed repository cannot be ruled out", async () => {
+    // The Build was made from repos A and B; B failed before recording a checkout and was removed later.
+    // Today's environment lists only A, and A's checkout is recorded, so the current-set checks alone would pass.
+    const edited = { ...environment, updatedAt: "2026-12-02T00:00:00Z" };
+    const root = await mkdtemp(join(tmpdir(), "build-logs-"));
+    try {
+      const diagnostics = "clone of other/removed failed\\n".repeat(2_000);
+      const { structured } = await invoke({ includeText: true }, () => page(diagnostics), { environment: edited, policy: policy({ exportRoot: root }) });
+      expect(structured.logs.textIncluded).toBe(false);
+      expect(structured.logs.textWithheldReason).toMatch(/updated after this Build started/);
+      expect(JSON.stringify(structured)).not.toContain("clone of");
+      expect(await readdir(root)).toEqual([]);
+      // An unchanged environment, or an unrestricted profile, still reads the same log.
+      const unchanged = await invoke({ includeText: true }, () => page("ok\\n"), { environment: { ...environment, updatedAt: "2026-12-01T00:00:00Z" } });
+      expect(unchanged.structured.logs).toMatchObject({ textIncluded: true });
+      const open = policy({ profiles: { p: { tools: ["*"], repos: ["*"], environments: [{ name: "alpha", publicId: "env-alpha", scope: "personal" }] } } });
+      const unrestricted = await invoke({ includeText: true }, () => page("ok\\n"), { environment: edited, policy: open });
+      expect(unrestricted.structured.logs).toMatchObject({ textIncluded: true, text: "ok\\n" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("shows the body of a Build with no recorded repository only under an unrestricted profile", async () => {
     const open = policy({ profiles: { p: { tools: ["*"], repos: ["*"], environments: [{ name: "alpha", publicId: "env-alpha", scope: "personal" }] } } });
     const bare = build({ requestedRefs: undefined, repoCommits: undefined });
@@ -241,11 +262,13 @@ describe("log helpers", () => {
 
   it("requires a recorded, visible repository to establish scope", () => {
     const visible = (url: string) => url.includes("acme/app");
-    const saved = { unrestricted: false, savedRepoUrls: ["https://github.com/acme/app"] };
+    const saved = { unrestricted: false, savedRepoUrls: ["https://github.com/acme/app"], updatedAt: "2026-10-08T00:00:00Z" };
     expect(logRepositoryScope(build() as never, visible, saved)).toEqual({ established: true });
     expect(logRepositoryScope(build({ requestedRefs: [], repoCommits: [] }) as never, visible, saved).established).toBe(false);
     expect(logRepositoryScope(build({ repoCommits: [{ repoUrl: "https://github.com/x/y", commitSha: "a" }] }) as never, visible, saved).established).toBe(false);
     expect(logRepositoryScope(build({ requestedRefs: [], repoCommits: [] }) as never, visible, { ...saved, unrestricted: true }).established).toBe(true);
+    expect(logRepositoryScope(build() as never, visible, { ...saved, updatedAt: "2026-12-01T00:00:01Z" }).established).toBe(false);
+    expect(logRepositoryScope(build() as never, visible, { ...saved, updatedAt: "not a date" }).established).toBe(false);
   });
 });
 

@@ -175,8 +175,12 @@ withheld unless the profile allows any repository, or all of these hold: the Bui
 recorded at least one checkout (`repoCommits`), every recorded repository
 (`requestedRefs` and `repoCommits`) and every repository the environment currently
 saves is inside the active profile (same visibility rule as the Build projection), and
-a checkout was recorded for each saved repository. A Build's record can be incomplete,
-for example when a second clone failed, so it is not trusted as the full set. The result
+a checkout was recorded for each saved repository, and the environment has not been
+updated since the Build was created. A Build's record can be incomplete, for example when
+a second clone failed, and neither the Build nor its history exposes the repository set it
+was made from, so a repository removed later would otherwise go unseen. An environment
+updated after the Build started therefore fails closed for a limited profile;
+an unrestricted profile is unaffected. The result
 says why the body was withheld and nothing is written to the export root in that case.
 
 **Tail, not prefix.** The returned cursor always follows every page the call fetched.
