@@ -323,11 +323,13 @@ export class TerminalService {
         // Losing the stream before PtyExited is a transport event, not an outcome: reattach from the cursor, or from the
         // start of the PTY's history when the spawn was acknowledged and no event had been observed yet.
         const next = this.resumable(op, outcome.loss) ? await this.recover(op, live, observe, execution) : undefined;
-        if (next) { lost = next.lost; continue; }
+        if (next && 'lost' in next) { lost = next.lost; continue; }
+        // The failure that ended reattachment, such as a rejected rediscovery, is the one worth reporting.
+        const loss = next?.failure ?? outcome.loss;
         if (live()) {
-          op.outputReadFailed = true; op.reason = outcome.loss.code === 'stream_ended_without_exit' ? outcome.loss.code : 'output_read_failed';
-          if (outcome.loss.code !== 'stream_ended_without_exit') {
-            const { code, ...detail } = outcome.loss;
+          op.outputReadFailed = true; op.reason = loss.code === 'stream_ended_without_exit' ? loss.code : 'output_read_failed';
+          if (loss.code !== 'stream_ended_without_exit') {
+            const { code, ...detail } = loss;
             op.streamReason = code; Object.assign(op, detail);
           }
         }
@@ -425,7 +427,8 @@ export class TerminalService {
   /** Reattach a lost stream from its cursor; each connect and each attach consumes one of MAX_REATTACHMENTS. The new
    *  attachment is returned wrapped because awaiting a bare promise here would wait for that attachment's own loss. */
   private async recover(op: Command, live: () => boolean, observe: (peer: TerminalPeer) => Promise<Loss>,
-    scope: WaitScope): Promise<{ lost: Promise<Loss> } | undefined> {
+    scope: WaitScope): Promise<{ lost: Promise<Loss> } | { failure: Loss } | undefined> {
+    let failure: Loss | undefined;
     const stale = op.peer; delete op.peer; stale?.close();
     while (live() && op.reattachments < MAX_REATTACHMENTS) {
       try { await sleep(scope, 1000 * 2 ** op.reattachments++); } catch { return undefined; }
@@ -435,14 +438,19 @@ export class TerminalService {
         if (scope.stopReason() || !live()) connection.peer.close();
         return connection;
       })))); }
-      catch (error) { if (!RESUMABLE.has(error instanceof TerminalFailure ? error.code : '')) return undefined; continue; }
+      catch (error) {
+        if (!(error instanceof TerminalFailure)) return undefined;
+        failure = { code: error.code, ...failureFields(error) };
+        if (!RESUMABLE.has(error.code)) return { failure };
+        continue;
+      }
       if (!live()) { peer.close(); return undefined; }
       op.peer = peer; op.gapCheck = true;
       // With no cursor the replay starts at the PTY's first event; what came before this attachment is unknown.
       if (op.lastEventId === undefined) op.continuityUncertain = true;
       return { lost: observe(peer) };
     }
-    return undefined;
+    return failure ? { failure } : undefined;
   }
 
   private async retryCleanup(op: Command) {

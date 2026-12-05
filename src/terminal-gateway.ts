@@ -149,10 +149,23 @@ export class TerminalGateway implements TerminalPeer {
     // The RPC owner is finite and independent of any one observer.
     const owner = createWaitScope({ timeoutMs: this.requestTimeoutMs, signal, signalReason: 'caller_cancelled' });
     let socket: WebSocket;
-    try { socket = await within(owner, () => this.open()); }
-    catch (error) { owner.dispose(); throw error instanceof WaitStoppedError
-      ? new TerminalFailure(error.reason === 'deadline' ? 'gateway_unavailable' : 'request_cancelled') : error; }
-    if (signal?.aborted || sendGate?.aborted) { owner.dispose(); throw new TerminalFailure('request_cancelled'); }
+    // The send gate also interrupts the wait for the socket, so a cancel never waits on a connection that may not open. Its
+    // listener ends here: after the send boundary a cancel cannot unsend and must not disturb the acknowledgement.
+    let gateAbort: (() => void) | undefined;
+    const gated = sendGate ? new Promise<never>((_, fail) => {
+      gateAbort = () => fail(new TerminalFailure('request_cancelled', false, { operation: method }));
+      if (sendGate.aborted) gateAbort(); else sendGate.addEventListener('abort', gateAbort, { once: true });
+    }) : undefined;
+    gated?.catch(() => {}); // Only the race below observes it.
+    try { socket = await within(owner, () => gated ? Promise.race([this.open(), gated]) : this.open()); }
+    catch (error) {
+      owner.dispose();
+      // Name the RPC whose connection failed, so an attach that never opened is told apart from a failed control-plane call.
+      if (error instanceof WaitStoppedError) throw new TerminalFailure(error.reason === 'deadline' ? 'gateway_unavailable' : 'request_cancelled', false, { operation: method });
+      throw error instanceof TerminalFailure && !error.detail.operation ? new TerminalFailure(error.code, error.submitted, { ...error.detail, operation: method }) : error;
+    }
+    finally { if (gateAbort) sendGate?.removeEventListener('abort', gateAbort); }
+    if (signal?.aborted || sendGate?.aborted) { owner.dispose(); throw new TerminalFailure('request_cancelled', false, { operation: method }); }
     const requestId = randomUUID();
     let body = Buffer.from(JSON.stringify(input));
     if (streaming) { const prefix = Buffer.alloc(5); prefix.writeUInt32BE(body.length, 1); body = Buffer.concat([prefix, body]); }
@@ -187,8 +200,9 @@ export class TerminalGateway implements TerminalPeer {
           if (frame.type === 4) {
             if (status !== undefined || !Number.isInteger(frame.status)) throw new Error();
             status = frame.status as number;
-            if (streaming && status !== 200)
-              return fail(status === 401 || status === 403 ? 'terminal_permission_denied' : 'terminal_rpc_failed');
+            // A denial is settled by its headers, whatever error frame follows, so callers drop the denied connection.
+            if (status === 401 || status === 403) return fail('terminal_permission_denied');
+            if (streaming && status !== 200) return fail('terminal_rpc_failed');
           } else if (frame.type === 3) {
             if (status === undefined || typeof frame.body !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(frame.body)) throw new Error();
             buffer = Buffer.concat([buffer, Buffer.from(frame.body, 'base64')]);

@@ -106,7 +106,7 @@ export class TerminalSessions {
               const exitCode = event.ptyExited.exitCode ?? 0, signal = event.ptyExited.signal ?? 0;
               if (!Number.isInteger(exitCode) || !Number.isInteger(signal) || (signal as number) < 0) throw new Error('invalid_pty_exit');
               this.append(op, op.decoder.end()); op.signal = (signal as number) || null; op.exitCode = signal ? null : exitCode as number;
-              op.state = 'exited'; op.reason = signal ? 'signaled' : 'completed'; op.cleanup = 'process_exited';
+              op.state = 'exited'; this.recordFailure(op, signal ? 'signaled' : 'completed'); op.cleanup = 'process_exited';
             }
             op.lastEventId = event.eventId; op.seen.add(event.eventId);
             if (op.seen.size > 256) op.seen.delete(op.seen.values().next().value!);
@@ -302,7 +302,7 @@ export class TerminalSessions {
       if ((response.ptys as unknown[] | undefined ?? []).some(value => object(value) && value.ptyId === op.ptyId)) throw new TerminalFailure('termination_unconfirmed');
       this.sessions.delete(op.terminalId); return { status: 'closed', cleanup: 'process_not_listed' };
     } catch (error) {
-      op.reason = code(error); op.cleanup = op.reason === 'machine_changed' ? 'machine_changed' : 'termination_unconfirmed';
+      this.recordFailure(op, code(error), failureFields(error)); op.cleanup = op.reason === 'machine_changed' ? 'machine_changed' : 'termination_unconfirmed';
       op.state = op.reason === 'machine_changed' ? 'lost' : 'detached';
       if (op.state === 'detached') op.reconnectGapPossible = true;
       return this.snapshot(op);

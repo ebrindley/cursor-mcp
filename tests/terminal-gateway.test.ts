@@ -537,3 +537,36 @@ test('a send gate aborted after the frame is written neither cancels the RPC nor
   expect(f.socket().sent.filter(frame => frame.type === 2)).toEqual([]);
   f.gateway.close();
 });
+
+test.each([401, 403])('a unary HTTP %i followed by a gateway error frame is still a permission denial', async status => {
+  const f = fixture();
+  try {
+    const pending = f.gateway.unary('SendInput', {});
+    f.socket().respond = frame => {
+      f.socket().frame({ type: 4, requestId: frame.requestId, status });
+      f.socket().frame({ type: 6, requestId: frame.requestId });
+    };
+    expect(await pending.catch(error => error)).toMatchObject({ code: 'terminal_permission_denied', submitted: true,
+      detail: { operation: 'SendInput', httpStatus: status } });
+  } finally { f.gateway.close(); }
+});
+
+test('a send gate aborted while the socket never opens ends the request without waiting for the open to settle', async () => {
+  const gate = new AbortController();
+  const gateway = new TerminalGateway(pod, () => new Socket(60000) as unknown as WebSocket, 120000);
+  try {
+    const pending = gateway.unary('SpawnPty', {}, undefined, undefined, gate.signal);
+    setTimeout(() => gate.abort(), 20);
+    await expect(pending).rejects.toMatchObject({ code: 'request_cancelled', submitted: false, detail: { operation: 'SpawnPty' } });
+  } finally { gateway.close(); }
+});
+
+test('a socket that fails to open names the RPC that needed it', async () => {
+  const gateway = new TerminalGateway(pod, () => {
+    const socket = new Socket(60000); queueMicrotask(() => socket.dispatchEvent(new Event('error'))); return socket as unknown as WebSocket;
+  }, 1000);
+  try {
+    await expect(gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'gateway_unavailable', detail: { operation: 'AttachPty' } });
+  } finally { gateway.close(); }
+});

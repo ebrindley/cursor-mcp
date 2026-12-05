@@ -352,3 +352,21 @@ test('a rejected rediscovery during attach reports its method and status, and a 
   expect(healed).toMatchObject({ state: 'attached', reason: null }); expect(healed).not.toHaveProperty('httpStatus');
   f.service.close();
 });
+
+test('a recovered session that exits, and one whose close fails, replace stale failure details with their own reason', async () => {
+  const f = fixture(), a = await f.create(), b = await f.create(2);
+  for (const [pty, id] of [['pty-1', a.terminalId], ['pty-2', b.terminalId]] as const) {
+    f.dropWith('terminal_rpc_failed', 503, pty);
+    await vi.waitFor(async () => expect((await f.service.handle(f.request('list'))).terminals).toContainEqual({ terminalId: id, state: 'detached' }));
+    expect(await f.service.handle(f.request('attach', { terminalId: id }))).toMatchObject({ state: 'attaching', httpStatus: 503, failedOperation: 'AttachPty' });
+  }
+  f.event({ eventId: 'bye', ptyExited: { exitCode: 0 } });
+  const exited = await f.service.handle(f.request('read', { terminalId: a.terminalId }));
+  expect(exited).toMatchObject({ state: 'exited', reason: 'completed' });
+  expect(exited).not.toHaveProperty('httpStatus'); expect(exited).not.toHaveProperty('failedOperation');
+  f.cleanupFails();
+  const closed = await f.service.handle(f.request('close', { terminalId: b.terminalId }));
+  expect(closed).toMatchObject({ state: 'detached', reason: 'termination_unconfirmed', cleanup: 'termination_unconfirmed' });
+  expect(closed).not.toHaveProperty('httpStatus'); expect(closed).not.toHaveProperty('failedOperation');
+  f.service.close();
+});

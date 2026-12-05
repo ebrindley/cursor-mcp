@@ -1123,3 +1123,17 @@ test('cursor_terminal_cancel accepts forget and releases a stuck command through
     expect(f.calls).toEqual([]);
   } finally { await client.close(); await server.close(); }
 });
+
+test('a rejected rediscovery that ends reattachment is the failure reported, not the attach loss before it', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    await f.service.handle({ ...f.request('execute'), timeoutMs: 300000 }); await f.started();
+    f.data(Buffer.from('one'), 'owned-1');
+    f.failConnect(new TerminalFailure('terminal_permission_denied', false, { operation: 'GetMachine', httpStatus: 403 }));
+    f.breakStream('terminal_rpc_failed', 503);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await f.finished()).toMatchObject({ outputReadFailed: true, reason: 'output_read_failed', streamReason: 'terminal_permission_denied',
+      failedOperation: 'GetMachine', httpStatus: 403, reattachments: 1, cleanup: 'process_not_listed' });
+  } finally { vi.useRealTimers(); f.service.close(); }
+});
