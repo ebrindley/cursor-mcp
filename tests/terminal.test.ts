@@ -28,12 +28,19 @@ function fixture(maxBytes = 65536, maxResults = 32) {
   let onNextInventory: (() => void) | undefined;
   let holdNext = false;
   let releaseConnect: (() => void) | undefined;
+  let holdSpawn = false;
+  let releaseSpawn: (() => void) | undefined;
   // Each connect returns its own peer, as the real connector does, so a superseded one is visible.
   const newPeer = () => {
     const state = { closed: false };
     peers.push(state);
     const peer: TerminalPeer = {
-      async unary(method, _input, submitted, acknowledged) {
+      async unary(method, _input, submitted, acknowledged, sendGate) {
+        // The real gateway checks the gate when its socket opens, after the caller can already have cancelled.
+        if (method === 'SpawnPty' && holdSpawn) {
+          holdSpawn = false; await new Promise<void>(resolve => { releaseSpawn = resolve; });
+          if (sendGate?.aborted) throw new TerminalFailure('request_cancelled');
+        }
         calls.push(method);
         if (method === 'SpawnPty') {
           submitted?.(); present = true;
@@ -69,7 +76,9 @@ function fixture(maxBytes = 65536, maxResults = 32) {
   const request = (operation: string, commandId = 'one') => ({ operation, sessionId: service.sessionId, commandId, command: "printf 'x\ty'\nexit 7", timeoutMs: 10000 });
   return { service, calls, request, attachments, peers, connectSignals,
     event: (event: Record<string, unknown>) => listener!(event),
-    breakStream: (code = 'gateway_disconnected') => rejectStream!(new TerminalFailure(code)),
+    breakStream: (code = 'gateway_disconnected', httpStatus?: number) =>
+      rejectStream!(new TerminalFailure(code, true, httpStatus ? { operation: 'AttachPty', httpStatus } : {})),
+    holdSpawn: () => { holdSpawn = true; }, spawnHeld: () => releaseSpawn !== undefined, releaseSpawn: () => releaseSpawn!(),
     endStream: () => endStream!(),
     failConnect: (...codes: (string | TerminalFailure)[]) => connectFailures.push(...codes),
     holdConnect: () => { holdNext = true; }, connectHeld: () => releaseConnect !== undefined, releaseConnect: () => releaseConnect!(),
@@ -578,9 +587,9 @@ test('empty and unknown PTY events do not interrupt output or completion', async
   expect(f.calls).not.toContain('TerminatePty'); f.service.close();
 });
 
-test.each([['no events', false], ['an event without an id', true]])('stream loss after %s preserves unknown outcome and checks owned-process cleanup', async (_case, idless) => {
+test('stream loss after an event without an id preserves unknown outcome and checks owned-process cleanup', async () => {
   const f = fixture(); await f.service.handle(f.request('execute')); await f.started();
-  if (idless) f.data(Buffer.from('no cursor'));
+  f.data(Buffer.from('no cursor'));
   f.breakStream();
   expect(await f.finished()).toMatchObject({ outputReadFailed: true, commandOutcome: 'unknown', exitCode: null,
     cleanup: 'process_not_listed', reattachments: 0, continuityUncertain: false });
@@ -602,6 +611,124 @@ test('a lost stream reattaches from its cursor and still reports the real exit',
     expect(f.calls).not.toContain('TerminatePty');
     expect(f.peers.every(peer => peer.closed)).toBe(true);
   } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test('a stream lost after the spawn acknowledgement but before any event reattaches without a cursor', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    await f.service.handle({ ...f.request('execute'), timeoutMs: 300000 }); await f.started();
+    f.breakStream();
+    await vi.advanceTimersByTimeAsync(1000); await f.attached(2);
+    expect(f.attachments.at(-1)).toEqual({ ptyId: 'owned' });
+    f.data(Buffer.from('all'), 'owned-1'); f.exit(7, 'owned-2');
+    expect(await f.finished()).toMatchObject({ output: 'all', exitCode: 7, commandOutcome: 'ended', outputReadFailed: false,
+      reattachments: 1, continuityUncertain: true, cleanup: 'process_exited' });
+    expect(f.calls).not.toContain('TerminatePty');
+  } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test.each([502, 503, 504])('HTTP %i at stream headers is transport loss that reattaches within the budget', async status => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    await f.service.handle({ ...f.request('execute'), timeoutMs: 300000 }); await f.started();
+    f.data(Buffer.from('one'), 'owned-1'); f.breakStream('terminal_rpc_failed', status);
+    await vi.advanceTimersByTimeAsync(1000); await f.attached(2);
+    expect(f.attachments.at(-1)).toEqual({ ptyId: 'owned', lastEventId: 'owned-1' });
+    f.exit(0, 'owned-2');
+    expect(await f.finished()).toMatchObject({ exitCode: 0, outputReadFailed: false, reattachments: 1, cleanup: 'process_exited' });
+  } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test('an exhausted 503 reattachment budget reports the failed method, status and stream reason', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    await f.service.handle({ ...f.request('execute'), timeoutMs: 300000 }); await f.started();
+    f.data(Buffer.from('one'), 'owned-1'); f.breakStream('terminal_rpc_failed', 503);
+    await vi.advanceTimersByTimeAsync(1000); await f.attached(2); f.breakStream('terminal_rpc_failed', 503);
+    await vi.advanceTimersByTimeAsync(2000); await f.attached(3); f.breakStream('terminal_rpc_failed', 503);
+    await vi.advanceTimersByTimeAsync(4000); await f.attached(4); f.breakStream('terminal_rpc_failed', 503);
+    expect(await f.finished()).toMatchObject({ outputReadFailed: true, reason: 'output_read_failed', streamReason: 'terminal_rpc_failed',
+      failedOperation: 'AttachPty', httpStatus: 503, reattachments: 3, cleanup: 'process_not_listed' });
+  } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test.each([401, 403])('HTTP %i on attach triggers one rediscovery and a second denial is final', async status => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    await f.service.handle({ ...f.request('execute'), timeoutMs: 300000 }); await f.started();
+    f.breakStream('terminal_permission_denied', status);
+    await vi.advanceTimersByTimeAsync(1000); await f.attached(2);
+    // Each reattachment connects through the connector, which rediscovers the machine and its credentials.
+    expect(f.connectSignals).toHaveLength(2);
+    f.breakStream('terminal_permission_denied', status);
+    expect(await f.finished()).toMatchObject({ outputReadFailed: true, reason: 'output_read_failed', streamReason: 'terminal_permission_denied',
+      failedOperation: 'AttachPty', httpStatus: status, reattachments: 1, cleanup: 'process_not_listed' });
+    expect(f.attachments).toHaveLength(2);
+  } finally { vi.useRealTimers(); f.service.close(); }
+});
+
+test('an HTTP 500 at stream headers is not transport loss and keeps its details', async () => {
+  const f = fixture(); await f.service.handle(f.request('execute')); await f.started();
+  f.breakStream('terminal_rpc_failed', 500);
+  expect(await f.finished()).toMatchObject({ outputReadFailed: true, reason: 'output_read_failed', streamReason: 'terminal_rpc_failed',
+    failedOperation: 'AttachPty', httpStatus: 500, reattachments: 0 });
+  expect(f.attachments).toHaveLength(1); f.service.close();
+});
+
+test('a cancel recorded while the gateway is still opening prevents SpawnPty from being sent', async () => {
+  const f = fixture(); f.holdSpawn();
+  await f.service.handle(f.request('execute'));
+  await vi.waitFor(() => expect(f.spawnHeld()).toBe(true));
+  expect(await f.service.handle(f.request('cancel'))).toMatchObject({ cancelRequested: true });
+  f.releaseSpawn();
+  expect(await f.finished()).toMatchObject({ commandOutcome: 'not_submitted', reason: 'cancelled_before_submission',
+    cleanup: 'not_created', cancelRequested: true });
+  expect(f.calls).not.toContain('SpawnPty'); expect(f.attachments).toHaveLength(0);
+  expect(f.service.retention.activeCommandId).toBeNull(); f.service.close();
+});
+
+test('a cancel that stays pending past the send keeps the acknowledgement and cleans up on the same machine', async () => {
+  const f = fixture(); await f.service.handle(f.request('execute')); await f.started();
+  await f.service.handle(f.request('cancel'));
+  expect(await f.finished()).toMatchObject({ commandOutcome: 'unknown', reason: 'cancel_requested', cleanup: 'process_not_listed' });
+  expect(f.calls).toEqual(['SpawnPty', 'TerminatePty', 'ListPtys']); f.service.close();
+});
+
+test('cancel with forget releases an identity_unknown slot locally, with no remote call and a retained ID', async () => {
+  const f = fixture(); f.failSpawn(); await f.service.handle(f.request('execute')); await f.finished();
+  expect(await f.service.handle({ ...f.request('cancel'), forget: true })).toMatchObject({ status: 'released', commandId: 'one',
+    cleanup: 'identity_unknown', remoteOutcome: 'unknown', commandOutcome: 'unknown' });
+  expect(f.calls).toEqual(['SpawnPty']);
+  expect(f.service.retention).toEqual({ retainedResults: 0, activeCommandId: null });
+  expect(await f.service.handle(f.request('read'))).toMatchObject({ status: 'result_released', commandOutcome: 'unknown' });
+  expect(await f.service.handle(f.request('execute'))).toMatchObject({ status: 'result_released' });
+  expect(await f.service.handle({ ...f.request('execute'), command: 'changed' })).toMatchObject({ status: 'command_id_conflict' });
+  // A late identity for the forgotten command must not start remote cleanup either.
+  f.acknowledgeLateSpawn(); await new Promise(resolve => setTimeout(resolve, 20));
+  expect(f.calls).toEqual(['SpawnPty']);
+  expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ state: 'starting' });
+  await f.started(); f.exit(); await f.finished('two'); f.service.close();
+});
+
+test('cancel with forget releases a machine_changed slot and refuses unresolved or active commands', async () => {
+  const f = fixture(); await f.service.handle(f.request('execute')); await f.started();
+  expect(await f.service.handle({ ...f.request('cancel'), forget: true })).toMatchObject({ status: 'release_not_allowed' });
+  f.changeMachine(); await f.service.handle(f.request('cancel'));
+  expect(await f.finished()).toMatchObject({ cleanup: 'machine_changed' });
+  expect(await f.service.handle({ ...f.request('cancel'), forget: true })).toMatchObject({ status: 'released', cleanup: 'machine_changed', remoteOutcome: 'unknown' });
+  expect(f.calls).not.toContain('TerminatePty');
+  expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ state: 'starting' }); f.service.close();
+});
+
+test('cancel with forget refuses a command whose termination is unconfirmed', async () => {
+  const f = fixture(); await f.service.handle(f.request('execute')); await f.started(); f.failCleanup();
+  await f.service.handle(f.request('cancel')); expect(await f.finished()).toMatchObject({ cleanup: 'termination_unconfirmed' });
+  expect(await f.service.handle({ ...f.request('cancel'), forget: true })).toMatchObject({ status: 'release_not_allowed', cleanup: 'termination_unconfirmed' });
+  expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ status: 'busy' }); f.service.close();
 });
 
 // Replay is exclusive of the cursor, an unknown cursor replays the whole history, and a gap is only reported.
@@ -980,4 +1107,19 @@ test('status probe is offered only when cursor_terminal_status is registered and
   expect(await registerWith(['cursor_terminal_status'], true).status?.('bc-test')).toBe('ready');
   expect(registerWith(['cursor_terminal_read'], true).status).toBeUndefined();
   expect(registerWith(['cursor_terminal_status'], false).status).toBeUndefined();
+});
+
+test('cursor_terminal_cancel accepts forget and releases a stuck command through the real service', async () => {
+  const f = fixture(); f.failSpawn(); await f.service.handle(f.request('execute')); await f.finished();
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_status', 'cursor_terminal_cancel'] } } }), '', f.service);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    await client.callTool({ name: 'cursor_terminal_status', arguments: {} }); f.calls.length = 0;
+    const result = await client.callTool({ name: 'cursor_terminal_cancel', arguments: { sessionId: f.service.sessionId, commandId: 'one', forget: true } });
+    expect(result.structuredContent).toMatchObject({ status: 'released', remoteOutcome: 'unknown', cleanup: 'identity_unknown' });
+    expect(f.calls).toEqual([]);
+  } finally { await client.close(); await server.close(); }
 });

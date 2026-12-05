@@ -471,3 +471,69 @@ test('keepalives need a live socket with a pending stream, so unary-only work, a
     gateway.close(); expect(await stranded).toMatchObject({ code: 'terminal_closed' });
   } finally { vi.useRealTimers(); }
 });
+
+test('two consecutive unanswered keepalives fail the half-open socket streams as gateway_disconnected', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture(10000, 20000);
+    const result = f.gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal).catch(error => error);
+    const socket = f.socket();
+    socket.respond = frame => { if (String(frame.path).endsWith('/AttachPty')) socket.frame({ type: 4, requestId: frame.requestId, status: 200 }); };
+    await vi.advanceTimersByTimeAsync(30000); // First keepalive sent at 20s, timed out at 30s.
+    expect(listPtys(socket)).toHaveLength(1); expect(socket.readyState).toBe(1);
+    await vi.advanceTimersByTimeAsync(30000); // Second sent at 50s, timed out at 60s.
+    expect(listPtys(socket)).toHaveLength(2);
+    expect(await result).toMatchObject({ code: 'gateway_disconnected', submitted: true, detail: { operation: 'AttachPty' } });
+    expect(socket.readyState).toBe(3);
+    f.gateway.close();
+  } finally { vi.useRealTimers(); }
+});
+
+test('an answered keepalive or any received frame resets the missed count', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture(10000, 20000);
+    let ended = false, id = '';
+    const result = f.gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal).catch(error => error).finally(() => { ended = true; });
+    const socket = f.socket();
+    let answer = false;
+    socket.respond = frame => {
+      if (String(frame.path).endsWith('/AttachPty')) { id = String(frame.requestId); socket.frame({ type: 4, requestId: id, status: 200 }); }
+      else if (answer) socket.reply(frame.requestId);
+    };
+    await vi.advanceTimersByTimeAsync(30000); // One miss.
+    answer = true;
+    await vi.advanceTimersByTimeAsync(20000); // The second keepalive is answered, so the count restarts.
+    answer = false;
+    await vi.advanceTimersByTimeAsync(30000); // One miss again, not two.
+    socket.frame({ type: 3, requestId: id, body: encode({ ptyData: { data: '' } }).toString('base64') }); // Traffic resets it.
+    await vi.advanceTimersByTimeAsync(40000); // Keepalive at +20s, timeout at +30s: a single miss.
+    expect(ended).toBe(false); expect(socket.readyState).toBe(1);
+    f.gateway.close(); expect(await result).toMatchObject({ code: 'terminal_closed' });
+  } finally { vi.useRealTimers(); }
+});
+
+test('a send gate aborted while the socket is still opening stops the request before any frame is written', async () => {
+  const gate = new AbortController(), submitted = vi.fn();
+  let socket!: Socket;
+  const gateway = new TerminalGateway(pod, () => { socket = new Socket(50); return socket as unknown as WebSocket; }, 1000);
+  try {
+    const pending = gateway.unary('SpawnPty', {}, submitted, undefined, gate.signal);
+    gate.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'request_cancelled', submitted: false });
+    expect(socket.sent).toEqual([]); expect(submitted).not.toHaveBeenCalled();
+  } finally { gateway.close(); }
+});
+
+test('a send gate aborted after the frame is written neither cancels the RPC nor loses its acknowledgement', async () => {
+  const f = fixture(), gate = new AbortController(), acknowledged = vi.fn();
+  const pending = f.gateway.unary('SpawnPty', {}, undefined, acknowledged, gate.signal);
+  await vi.waitFor(() => expect(f.socket()?.sent.length).toBeGreaterThan(0));
+  const id = f.socket().sent[0]!.requestId;
+  gate.abort();
+  f.socket().reply(id, { ptyId: 'owned' });
+  expect(await pending).toEqual({ ptyId: 'owned' });
+  expect(acknowledged).toHaveBeenCalledWith({ ptyId: 'owned' });
+  expect(f.socket().sent.filter(frame => frame.type === 2)).toEqual([]);
+  f.gateway.close();
+});

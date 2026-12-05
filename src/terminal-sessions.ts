@@ -64,6 +64,12 @@ export class TerminalSessions {
       op.output = op.output.slice(cut);
     }
   }
+  /** Replace one failure's provenance as a unit; fields from an earlier failure must not linger. */
+  private recordFailure(op: Session, reason: string | null, detail: ReturnType<typeof failureFields> = {}) {
+    op.reason = reason; delete op.httpStatus; delete op.failedOperation;
+    if (detail.httpStatus !== undefined) op.httpStatus = detail.httpStatus;
+    if (detail.failedOperation) op.failedOperation = detail.failedOperation;
+  }
   private detach(op: Session) {
     const peer = op.peer; delete op.peer; op.abort?.abort(); delete op.abort; peer?.close();
   }
@@ -82,9 +88,9 @@ export class TerminalSessions {
           }))).peer;
           if (this.closed || op.state === 'closing') { peer.close(); throw new TerminalFailure('terminal_closed'); }
           op.peer = peer; op.abort = new AbortController(); op.state = 'attaching';
-          const disconnected = (reason: string) => {
+          const disconnected = (reason: string, detail?: ReturnType<typeof failureFields>) => {
             if (op.peer !== peer) return;
-            this.detach(op); op.state = 'detached'; op.reason = reason; op.reconnectGapPossible = true; this.notify(op);
+            this.detach(op); op.state = 'detached'; this.recordFailure(op, reason, detail); op.reconnectGapPossible = true; this.notify(op);
           };
           void peer.stream('AttachPty', { ptyId: op.ptyId, ...(op.lastEventId ? { lastEventId: op.lastEventId } : {}) }, event => {
             if (op.peer !== peer) return;
@@ -104,14 +110,14 @@ export class TerminalSessions {
             }
             op.lastEventId = event.eventId; op.seen.add(event.eventId);
             if (op.seen.size > 256) op.seen.delete(op.seen.values().next().value!);
-            if (op.state === 'exited') this.detach(op); else { op.state = 'attached'; op.reason = null; }
+            if (op.state === 'exited') this.detach(op); else { op.state = 'attached'; this.recordFailure(op, null); }
             this.notify(op);
-          }, op.abort.signal).then(() => disconnected('stream_ended_without_exit')).catch(error => disconnected(code(error)));
+          }, op.abort.signal).then(() => disconnected('stream_ended_without_exit')).catch(error => disconnected(code(error), failureFields(error)));
           return peer;
         });
       } finally { scope.dispose(); }
     }).catch(error => {
-      op.reason = code(error); if (op.reason === 'machine_changed') op.state = 'lost';
+      this.recordFailure(op, code(error), failureFields(error)); if (op.reason === 'machine_changed') op.state = 'lost';
       throw error;
     }).finally(() => { delete op.connecting; });
     return op.connecting;
@@ -208,8 +214,11 @@ export class TerminalSessions {
           ...(input ? { inputOutcome: input.outcome, nextInputSequence: op.nextInputSequence } : {}) };
       } catch (error) {
         if (input && error instanceof TerminalFailure && error.submitted) input.outcome = 'unknown';
-        if (['terminal_rpc_timeout', 'deadline'].includes(code(error)) && peer && op.peer === peer) {
-          this.detach(op); op.state = 'detached'; op.reason = 'terminal_rpc_timeout';
+        // A timeout or a 401/403 on this peer leaves it untrustworthy. The next read or attach connects afresh, and
+        // discovery on that connect returns fresh pod credentials.
+        if (['terminal_rpc_timeout', 'deadline', 'terminal_permission_denied'].includes(code(error)) && peer && op.peer === peer) {
+          this.detach(op); op.state = 'detached';
+          this.recordFailure(op, code(error) === 'terminal_permission_denied' ? 'terminal_permission_denied' : 'terminal_rpc_timeout', failureFields(error));
           op.reconnectGapPossible = true; this.notify(op);
         }
         return { status: code(error), ...failureFields(error), ...(input ? { inputOutcome: input.outcome, nextInputSequence: op.nextInputSequence } : {}) };

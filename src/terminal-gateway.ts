@@ -17,8 +17,10 @@ export const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
 export interface TerminalPeer {
+  /** `sendGate` is consulted only until the request frame is written: aborting it before then stops the send, and
+   *  aborting it afterwards never cancels an accepted RPC. */
   unary(method: string, input: Record<string, unknown>, submitted?: () => void,
-    acknowledged?: (value: Record<string, unknown>) => void): Promise<Record<string, unknown>>;
+    acknowledged?: (value: Record<string, unknown>) => void, sendGate?: AbortSignal): Promise<Record<string, unknown>>;
   stream(method: string, input: Record<string, unknown>, event: (value: Record<string, unknown>) => void, signal: AbortSignal): Promise<void>;
   settleAccepted?(): Promise<void>;
   close(): void;
@@ -59,6 +61,7 @@ export class TerminalGateway implements TerminalPeer {
   private readonly pending = new Map<string, { socket: WebSocket; streaming: boolean; frame: (value: Record<string, unknown>) => void; fail: (code: string) => void }>();
   private readonly idle = new Set<() => void>();
   private keepalive: DisposableTimer | undefined;
+  private missedKeepalives = 0;
   constructor(private readonly pod: Pod, private readonly socketFactory: SocketFactory = url => new WebSocket(url),
     private readonly requestTimeoutMs = 10000, private readonly signal?: AbortSignal, private readonly keepaliveMs = 20000) {
     signal?.addEventListener('abort', this.abort, { once: true });
@@ -89,11 +92,12 @@ export class TerminalGateway implements TerminalPeer {
       };
       this.failOpening = failed;
       socket.addEventListener('open', () => {
-        opened = true; openingScope.dispose(); openingScope.signal.removeEventListener('abort', onDeadline); resolve(socket);
+        opened = true; this.missedKeepalives = 0; openingScope.dispose(); openingScope.signal.removeEventListener('abort', onDeadline); resolve(socket);
       }, { once: true });
       socket.addEventListener('error', failed);
       socket.addEventListener('close', failed);
       socket.addEventListener('message', event => {
+        if (this.socket === socket) this.missedKeepalives = 0;
         this.rearm(socket);
         try {
           if (typeof event.data !== 'string' || Buffer.byteLength(event.data) > 2 * 1024 * 1024) throw new Error();
@@ -112,7 +116,8 @@ export class TerminalGateway implements TerminalPeer {
 
   private streams(socket: WebSocket) { return [...this.pending.values()].some(request => request.socket === socket && request.streaming); }
   /** The pod gateway closed a socket idle in both directions for ~60s even with an AttachPty pending (observed 2026-09-16), so an
-   *  idle unary keeps the current socket warm. Keepalive failures are ignored: this prevents that drop, it is not a liveness check. */
+   *  idle unary keeps the current socket warm. One missed keepalive proves nothing; two in a row with no frame between mean the
+   *  socket is half open, and its streams fail as gateway_disconnected so recovery can reattach them. */
   private rearm(socket: WebSocket | undefined = this.socket) {
     if (this.socket !== socket) return;
     this.keepalive?.dispose(); this.keepalive = undefined;
@@ -120,14 +125,26 @@ export class TerminalGateway implements TerminalPeer {
     const timer = schedule(this.keepaliveMs, () => {
       this.keepalive = undefined;
       if (this.disposed || this.socket !== socket || socket.readyState !== 1 || !this.streams(socket)) return;
-      void independently(() => this.unary('ListPtys', {})).catch(() => { /* Its send re-arms the timer; a keepalive failure says nothing about the stream. */ });
+      void independently(() => this.unary('ListPtys', {})).then(() => { if (this.socket === socket) this.missedKeepalives = 0; }, error => {
+        if (this.disposed || this.socket !== socket) return;
+        // Only a timeout says the socket is silent; its own settlement re-arms the next keepalive.
+        this.missedKeepalives = error instanceof TerminalFailure && error.code === 'terminal_rpc_timeout' ? this.missedKeepalives + 1 : 0;
+        if (this.missedKeepalives >= 2) this.halfOpen(socket);
+      });
     });
     timer.unref();
     this.keepalive = timer;
   }
 
+  private halfOpen(socket: WebSocket) {
+    this.missedKeepalives = 0;
+    for (const request of [...this.pending.values()]) if (request.socket === socket && request.streaming) request.fail('gateway_disconnected');
+    try { socket.close(); } catch { /* The streams already failed. */ }
+  }
+
   private async request(method: string, input: Record<string, unknown>, event?: (value: Record<string, unknown>) => void,
-    signal?: AbortSignal, submitted?: () => void, acknowledged?: (value: Record<string, unknown>) => void): Promise<Record<string, unknown>> {
+    signal?: AbortSignal, submitted?: () => void, acknowledged?: (value: Record<string, unknown>) => void,
+    sendGate?: AbortSignal): Promise<Record<string, unknown>> {
     const streaming = event !== undefined;
     // The RPC owner is finite and independent of any one observer.
     const owner = createWaitScope({ timeoutMs: this.requestTimeoutMs, signal, signalReason: 'caller_cancelled' });
@@ -135,7 +152,7 @@ export class TerminalGateway implements TerminalPeer {
     try { socket = await within(owner, () => this.open()); }
     catch (error) { owner.dispose(); throw error instanceof WaitStoppedError
       ? new TerminalFailure(error.reason === 'deadline' ? 'gateway_unavailable' : 'request_cancelled') : error; }
-    if (signal?.aborted) { owner.dispose(); throw new TerminalFailure('request_cancelled'); }
+    if (signal?.aborted || sendGate?.aborted) { owner.dispose(); throw new TerminalFailure('request_cancelled'); }
     const requestId = randomUUID();
     let body = Buffer.from(JSON.stringify(input));
     if (streaming) { const prefix = Buffer.alloc(5); prefix.writeUInt32BE(body.length, 1); body = Buffer.concat([prefix, body]); }
@@ -202,7 +219,7 @@ export class TerminalGateway implements TerminalPeer {
       if (!streaming) owner.signal.addEventListener('abort', stopped, { once: true });
       else owner.dispose(); // Attachment lifetime belongs to its explicit stream signal.
       try {
-        if (signal?.aborted) { abort(); return; }
+        if (signal?.aborted || sendGate?.aborted) { abort(); return; }
         sent = true;
         socket.send(JSON.stringify({ type: 1, requestId, path: `/agent.v1.PtyHostService/${method}`, method: 'POST',
           headers: { 'content-type': streaming ? 'application/connect+json' : 'application/json',
@@ -214,11 +231,11 @@ export class TerminalGateway implements TerminalPeer {
   }
 
   unary(method: string, input: Record<string, unknown>, submitted?: () => void,
-    acknowledged?: (value: Record<string, unknown>) => void) {
+    acknowledged?: (value: Record<string, unknown>) => void, sendGate?: AbortSignal) {
     // Observer cancellation does not cancel an accepted RPC or discard its acknowledgement.
     const observer = requestScope(this.requestTimeoutMs);
     let sent = false;
-    return within(observer, () => independently(() => this.request(method, input, undefined, undefined, () => { sent = true; submitted?.(); }, acknowledged)))
+    return within(observer, () => independently(() => this.request(method, input, undefined, undefined, () => { sent = true; submitted?.(); }, acknowledged, sendGate)))
       .catch(error => { if (error instanceof WaitStoppedError) throw new TerminalFailure(
         error.reason === 'deadline' ? 'terminal_rpc_timeout' : 'request_cancelled', sent, { operation: method }); throw error; })
       .finally(() => observer.dispose());

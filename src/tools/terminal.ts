@@ -115,7 +115,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
       timeoutMs: z.number().int().min(1).max(300000).default(30000) }, DESTRUCTIVE);
   add('read', 'Read retained Cloud Agent VM command output. Follow outputNextOffset (Unicode code points). Request up to 16384 code points per page (default 2000); the response byte budget may return fewer. Retains first 64 KiB; outputTruncated marks loss. outputComplete means process exit observed, not lossless output. not_retained never proves non-execution. result_released means the ID ran, was read to the end and released; it is never run again.',
     { sessionId, commandId: id, outputOffset: z.number().int().min(0).max(65536).default(0), outputLimit: z.number().int().min(1).max(MAX_OUTPUT_CODE_POINTS).default(2000) }, READ);
-  add('cancel', 'Terminate an owned command and verify PTY absence on its original machine. Unknown cleanup can be retried; absence does not prove descendant exit. MCP cancellation is separate.', { sessionId, commandId: id }, CANCEL);
+  add('cancel', 'Terminate an owned command and verify PTY absence on its original machine. Unknown cleanup can be retried; absence does not prove descendant exit. MCP cancellation is separate. forget=true only releases a finished command stuck in cleanup identity_unknown or machine_changed: it makes no remote call, reports remoteOutcome unknown, frees the slot and keeps the ID deduplicated.', { sessionId, commandId: id, forget: z.boolean().default(false) }, CANCEL);
   add('reset', 'Release settled command results and rotate command sessionId. Active or unresolved results carry into the new session. Old session IDs fail; interactive terminals are unaffected.', { sessionId }, CANCEL);
   const owned = { sessionId, terminalId: z.string().uuid() };
   const sequence = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);
@@ -129,7 +129,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const sessionRead = { ...owned, outputOffset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     outputLimit: z.number().int().min(1).max(MAX_OUTPUT_CODE_POINTS).default(2000), waitMs: z.number().int().min(0).max(10000).default(0) };
   add('session_read', 'Read recent 64 KiB with Unicode offsets; request up to 16384 code points per page (default 2000), subject to the response byte budget; follow outputNextOffset. outputGap counts evicted characters; reconnectGapPossible means uncertain continuity. Detached sessions attempt attachment once. waitMs cancellation leaves the shell running.', sessionRead, READ);
-  add('session_attach', 'Reattach an owned terminal using its event cursor, then read output with session_read semantics. Never replays input. No adoption or recovery across MCP restart.', sessionRead, READ);
+  add('session_attach', 'Reattach an owned terminal using its event cursor, then read output with session_read semantics; a detached terminal rediscovers the VM, so it gets fresh gateway credentials after a 401/403. Never replays input. No adoption or recovery across MCP restart.', sessionRead, READ);
   add('session_close', 'Terminate and verify owned PTY absence; retry uncertain cleanup explicitly. forget=true only releases lost/identity-unknown records, reporting remoteOutcome unknown. Healthy terminals cannot be forgotten. MCP shutdown only detaches.', { ...owned, forget: z.boolean().default(false) }, CANCEL);
   if (probe && names.includes('cursor_terminal_status')) {
     probe.status = async (agentId: string) => {

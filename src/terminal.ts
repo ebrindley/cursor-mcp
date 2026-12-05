@@ -6,7 +6,7 @@ import { independently, requestScope, withWaitScope } from './request-context.js
 import { object, TerminalFailure, type TerminalConnector, type TerminalPeer, failureFields } from './terminal-gateway.js';
 
 export type TerminalRequest = { operation: string; sessionId?: string; commandId?: string; command?: string;
-  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number };
+  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number; forget?: boolean };
 type Command = {
   commandId: string; digest: string; state: string; commandOutcome: 'not_submitted' | 'unknown' | 'ended';
   exitCode: number | null; signal: number | null; executionEnded: boolean; outputComplete: boolean; outputReadFailed: boolean;
@@ -14,8 +14,14 @@ type Command = {
   reattachments: number; continuityUncertain: boolean; resumable: boolean; gapCheck: boolean;
   lastEventId?: string; lastSeq?: number; seen: Set<string>;
   bytes: Buffer; machineId?: string; ptyId?: string; peer?: TerminalPeer; wake?: (reason: string) => void;
-  httpStatus?: number; failedOperation?: string; deliveredTo: number; fullyRead: boolean;
+  httpStatus?: number; failedOperation?: string; streamReason?: string; deliveredTo: number; fullyRead: boolean;
+  /** One rediscovery per command answers a 401/403 on attach; a second one is a real denial. */
+  authRecovered?: boolean;
+  /** Released locally with the remote outcome unknown; a late acknowledgement must not start remote cleanup. */
+  forgotten?: boolean;
 };
+/** How an attachment ended before PtyExited: its transport code plus the failed method and HTTP status, when known. */
+type Loss = { code: string } & ReturnType<typeof failureFields>;
 /** What a released command ID keeps: enough to refuse re-execution and report how it ended. */
 type Released = { digest: string; commandOutcome: Command['commandOutcome']; exitCode: number | null; signal: number | null };
 
@@ -26,7 +32,8 @@ const MAX_RELEASED = 4096;
 /** Cleanup states after which no remote process can still belong to the command. machine_changed is excluded: the
  *  original VM was never checked. */
 const RESOLVED_CLEANUP = new Set(['process_exited', 'process_not_listed', 'not_created']);
-/** Transport-class loss only. Cancellation, auth, protocol and reaped-PTY failures are never reattached. */
+/** Transport-class loss only. Cancellation, protocol and reaped-PTY failures are never reattached. Gateway 502/503/504 at
+ *  stream headers count as transport loss, and one 401/403 is answered by rediscovery (see `resumable`). */
 const RESUMABLE = new Set(['stream_ended_without_exit', 'gateway_unavailable', 'gateway_disconnected',
   'gateway_send_failed', 'terminal_connection_failed']);
 /** One owned process at a time. A full session releases its oldest settled, fully read result; a released ID keeps a
@@ -143,6 +150,7 @@ export class TerminalService {
       outputComplete: op.outputComplete, outputReadFailed: op.outputReadFailed, outputTruncated: op.outputTruncated,
       cancelRequested: op.cancelRequested, cleanup: op.cleanup, reason: op.reason,
       ...(op.httpStatus !== undefined ? { httpStatus: op.httpStatus } : {}), ...(op.failedOperation ? { failedOperation: op.failedOperation } : {}),
+      ...(op.streamReason ? { streamReason: op.streamReason } : {}),
       reattachments: op.reattachments, continuityUncertain: op.continuityUncertain,
       output: points.slice(offset, offset + limit).join(''), outputOffset: offset,
       outputNextOffset: offset + points.slice(offset, offset + limit).length, outputLength: points.length };
@@ -189,6 +197,7 @@ export class TerminalService {
         const gone = this.released.get(request.commandId ?? '');
         return gone ? this.releasedResult(request.commandId!, gone) : { status: 'not_retained', sessionId: this.sessionId };
       }
+      if (request.operation === 'cancel' && request.forget === true) return this.forget(op);
       const offset = request.outputOffset ?? 0, limit = request.outputLimit ?? 2000;
       if (!Number.isInteger(offset) || offset < 0 || offset > 65536 || !Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_CODE_POINTS) return { status: 'invalid_request' };
       if (request.operation === 'cancel' && op.state === 'finished' &&
@@ -224,6 +233,19 @@ export class TerminalService {
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
     return this.snapshot(op);
+  }
+
+  /** Local release of a slot that cleanup can no longer resolve (identity unknown, or the machine was replaced). Makes no
+   *  remote call and claims nothing about the process; the ID stays deduplicated through the released record. */
+  private forget(op: Command): Record<string, unknown> {
+    if (this.closed) return { status: 'closed' };
+    if (op.state !== 'finished' || (op.cleanup !== 'identity_unknown' && op.cleanup !== 'machine_changed') ||
+      this.released.size >= MAX_RELEASED) return { status: 'release_not_allowed', commandId: op.commandId, cleanup: op.cleanup };
+    op.forgotten = true;
+    this.results.delete(op.commandId);
+    this.released.set(op.commandId, { digest: op.digest, commandOutcome: op.commandOutcome, exitCode: op.exitCode, signal: op.signal });
+    return { status: 'released', sessionId: this.sessionId, agentId: this.agentId, commandId: op.commandId,
+      commandOutcome: op.commandOutcome, cleanup: op.cleanup, remoteOutcome: 'unknown', exitCode: op.exitCode, signal: op.signal };
   }
 
   /** Record a page delivered after response fitting. Only contiguous pages from offset zero count, so a skipped or
@@ -270,7 +292,7 @@ export class TerminalService {
       if (typeof value.ptyId !== 'string' || !value.ptyId || op.ptyId === value.ptyId) return;
       op.ptyId = value.ptyId;
       // Retain late identities and contain only the command whose execution was already authorized.
-      if (released && !this.closed && op.state === 'finished' &&
+      if (released && !this.closed && !op.forgotten && op.state === 'finished' &&
         (op.cleanup === 'identity_unknown' || op.cleanup === 'process_not_listed')) {
         op.cleanup = 'termination_unconfirmed';
         void independently(() => this.retryCleanup(op));
@@ -284,7 +306,9 @@ export class TerminalService {
       op.peer = connection.peer; op.machineId = connection.machineId;
       if (this.closed || op.cancelRequested) { op.reason = 'cancelled_before_submission'; return; }
       const spawned = await withWaitScope(startup, () => within(startup, () => op.peer!.unary('SpawnPty', { process: { shell: '/bin/bash', args: ['--noprofile', '--norc', '-c', command] },
-        cwd: '/tmp', env: { BASH_ENV: '/dev/null', TERM: 'dumb' }, cols: 80, rows: 24 }, () => { op.commandOutcome = 'unknown'; }, acknowledgeSpawn)
+        cwd: '/tmp', env: { BASH_ENV: '/dev/null', TERM: 'dumb' }, cols: 80, rows: 24 }, () => { op.commandOutcome = 'unknown'; }, acknowledgeSpawn,
+        // A cancel or shutdown that lands while the gateway is still opening must stop the send; afterwards it cannot.
+        attachment.signal)
         .then(value => { acknowledgeSpawn(value); return value; })));
       if (typeof spawned.ptyId !== 'string' || !spawned.ptyId) throw new TerminalFailure('spawn_identity_missing', true);
       op.ptyId = spawned.ptyId; op.state = 'running';
@@ -294,14 +318,19 @@ export class TerminalService {
       execution.signal.addEventListener('abort', () => op.wake?.(execution!.stopReason() === 'shutdown' ? 'server_closed' : 'deadline_exceeded'), { once: true });
       let lost = observe(connection.peer);
       for (;;) {
-        const outcome = await Promise.race([completion.then(reason => ({ reason })), lost.then(code => ({ code }))]);
+        const outcome = await Promise.race([completion.then(reason => ({ reason })), lost.then(loss => ({ loss }))]);
         if ('reason' in outcome) { op.reason = outcome.reason; break; }
-        // Losing the stream before PtyExited is a transport event, not an outcome: reattach from the cursor. Without an
-        // observed cursor there is nothing to resume from, so the loss keeps today's unknown-outcome path.
-        const next = op.resumable && op.lastEventId !== undefined && RESUMABLE.has(outcome.code)
-          ? await this.recover(op, live, observe, execution) : undefined;
+        // Losing the stream before PtyExited is a transport event, not an outcome: reattach from the cursor, or from the
+        // start of the PTY's history when the spawn was acknowledged and no event had been observed yet.
+        const next = this.resumable(op, outcome.loss) ? await this.recover(op, live, observe, execution) : undefined;
         if (next) { lost = next.lost; continue; }
-        if (live()) { op.outputReadFailed = true; op.reason = outcome.code === 'stream_ended_without_exit' ? outcome.code : 'output_read_failed'; }
+        if (live()) {
+          op.outputReadFailed = true; op.reason = outcome.loss.code === 'stream_ended_without_exit' ? outcome.loss.code : 'output_read_failed';
+          if (outcome.loss.code !== 'stream_ended_without_exit') {
+            const { code, ...detail } = outcome.loss;
+            op.streamReason = code; Object.assign(op, detail);
+          }
+        }
         else op.reason = ended ?? (this.closed ? 'server_closed' : 'cancel_requested');
         break;
       }
@@ -309,6 +338,9 @@ export class TerminalService {
       if (error instanceof TerminalFailure && error.submitted) op.commandOutcome = 'unknown';
       op.reason = error instanceof WaitStoppedError ? error.reason : error instanceof TerminalFailure ? error.code : 'terminal_execution_failed';
       Object.assign(op, failureFields(error));
+      // A cancel recorded before the request frame was written keeps its own reason: nothing was submitted.
+      if (error instanceof TerminalFailure && error.code === 'request_cancelled' && !error.submitted && op.commandOutcome === 'not_submitted' &&
+        (op.cancelRequested || this.closed || ended !== undefined)) op.reason = this.closed ? 'server_closed' : 'cancelled_before_submission';
     } finally {
       finishing = true; startup.dispose(); execution?.dispose();
       // The deployed AttachPty stream stays open after PtyExited. Detach explicitly.
@@ -365,21 +397,35 @@ export class TerminalService {
     }
   }
 
-  /** One attachment: resolves with the transport code when its stream ends before PtyExited, and stays pending otherwise. */
-  private observe(op: Command, peer: TerminalPeer, signal: AbortSignal, current: () => boolean): Promise<string> {
-    return new Promise<string>(resolve => {
-      const lost = (code: string) => { if (current() && !op.executionEnded) resolve(code); };
+  /** One attachment: resolves with how its stream ended before PtyExited, and stays pending otherwise. */
+  private observe(op: Command, peer: TerminalPeer, signal: AbortSignal, current: () => boolean): Promise<Loss> {
+    return new Promise<Loss>(resolve => {
+      const lost = (code: string, detail: ReturnType<typeof failureFields> = {}) => { if (current() && !op.executionEnded) resolve({ code, ...detail }); };
       void peer.stream('AttachPty', { ptyId: op.ptyId, ...(op.lastEventId ? { lastEventId: op.lastEventId } : {}) },
         event => { if (current()) this.consume(op, event); }, signal)
         .then(() => lost('stream_ended_without_exit'))
-        .catch(error => lost(error instanceof TerminalFailure ? error.code : 'output_read_failed'));
+        .catch(error => lost(error instanceof TerminalFailure ? error.code : 'output_read_failed', failureFields(error)));
     });
+  }
+
+  /** Whether a lost attachment is worth reattaching. Needs an acknowledged PTY and an unbroken event-ID record (an event
+   *  without an ID leaves nothing to dedupe a replay against). A loss before any event reattaches with no cursor, which
+   *  replays the whole history. */
+  private resumable(op: Command, loss: Loss): boolean {
+    if (!op.resumable || !op.ptyId) return false;
+    if (RESUMABLE.has(loss.code)) return true;
+    if (loss.code === 'terminal_rpc_failed') return loss.httpStatus === 502 || loss.httpStatus === 503 || loss.httpStatus === 504;
+    // Reattaching rediscovers the machine, which returns fresh pod credentials; a second denial is not transient.
+    if (loss.code === 'terminal_permission_denied' && (loss.httpStatus === 401 || loss.httpStatus === 403) && !op.authRecovered) {
+      op.authRecovered = true; return true;
+    }
+    return false;
   }
 
   /** Reattach a lost stream from its cursor; each connect and each attach consumes one of MAX_REATTACHMENTS. The new
    *  attachment is returned wrapped because awaiting a bare promise here would wait for that attachment's own loss. */
-  private async recover(op: Command, live: () => boolean, observe: (peer: TerminalPeer) => Promise<string>,
-    scope: WaitScope): Promise<{ lost: Promise<string> } | undefined> {
+  private async recover(op: Command, live: () => boolean, observe: (peer: TerminalPeer) => Promise<Loss>,
+    scope: WaitScope): Promise<{ lost: Promise<Loss> } | undefined> {
     const stale = op.peer; delete op.peer; stale?.close();
     while (live() && op.reattachments < MAX_REATTACHMENTS) {
       try { await sleep(scope, 1000 * 2 ** op.reattachments++); } catch { return undefined; }
@@ -392,6 +438,8 @@ export class TerminalService {
       catch (error) { if (!RESUMABLE.has(error instanceof TerminalFailure ? error.code : '')) return undefined; continue; }
       if (!live()) { peer.close(); return undefined; }
       op.peer = peer; op.gapCheck = true;
+      // With no cursor the replay starts at the PTY's first event; what came before this attachment is unknown.
+      if (op.lastEventId === undefined) op.continuityUncertain = true;
       return { lost: observe(peer) };
     }
     return undefined;

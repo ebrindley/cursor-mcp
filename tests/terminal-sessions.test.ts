@@ -10,13 +10,17 @@ function fixture(bytes = 65536, capacity = 4) {
   const present = new Set<string>(); let releaseSpawn: (() => void) | undefined; let pauseSpawn = false;
   let counter = 0, failInput = false, failCleanup = false, changed = false, failSpawn = false, hangCleanup = false;
   let timeoutMethod: string | undefined;
+  let deniedMethod: string | undefined;
+  let denyConnect = false;
   let pauseConnect = false, releaseConnect: (() => void) | undefined;
   const connector: TerminalConnector = { async connect(expected) {
     calls.push({ method: 'Connect', input: { expected } });
+    if (denyConnect) { denyConnect = false; throw new TerminalFailure('terminal_permission_denied', false, { operation: 'GetMachine', httpStatus: 403 }); }
     if (pauseConnect) await new Promise<void>(resolve => { releaseConnect = resolve; });
     if (changed && expected) throw new TerminalFailure('machine_changed');
     const peer: TerminalPeer = { async unary(method, input, submitted) {
       calls.push({ method, input }); submitted?.();
+      if (method === deniedMethod) { deniedMethod = undefined; throw new TerminalFailure('terminal_permission_denied', true, { operation: method, httpStatus: 403 }); }
       if (method === timeoutMethod) { timeoutMethod = undefined; throw new TerminalFailure('terminal_rpc_timeout', true); }
       if (method === 'SpawnPty') { if (pauseSpawn) await new Promise<void>(resolve => { releaseSpawn = resolve; }); if (failSpawn) throw new TerminalFailure('gateway_disconnected', true); const ptyId = `pty-${++counter}`; present.add(ptyId); return { ptyId }; }
       if (method === 'SendInput' && failInput) throw new TerminalFailure('gateway_disconnected', true);
@@ -37,10 +41,13 @@ function fixture(bytes = 65536, capacity = 4) {
   return { service, calls, request, pauseSpawn: () => { pauseSpawn = true; }, releaseSpawn: () => releaseSpawn!(),
     pauseConnect: () => { pauseConnect = true; }, releaseConnect: () => { pauseConnect = false; releaseConnect!(); },
     timeoutNext: (method: string) => { timeoutMethod = method; },
+    denyNext: (method: string) => { deniedMethod = method; }, connectDenied: () => { denyConnect = true; },
     inputFails: () => { failInput = true; }, cleanupFails: () => { failCleanup = true; }, hangCleanup: () => { hangCleanup = true; }, recover: () => { failCleanup = false; },
     changed: () => { changed = true; }, spawnFails: () => { failSpawn = true; },
     event: (event: Record<string, unknown>, pty = 'pty-1') => listeners.get(pty)!.event(event),
     drop: (pty = 'pty-1') => listeners.get(pty)!.reject(new TerminalFailure('gateway_disconnected')),
+    dropWith: (code: string, httpStatus: number, pty = 'pty-1') =>
+      listeners.get(pty)!.reject(new TerminalFailure(code, true, { operation: 'AttachPty', httpStatus })),
     async create(sequence = 1) { return service.handle(request('create', { sequence })); },
   };
 }
@@ -296,4 +303,52 @@ test('wait cancellation and MCP shutdown leave shells alive; only shell exit mar
   expect(await f.service.handle(f.request('close', { terminalId, forget: true }))).toMatchObject({ status: 'release_not_allowed' });
   f.releaseSpawn(); expect(await creating).toMatchObject({ creationOutcome: 'submitted' });
   expect((await f.service.handle(f.request('list'))).terminals).toHaveLength(1); f.service.close();
+});
+
+test.each(['input', 'resize'] as const)('a 403 from %s detaches the session and the next attach rediscovers without replaying input', async operation => {
+  const f = fixture(), created = await f.create();
+  f.event({ eventId: 'cursor-1', ptyData: { data: Buffer.from('ready').toString('base64') } });
+  f.denyNext(operation === 'input' ? 'SendInput' : 'ResizePty');
+  const request = f.request(operation, { terminalId: created.terminalId, sequence: 1, data: 'pwd\n', cols: 100, rows: 30 });
+  expect(await f.service.handle(request)).toMatchObject({ status: 'terminal_permission_denied', failedOperation: operation === 'input' ? 'SendInput' : 'ResizePty', httpStatus: 403,
+    ...(operation === 'input' ? { inputOutcome: 'unknown' } : {}) });
+  expect((await f.service.handle(f.request('list'))).terminals).toEqual([{ terminalId: created.terminalId, state: 'detached' }]);
+  expect(f.calls.filter(c => c.method === 'Connect')).toHaveLength(1);
+  expect(await f.service.handle(f.request('attach', { terminalId: created.terminalId }))).toMatchObject({ state: 'attaching', reconnectGapPossible: true });
+  // Reattachment connects through the connector again, which is where credentials are rediscovered.
+  expect(f.calls.filter(c => c.method === 'Connect')).toHaveLength(2);
+  expect(f.calls.filter(c => c.method === 'AttachPty').at(-1)?.input).toEqual({ ptyId: 'pty-1', lastEventId: 'cursor-1' });
+  expect(f.calls.filter(c => c.method === (operation === 'input' ? 'SendInput' : 'ResizePty'))).toHaveLength(1);
+  f.service.close();
+});
+
+test('a detached session keeps the failed stream method, status and reason until it reattaches', async () => {
+  const f = fixture(), created = await f.create(), stop = new AbortController();
+  f.dropWith('terminal_rpc_failed', 503);
+  await vi.waitFor(async () => expect(await f.service.handle(f.request('list'))).toMatchObject({ terminals: [{ state: 'detached' }] }));
+  f.pauseConnect();
+  const reading = f.service.handle(f.request('read', { terminalId: created.terminalId }), stop.signal);
+  await vi.waitFor(() => expect(f.calls.filter(c => c.method === 'Connect')).toHaveLength(2));
+  stop.abort();
+  expect(await reading).toMatchObject({ status: 'request_cancelled', state: 'detached', reason: 'terminal_rpc_failed', failedOperation: 'AttachPty', httpStatus: 503 });
+  f.releaseConnect();
+  await vi.waitFor(async () => expect(await f.service.handle(f.request('list'))).toMatchObject({ terminals: [{ state: 'attaching' }] }));
+  f.event({ eventId: 'cursor-2', ptyData: { data: '' } });
+  const healed = await f.service.handle(f.request('read', { terminalId: created.terminalId }));
+  expect(healed).toMatchObject({ state: 'attached', reason: null }); expect(healed).not.toHaveProperty('httpStatus'); expect(healed).not.toHaveProperty('failedOperation');
+  f.service.close();
+});
+
+test('a rejected rediscovery during attach reports its method and status, and a later attach recovers', async () => {
+  const f = fixture(), created = await f.create();
+  f.drop();
+  await vi.waitFor(async () => expect(await f.service.handle(f.request('list'))).toMatchObject({ terminals: [{ state: 'detached' }] }));
+  f.connectDenied();
+  expect(await f.service.handle(f.request('attach', { terminalId: created.terminalId }))).toMatchObject({ state: 'detached',
+    reason: 'terminal_permission_denied', failedOperation: 'GetMachine', httpStatus: 403 });
+  expect(await f.service.handle(f.request('attach', { terminalId: created.terminalId }))).toMatchObject({ state: 'attaching' });
+  f.event({ eventId: 'cursor-2', ptyData: { data: '' } });
+  const healed = await f.service.handle(f.request('read', { terminalId: created.terminalId }));
+  expect(healed).toMatchObject({ state: 'attached', reason: null }); expect(healed).not.toHaveProperty('httpStatus');
+  f.service.close();
 });
