@@ -13,6 +13,10 @@ import { fitTerminalPage, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS, terminal
 import { ok } from './result.js';
 import { READ, CANCEL, DESTRUCTIVE, REVERSIBLE } from './annotations.js';
 
+/** Profile admission (the AgentScope lookup) has its own slice, so a slow lookup cannot consume the startup and output waits. */
+const ADMISSION_MS = 30000;
+const FOREGROUND_MS = 45000;
+
 const STREAM_LOSS_HINT = 'Output stream failed; see reason and cleanup. Do not resubmit uncertain work. For future jobs needing results after MCP restart, use caller-owned detached tmux with output and exit-status files, polled by short commands.';
 
 /**
@@ -39,10 +43,12 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const profile = activeProfile(policy);
   const id = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
   const sessionId = z.string().uuid();
+  // Execute under profile admission gets the admission slice on top of the usual foreground budget.
+  const foregroundMs = (operation: string) => operation === 'execute' && config.targets === 'profile' ? ADMISSION_MS + FOREGROUND_MS : FOREGROUND_MS;
   const invoke = async (operation: string, args: Record<string, unknown> = {}) => render(await collect(operation, args));
   const collect = async (operation: string, args: Record<string, unknown> = {}) => {
     // Discovery admission has its own 30s slice before wake's precheck/submission/readiness phases.
-    const budget = requestScope(operation === 'wake' ? 95000 + Number(args.waitMs ?? 30000) : 45000);
+    const budget = requestScope(operation === 'wake' ? 95000 + Number(args.waitMs ?? 30000) : foregroundMs(operation));
     let pending: ReturnType<typeof invokeBounded> | undefined;
     try { return await withWaitScope(budget, () => within(budget, () => {
       pending = invokeBounded(operation, args);
@@ -78,9 +84,18 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
       else {
         // Recheck discovery/new work. Owned handles stay usable for output, input and
         // cleanup during an account-API outage; the registry cannot admit them.
-        if (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create'].includes(operation))
-          await scope!.assert(agentId, signal ? { signal } : {});
-        raw = await targets.handle(agentId, operation, args, signal);
+        let refused: Record<string, unknown> | undefined;
+        if (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create'].includes(operation)) {
+          const admission = requestScope(ADMISSION_MS);
+          try { await withWaitScope(admission, () => within(admission, () => scope!.assert(agentId, { signal: admission.signal }))); }
+          catch (error) {
+            if (!(error instanceof WaitStoppedError)) throw error;
+            // Nothing has been submitted when admission itself runs out.
+            refused = { status: error.reason === 'deadline' ? 'deadline' : 'request_cancelled', agentId,
+              ...(operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) };
+          } finally { admission.dispose(); }
+        }
+        raw = refused ?? await targets.handle(agentId, operation, args, signal);
       }
     }
     // Admission exceptions retain the shared error path. Timed terminal results
@@ -91,7 +106,9 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     // afterwards it could push the envelope past the budget and truncate output the
     // returned cursor has already skipped past.
     const paged = raw.outputReadFailed === true ? { ...raw, hint: STREAM_LOSS_HINT } : raw;
-    const result = fitTerminalPage(paged, policy.maxResponseBytes);
+    let result = fitTerminalPage(paged, policy.maxResponseBytes);
+    // The hint is optional; dropping it keeps a paging cursor advancing when the metadata alone just fits.
+    if (result.status === 'response_budget_too_small' && paged !== raw) result = fitTerminalPage(raw, policy.maxResponseBytes);
     // Delivered pages decide when a finished result may be released as the session fills.
     if (result.status === 'command' && typeof result.agentId === 'string' && typeof result.commandId === 'string' &&
       typeof result.outputOffset === 'number' && typeof result.outputNextOffset === 'number' && typeof result.outputLength === 'number')
@@ -103,7 +120,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const add = (operation: string, description: string, schema: z.ZodRawShape, annotations: typeof READ | typeof CANCEL | typeof DESTRUCTIVE | typeof REVERSIBLE) => {
     if (!annotations.readOnlyHint && !config.executeEnabled) return;
     const name = `cursor_terminal_${operation}`;
-    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' ? { waitBudgetMs: null } : {}), config: { title: `Cursor Cloud: VM terminal ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
+    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: VM terminal ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
       handler: (args: Record<string, unknown>) => invoke(operation, args) })) names.push(name);
   };
   add('status', 'Check VM availability and get its command sessionId and machineFingerprint (opaque); does not intentionally request a wake. agentId defaults to the configured target. overview lists retained targets; follow targetNextOffset.', { overview: z.boolean().default(false), targetOffset: z.number().int().min(0).max(128).default(0), targetLimit: z.number().int().min(1).max(128).default(10) }, READ);

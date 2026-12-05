@@ -1280,3 +1280,130 @@ test('wait, offset and fingerprint arguments reach the tools with their document
     expect(props('cursor_terminal_read').outputOffset?.maximum).toBeGreaterThan(65536);
   } finally { await client.close(); await server.close(); }
 });
+
+test('every page of a multi-page tail counts toward release', async () => {
+  const f = fixture(40, 1);
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    f.data(Buffer.from('H'.repeat(10) + 'm'.repeat(50) + 'T'.repeat(30))); f.exit(0); await f.finished();
+    f.service.markDelivered('one', 0, 10, 90);
+    f.service.markDelivered('one', 60, 70, 90); // first tail page of three
+    f.service.markDelivered('one', 70, 80, 90);
+    expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ status: 'session_capacity' });
+    f.service.markDelivered('one', 80, 90, 90);
+    expect(await f.service.handle(f.request('execute', 'two'))).toMatchObject({ state: 'starting' });
+  } finally { f.service.close(); }
+});
+
+test('an identical execute for a released command reports its machine fingerprint', async () => {
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const f = fixture(65536, 1);
+  try {
+    await f.service.handle(f.request('execute')); await f.started(); f.data(Buffer.from('x')); f.exit(0); await f.finished();
+    f.service.markDelivered('one', 0, 1, 1);
+    await f.service.handle(f.request('execute', 'two'));
+    expect(await f.service.handle(f.request('execute'))).toMatchObject({ status: 'result_released', commandOutcome: 'ended', machineFingerprint: machineFingerprint('machine-1') });
+    expect(await f.service.handle(f.request('read'))).toMatchObject({ status: 'result_released', machineFingerprint: machineFingerprint('machine-1') });
+  } finally { f.service.close(); }
+});
+
+test('a replayed execute waits for the same fingerprint verdict as the original', async () => {
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const f = fixture();
+  try {
+    f.holdConnect();
+    const request = { ...f.request('execute'), expectedMachineFingerprint: machineFingerprint('machine-2') };
+    const first = f.service.handle(request);
+    await vi.waitFor(() => expect(f.connectHeld()).toBe(true));
+    const replay = f.service.handle({ ...request, waitMs: 5000 });
+    f.releaseConnect();
+    expect(await first).toMatchObject({ reason: 'machine_mismatch', commandOutcome: 'not_submitted' });
+    expect(await replay).toMatchObject({ reason: 'machine_mismatch', commandOutcome: 'not_submitted', state: 'finished' });
+    expect(f.calls).not.toContain('SpawnPty');
+  } finally { f.service.close(); }
+});
+
+test('a guarded execute whose request stops before the machine verdict never submits', async () => {
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const f = fixture();
+  try {
+    f.holdConnect();
+    const abort = new AbortController();
+    const pending = f.service.handle({ ...f.request('execute'), expectedMachineFingerprint: machineFingerprint('machine-1') }, abort.signal);
+    await vi.waitFor(() => expect(f.connectHeld()).toBe(true));
+    abort.abort();
+    expect(await pending).toMatchObject({ status: 'request_cancelled', commandOutcome: 'not_submitted' });
+    f.releaseConnect();
+    expect(await f.finished()).toMatchObject({ commandOutcome: 'not_submitted', reason: 'cancelled_before_submission', cleanup: 'not_created' });
+    expect(f.calls).not.toContain('SpawnPty');
+  } finally { f.service.close(); }
+});
+
+function profileExecuteHarness(options: { admissionMs: number; connectMs: number }) {
+  const calls: string[] = [];
+  let slow = false;
+  const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const service = new TerminalService('bc-test', { async connect() {
+    if (slow) await delay(options.connectMs);
+    return { machineId: 'machine-1', peer: {
+      async unary(method: string) { calls.push(method); return method === 'SpawnPty' ? { ptyId: 'owned' } : { ptys: [] }; },
+      stream: () => new Promise<void>(() => {}), close() {} } };
+  } });
+  const handlers = new Map<string, (args: Record<string, unknown>) => Promise<{ structuredContent?: Record<string, unknown> }>>();
+  const server = { server: {}, registerTool(name: string, _config: unknown, handler: (args: Record<string, unknown>) => Promise<{ structuredContent?: Record<string, unknown> }>) { handlers.set(name, handler); } } as unknown as McpServer;
+  const scope = { assert: async () => { if (slow) await delay(options.admissionMs); } };
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { targets: 'profile', executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', service, scope);
+  const execute = async (expectedMachineFingerprint?: string) => {
+    const status = (await handlers.get('cursor_terminal_status')!({ agentId: 'bc-test', overview: false, targetOffset: 0, targetLimit: 10 })).structuredContent!;
+    slow = true;
+    return { calls, service, status, run: handlers.get('cursor_terminal_execute')!({ agentId: 'bc-test', sessionId: status.sessionId, commandId: 'one', command: 'true',
+      timeoutMs: 1000, waitMs: 0, ...(expectedMachineFingerprint ? { expectedMachineFingerprint } : {}) }) };
+  };
+  return { execute, calls, service };
+}
+
+test('profile admission has its own budget, so a slow lookup plus discovery still reaches the fingerprint verdict', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const h = profileExecuteHarness({ admissionMs: 25000, connectMs: 25000 });
+  try {
+    const started = await h.execute(machineFingerprint('machine-1'));
+    await vi.advanceTimersByTimeAsync(50000);
+    const result = (await started.run).structuredContent!;
+    // 25 s + 25 s exceeds the old shared 45 s budget; the caller must not see a deadline for a command that then submits.
+    expect(result).toMatchObject({ status: 'command', state: 'running' });
+    expect(h.calls).toContain('SpawnPty');
+  } finally { h.service.close(); vi.useRealTimers(); }
+});
+
+test('profile admission that runs out reports a deadline with nothing submitted', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const { machineFingerprint } = await import('../src/terminal-output.js');
+  const h = profileExecuteHarness({ admissionMs: 40000, connectMs: 1 });
+  try {
+    const started = await h.execute(machineFingerprint('machine-1'));
+    await vi.advanceTimersByTimeAsync(31000);
+    expect((await started.run).structuredContent).toMatchObject({ status: 'deadline', commandOutcome: 'not_submitted' });
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(h.calls).not.toContain('SpawnPty');
+  } finally { h.service.close(); vi.useRealTimers(); }
+});
+
+test('a response too tight for the stream-loss hint drops the hint and still advances the cursor', async () => {
+  const { fitTerminalPage } = await import('../src/terminal-output.js');
+  const base = (pad: number) => ({ status: 'command', agentId: 'bc-test', commandId: 'one', outputReadFailed: true, reason: 'x'.repeat(pad),
+    outputOffset: 10, outputLength: 90, output: '' });
+  let pad = 0; while (fitTerminalPage(base(pad + 1), 1024).status !== 'response_budget_too_small') pad++;
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  const backend = { async handle() { return base(pad); }, close() {}, markDelivered() {} };
+  registerTerminalTools(server, PolicySchema.parse({ maxResponseBytes: 1024, terminal: { agentId: 'bc-test' } }), '', backend);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    await client.callTool({ name: 'cursor_terminal_status', arguments: {} }); // establishes the target
+    const result = await client.callTool({ name: 'cursor_terminal_read', arguments: { sessionId: '11111111-1111-4111-8111-111111111111', commandId: 'one' } });
+    expect(result.structuredContent).toMatchObject({ status: 'command', outputNextOffset: 10 });
+    expect(result.structuredContent).not.toHaveProperty('hint');
+  } finally { await client.close(); await server.close(); }
+});

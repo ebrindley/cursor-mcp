@@ -27,7 +27,8 @@ type Command = {
 /** How an attachment ended before PtyExited: its transport code plus the failed method and HTTP status, when known. */
 type Loss = { code: string } & ReturnType<typeof failureFields>;
 /** What a released command ID keeps: enough to refuse re-execution and report how it ended. */
-type Released = { digest: string; commandOutcome: Command['commandOutcome']; exitCode: number | null; signal: number | null };
+type Released = { digest: string; commandOutcome: Command['commandOutcome']; exitCode: number | null; signal: number | null;
+  machineFingerprint: string | null };
 
 const MAX_COMMAND_BYTES = 16384;
 const MAX_REATTACHMENTS = 3;
@@ -244,7 +245,7 @@ export class TerminalService {
     // The expectation is part of the request's identity; waitMs only shapes this response.
     const digest = createHash('sha256').update(JSON.stringify(expected === undefined ? [command, timeoutMs] : [command, timeoutMs, expected])).digest('hex');
     const previous = this.results.get(commandId);
-    if (previous) return previous.digest === digest ? this.snapshot(previous) : { status: 'command_id_conflict' };
+    if (previous) return previous.digest === digest ? this.observeStart(previous, wait, false) : { status: 'command_id_conflict' };
     const gone = this.released.get(commandId);
     if (gone) return gone.digest === digest ? this.releasedResult(commandId, gone) : { status: 'command_id_conflict' };
     if (this.closed) return { status: 'closed', commandOutcome: 'not_submitted' };
@@ -259,10 +260,26 @@ export class TerminalService {
     this.results.set(commandId, op); this.active = op;
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
-    // An expected machine is checked before submission; report that verdict rather than a bare `starting`.
-    if (op.expectedFingerprint) await this.waitFor(op, () => op.machineId !== undefined || op.state === 'finished', 30000);
+    return this.observeStart(op, wait, true);
+  }
+
+  /** The execute response for a new or replayed request: an expected machine is checked before submission, so wait for
+   *  that verdict rather than report a bare `starting`, then for first output or the end, up to `wait`. */
+  private async observeStart(op: Command, wait: number, creator: boolean) {
+    if (op.expectedFingerprint) {
+      try { await this.waitFor(op, () => op.machineId !== undefined || op.state === 'finished', 30000); }
+      finally {
+        // A guarded command whose verdict never arrived must not submit once its creating request has stopped observing it.
+        if (creator && op.machineId === undefined && op.state !== 'finished' && !op.cancelRequested) { op.cancelRequested = true; op.wake?.('cancel_requested'); }
+      }
+    }
     await this.waitFor(op, () => this.settledForWait(op) || op.output.length > 0, wait);
     return this.snapshot(op);
+  }
+
+  private releaseRecord(op: Command): Released {
+    return { digest: op.digest, commandOutcome: op.commandOutcome, exitCode: op.exitCode, signal: op.signal,
+      machineFingerprint: op.machineId === undefined ? null : machineFingerprint(op.machineId) };
   }
 
   /** Local release of a slot that cleanup can no longer resolve (identity unknown, or the machine was replaced). Makes no
@@ -273,9 +290,9 @@ export class TerminalService {
       this.released.size >= MAX_RELEASED) return { status: 'release_not_allowed', commandId: op.commandId, cleanup: op.cleanup };
     op.forgotten = true;
     this.results.delete(op.commandId);
-    this.released.set(op.commandId, { digest: op.digest, commandOutcome: op.commandOutcome, exitCode: op.exitCode, signal: op.signal });
+    this.released.set(op.commandId, this.releaseRecord(op));
     return { status: 'released', sessionId: this.sessionId, agentId: this.agentId, commandId: op.commandId,
-      commandOutcome: op.commandOutcome, cleanup: op.cleanup, remoteOutcome: 'unknown', exitCode: op.exitCode, signal: op.signal };
+      machineFingerprint: op.machineId === undefined ? null : machineFingerprint(op.machineId), commandOutcome: op.commandOutcome, cleanup: op.cleanup, remoteOutcome: 'unknown', exitCode: op.exitCode, signal: op.signal };
   }
 
   /** No more output will arrive: the process ended or the command left running. */
@@ -285,9 +302,11 @@ export class TerminalService {
    *  out-of-range read never makes a finished result releasable. */
   markDelivered(commandId: string, from: number, to: number, length: number) {
     const op = this.results.get(commandId);
-    // Evicted output is skipped by the page that reports the gap, so reaching the head's end covers the gap too.
-    const gapStart = op?.output.gapStart;
-    if (!op || from > (gapStart != null && op.deliveredTo >= gapStart ? gapStart + op.output.gap : op.deliveredTo)) return;
+    if (!op) return;
+    // Evicted output is skipped by the page that reports the gap, so once the head is delivered the gap counts as read:
+    // contiguity is measured from the tail's start, or from later tail pages already delivered.
+    const reach = op.output.gapStart !== null && op.deliveredTo >= op.output.gapStart ? Math.max(op.deliveredTo, op.output.tailStart) : op.deliveredTo;
+    if (from > reach) return;
     op.deliveredTo = Math.max(op.deliveredTo, to);
     if (op.state === 'finished' && op.deliveredTo >= length) op.fullyRead = true;
   }
@@ -301,7 +320,7 @@ export class TerminalService {
     for (const [id, op] of this.results) {
       if (!this.settled(op) || !op.fullyRead) continue;
       this.results.delete(id);
-      this.released.set(id, { digest: op.digest, commandOutcome: op.commandOutcome, exitCode: op.exitCode, signal: op.signal });
+      this.released.set(id, this.releaseRecord(op));
       return true;
     }
     return false;
@@ -309,7 +328,7 @@ export class TerminalService {
 
   private releasedResult(commandId: string, gone: Released) {
     return { status: 'result_released', sessionId: this.sessionId, agentId: this.agentId, commandId,
-      commandOutcome: gone.commandOutcome, exitCode: gone.exitCode, signal: gone.signal };
+      commandOutcome: gone.commandOutcome, exitCode: gone.exitCode, signal: gone.signal, machineFingerprint: gone.machineFingerprint };
   }
 
   private async run(op: Command, command: string, timeoutMs: number) {

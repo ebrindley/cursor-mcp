@@ -23,17 +23,18 @@ export class HeadTailOutput {
   private readonly decoder = new StringDecoder('utf8');
   private readonly headBytes: number;
   private readonly tailBytes: number;
+  /** Everything received, until it first exceeds the combined budget; then only the head. */
   private head = '';
-  private headUsed = 0;
   private headPoints = 0;
-  private sealed = false;
+  private headUsed = 0;
+  private split = false;
   private tail = '';
   private tailUsed = 0;
   private tailPoints = 0;
   /** Code points evicted from between head and tail. */
   gap = 0;
 
-  constructor(maxBytes: number) {
+  constructor(private readonly maxBytes: number) {
     this.headBytes = Math.floor(maxBytes * HEAD_SHARE);
     this.tailBytes = maxBytes - this.headBytes;
   }
@@ -41,6 +42,8 @@ export class HeadTailOutput {
   get length() { return this.headPoints + this.gap + this.tailPoints; }
   /** Offset where the gap starts, or null while nothing has been evicted. */
   get gapStart() { return this.gap > 0 ? this.headPoints : null; }
+  /** Offset of the tail's first retained code point. */
+  get tailStart() { return this.headPoints + this.gap; }
 
   write(bytes: Buffer) { this.append(this.decoder.write(bytes)); }
   /** Flush a trailing partial character once the stream is over. */
@@ -48,24 +51,23 @@ export class HeadTailOutput {
 
   private append(text: string) {
     if (!text) return;
-    if (!this.sealed) {
+    if (!this.split) {
       const size = Buffer.byteLength(text);
-      if (this.headUsed + size <= this.headBytes) {
+      // Output within the combined budget stays one contiguous stream, so no character is lost at a window edge.
+      if (this.headUsed + size <= this.maxBytes) {
         this.head += text; this.headUsed += size; this.headPoints += [...text].length;
-        if (this.headUsed === this.headBytes) this.sealed = true;
         return;
       }
-      // Head is full from here on; the first character that does not fit starts the tail.
-      this.sealed = true;
+      this.split = true;
+      const all = this.head + text;
       let used = 0, taken = 0;
-      for (const point of text) {
+      for (const point of all) {
         const bytes = Buffer.byteLength(point);
-        if (this.headUsed + used + bytes > this.headBytes) break;
+        if (used + bytes > this.headBytes) break;
         used += bytes; taken += point.length;
       }
-      const kept = text.slice(0, taken);
-      this.head += kept; this.headUsed += used; this.headPoints += [...kept].length;
-      text = text.slice(taken);
+      this.head = all.slice(0, taken); this.headUsed = used; this.headPoints = [...this.head].length;
+      text = all.slice(taken);
     }
     this.tail += text; this.tailUsed += Buffer.byteLength(text); this.tailPoints += [...text].length;
     if (this.tailUsed <= this.tailBytes) return;

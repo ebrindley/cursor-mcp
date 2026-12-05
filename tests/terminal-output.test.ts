@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { fitTerminalPage, terminalText } from '../src/terminal-output.js';
+import { fitTerminalPage, HeadTailOutput, terminalText } from '../src/terminal-output.js';
 import { ok, structuredCost } from '../src/tools/result.js';
 import { PolicySchema } from '../src/config.js';
 
@@ -99,4 +99,14 @@ test('nested result strings are sanitized before JSON escaping', () => {
   const payload = text.slice(text.indexOf('\n\n') + 2, text.lastIndexOf('\nCURSOR_UNTRUSTED>>>'));
   expect(JSON.parse(payload)).toEqual({ targets: [{ agentId: 'bc-test', detail: '[fence-open-removed]' }] });
   expect(JSON.parse(payload)).toEqual(response.structuredContent);
+});
+
+test('output exactly at the combined budget stays contiguous across a multibyte character at the head edge', () => {
+  const out = new HeadTailOutput(65536);
+  out.write(Buffer.from('a'.repeat(16383) + '🌍' + 'b'.repeat(49149)));
+  expect(out).toMatchObject({ gap: 0, gapStart: null });
+  expect(out.page(16383, 1)).toMatchObject({ text: '🌍', offset: 16383, skipped: 0 });
+  expect(out.length).toBe(16383 + 1 + 49149);
+  out.write(Buffer.from('c'));
+  expect(out.gap).toBeGreaterThan(0);
 });
