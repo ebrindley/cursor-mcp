@@ -116,9 +116,9 @@ Authority for this section is `api-key` unless stated otherwise.
 | Multi-repository launch | `documented` | Supports up to 20 explicit repositories; every repository is authorized before launch and the exact set is verified on readback. |
 | Usage | `documented`, `observed` | Token usage is published. Live REST responses also returned optional cost. |
 | Artifacts | `documented`, `observed` | Agent-scoped files written under the VM artifact directory. The REST API returns a short-lived download URL. |
-| Run stream | `documented`, `observed` | Full-history replay plus tail. REST remains the terminal-state authority; see `streaming.md`. A stream older than the retention window returns `410 stream_expired` (`documented`); resume with `Last-Event-ID`. |
+| Run stream | `documented`, `observed` | Full-history replay plus tail. REST remains the terminal-state authority; see `streaming.md`. After the retention window the endpoint may return `410 stream_expired` (`documented`); resume a dropped stream with `Last-Event-ID`. |
 | Agent-wide stream | `documented` | `GET /v1/agents/{id}/stream` streams across the agent's runs. Not implemented by this MCP. |
-| Projects | `documented` | `GET`/`POST /v1/projects`, `GET /v1/projects/{id}`, `GET /v1/projects/{id}/agents`, and `archive`/`unarchive`. Project `files` on create are beta. Not implemented by this MCP. |
+| Projects | `documented` | `GET`/`POST /v1/projects`, `GET`/`PATCH /v1/projects/{id}`, `GET /v1/projects/{id}/agents`, and `archive`/`unarchive`. Create requires a user API key (a service account key gets `403 user_required`, and its list is empty) and immediately enqueues the Project's initial coordinator run. `PATCH`, archive and unarchive are owner-only (`403 owner_required`). Project `files` on create are beta. Not implemented by this MCP. |
 | Webhooks on v1 | `documented` | Still "coming soon" on 2026-10-14; no webhook contract to implement. |
 | Steering via the SDK | `uncertain` | On 2026-10-14 SDK `run.steer()` steered only local foreground runs. Release aggregators say `@cursor/sdk` 1.4.0 (2026-11-17) added cloud-run steering; not confirmed against the SDK source. |
 | Automatic PR creation | `observed` | On 2026-10-14, three `autoCreatePR: true` runs on one repository pushed branches but opened no PR, with or without `skipReviewerRequest`. Agent reads carried an undocumented `openAsCursorGithubApp: false`. Cause unconfirmed; `skipReviewerRequest` is verified only through readback. |
@@ -137,15 +137,17 @@ Authority for this section is `api-key` unless stated otherwise.
 | `envVars` | At most 50; beta; silently ignored when not enabled; cannot combine with a client `agentId` | Deferred: conflicts with the always-sent client `agentId` used for create recovery. |
 | `env.type` | `cloud`, `pool`, or `machine` | Only `cloud` is used; `pool` and `machine` are self-hosted and out of scope. |
 
-`mcpServers` and `envVars` are beta create-agent fields on 2026-12-05
-(`documented`).
+Only `envVars` is labelled beta in the OpenAPI schema on 2026-12-05
+(`documented`); `mcpServers` is not.
 
 **Recovery and follow-up limits.** Read existing output promptly when a launch
 fails; do not assume a quota error makes existing output unavailable or guarantees
 that it remains readable. See the [recovery guide](reference.md#recovering-evidence-from-a-stopped-run).
-The REST OpenAPI omits follow-up `model`, but the published
+OpenAPI `FollowupRunRequest` defines `model` (alongside `mcpServers`, `envVars`, and
+`mode`; `documented`, rechecked 2026-12-05), and the published
 [`@cursor/sdk@1.0.31` cloud implementation](https://cdn.jsdelivr.net/npm/@cursor/sdk@1.0.31/dist/esm/642.js)
-sends it on the same runs POST (`client-code-derived`). The MCP forwards explicit
+sends it on the same runs POST (`client-code-derived`; the omission this note
+once recorded came from the older schema). The MCP forwards explicit
 selections and profile pins on follow-ups. Request acceptance alone is not proof
 of the executed model; the SDK also echoes its client selection into run/result
 model fields. Account-specific behavior must be validated before claiming it.
@@ -249,15 +251,16 @@ published (`unavailable` for the `api-key` authority).
 | Historical delegated draft trigger | Cloud MCP | `observed` in August 2026. `trigger-environment-build` operated inside the run's own environment. |
 | List / get Builds | Public API | `documented`, `observed`; implemented by `cursor_list_builds` and `cursor_get_build` |
 | Active boot selection | Public API | `documented`, `observed`; `cursor_get_active_build` returns a Build id or the default image |
-| Build logs | Public API; Cloud MCP | `documented`: `GET /v1/environments/{id}/builds/{buildId}/logs`, cursor-paged until `complete`; logs are kept 10 days. Delegated read through `cursor_get_build_logs` is what this MCP implements. |
+| Build logs | Public API; Cloud MCP | `documented`: `GET /v1/environments/{id}/builds/{buildId}/logs`, cursor-paged until `complete`; logs are kept 10 days. `cursor_get_build_logs` reads this REST endpoint with the configured API key, no longer through a delegated run. The text body is off unless `includeText` is set, and text is gated by repository scope (`403 repository_access` for a limited key). The Cloud MCP `environment-build-logs` read was the earlier route. |
 | Skip unchanged recurring Build | Cursor service | `documented`, `observed` |
 | Cancel in-progress Build | Dashboard | `documented`; absent from a live delegated tool census. `unavailable` for the API-key surface: no cancel endpoint in OpenAPI on 2026-12-05, and no published SDK authority. |
 | Activate/deactivate Build | Dashboard | `documented`, `browser-session`; `unavailable` for the API-key surface (no endpoint on 2026-12-05); absent from the live tool census. Only Builds from every repository's default branch are promotable, and **delegated** Build rows expose no promotability flag, ref, or commit SHA |
 | Start from a specific Build | Dashboard | `documented`; a per-run boot override, not environment-wide activation. API-key contract `uncertain` |
 | Restore environment version | Dashboard | `documented`, `browser-session`; "Restore from version history to make a prior environment version active again". `unavailable` for the API-key surface (no restore or rollback endpoint on 2026-12-05); absent from the live tool census |
+| Delete environment | Public API | `documented`: `DELETE /v1/environments/{id}` permanently deletes the environment. It is deletion, not part of Save, and is not implemented by this MCP. |
 | Configure base snapshot | Environment schema and setup UI | `documented`; this is an environment-definition input |
 | Take/check snapshot operation | Cloud MCP | `documented`; check requires a snapshot-operation id, which a read-only inspection may not have |
-| Save proposed install/start | Public environment create/update/delete; configured adapter or dashboard Save | REST writes (`POST /v1/environments`, `PATCH` and `DELETE /v1/environments/{id}`) are `documented` but not implemented by this MCP. Its configured Save path retains its grants and readback. Cloud MCP proposal is not persistence; repository-file environments use `repo-commit`. See [the operation reference](./reference.md#tools). |
+| Save proposed install/start | Public environment create/update; configured adapter or dashboard Save | REST writes (`POST /v1/environments`, `PATCH /v1/environments/{id}`) are `documented` but not implemented by this MCP. Its configured Save path retains its grants and readback. Cloud MCP proposal is not persistence; repository-file environments use `repo-commit`. See [the operation reference](./reference.md#tools). |
 
 Builds preserve disk state, not running processes, shell exports, or in-memory
 caches. A failed Build does not displace the last successful active Build.
