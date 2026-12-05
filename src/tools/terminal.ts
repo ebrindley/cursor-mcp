@@ -12,27 +12,33 @@ import { fitTransferResult, getFile, MAX_TRANSFER_BYTES, MAX_TRANSFER_MS, putFil
 import { defineTool } from './register.js';
 import { fitTerminalPage, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS, terminalCost, terminalText } from '../terminal-output.js';
 import { ok } from './result.js';
-import { READ, CANCEL, DESTRUCTIVE, REVERSIBLE } from './annotations.js';
+import { READ, CANCEL, DESTRUCTIVE, CREATE, LOCAL_WRITE, REVERSIBLE } from './annotations.js';
 
 /** Profile admission (the AgentScope lookup) has its own slice, so a slow lookup cannot consume the startup and output waits. */
 const ADMISSION_MS = 30000;
 const FOREGROUND_MS = 45000;
 
+/** Operations that act on the VM itself rather than on a terminal command or session; registered as `cursor_vm_*`. */
+const VM_OPERATIONS: ReadonlySet<string> = new Set(['status', 'wake', 'put_file', 'get_file']);
+
 const STREAM_LOSS_HINT = 'Output stream failed; see reason and cleanup. Do not resubmit uncertain work. For future jobs needing results after MCP restart, use caller-owned detached tmux with output and exit-status files, polled by short commands.';
 
 /**
- * Filled by `registerTerminalTools` with an in-process `cursor_terminal_status`
+ * Filled by `registerTerminalTools` with an in-process `cursor_vm_status`
  * read, so another tool can report terminal readiness without a second client.
- * Left unset when the terminal is not configured or the active profile does not
- * permit `cursor_terminal_status`.
+ * Left unset when the VM is not configured or the active profile does not
+ * permit `cursor_vm_status`.
  */
 export interface TerminalStatusProbe { status?: (agentId: string) => Promise<string | undefined> }
 
 export function registerTerminalTools(server: McpServer, policy: Policy, apiKey = '',
   supplied?: Pick<TerminalService, 'handle' | 'close' | 'markDelivered'>, scope?: Pick<AgentScope, 'assert'>,
   probe?: TerminalStatusProbe): string[] {
-  const config = policy.terminal;
+  const config = policy.vm;
   if (!config) return [];
+  const executeEnabled = policy.terminal?.executeEnabled === true;
+  // Transfers need both the file grant and execution: they run commands on the VM.
+  const filesEnabled = config.files.enabled && executeEnabled;
   const targets = new TerminalTargets(agentId => {
     const connector = new CursorTerminalConnector(apiKey, agentId);
     return { terminal: (supplied ?? new TerminalService(agentId, connector)) as TerminalService,
@@ -86,6 +92,13 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   };
   /** A transfer runs many internal commands, so it has its own ceiling instead of the 45 s foreground budget. */
   const transfer = async (operation: 'put_file' | 'get_file', args: Record<string, unknown>) => {
+    // Replacing a remote file is a deletion in effect, so it keeps the deleteEnabled gate that the
+    // tool registration no longer applies. Refused before admission, so nothing is read or run.
+    if (operation === 'put_file' && args.overwrite === true && !policy.deleteEnabled) {
+      const agentId = typeof args.agentId === 'string' ? args.agentId : config.agentId;
+      return render({ status: 'refused', operation, reason: 'overwrite_requires_delete_enabled', remotePath: String(args.remotePath),
+        overwrite: true, stepsCompleted: [], ...(agentId ? { agentId } : {}) });
+    }
     const admitted = await admit(operation, args, currentRequestSignal());
     if ('refusal' in admitted) return render(admitted.refusal);
     const budget = requestScope(MAX_TRANSFER_MS);
@@ -94,7 +107,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
       const result = await targets.withTerminal(admitted.agentId, terminal => {
         const env = { runner: terminal, scope: budget, agentId: admitted.agentId, progress: (message: string) => progress?.report(message, 1000) };
         return operation === 'put_file'
-          ? putFile(env, { inputRoot: config.inputRoot, localPath: String(args.localPath), remotePath: String(args.remotePath), overwrite: args.overwrite === true })
+          ? putFile(env, { inputRoot: config.files.inputRoot, localPath: String(args.localPath), remotePath: String(args.remotePath), overwrite: args.overwrite === true })
           : getFile(env, { exportRoot: resolveExportRoot(policy), remotePath: String(args.remotePath),
             ...(typeof args.localName === 'string' ? { localName: args.localName } : {}) });
       });
@@ -139,17 +152,19 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const render = (result: Record<string, unknown>) =>
     ok({ source: 'Cursor direct VM terminal', text: terminalText(result), structured: result, policy });
   const add = (operation: string, description: string, schema: z.ZodRawShape,
-    annotations: typeof READ | typeof CANCEL | typeof DESTRUCTIVE | typeof REVERSIBLE,
+    annotations: typeof READ | typeof CANCEL | typeof DESTRUCTIVE | typeof REVERSIBLE | typeof LOCAL_WRITE | typeof CREATE,
     handler: (args: Record<string, unknown>) => Promise<ReturnType<typeof render>> = args => invoke(operation, args)) => {
-    if (!annotations.readOnlyHint && !config.executeEnabled) return;
-    const name = `cursor_terminal_${operation}`;
-    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' || operation.endsWith('_file') ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: VM terminal ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
+    if (!annotations.readOnlyHint && !executeEnabled) return;
+    if (operation.endsWith('_file') && !filesEnabled) return;
+    const vmTool = VM_OPERATIONS.has(operation);
+    const name = `${vmTool ? 'cursor_vm' : 'cursor_terminal'}_${operation}`;
+    if (defineTool(server, policy, profile, { name, ...(operation === 'wake' || operation.endsWith('_file') ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: ${vmTool ? 'VM' : 'VM terminal'} ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
       handler })) names.push(name);
   };
   add('status', 'Check VM availability and get its command sessionId and machineFingerprint (opaque); does not intentionally request a wake. agentId defaults to the configured target. overview lists retained targets; follow targetNextOffset.', { overview: z.boolean().default(false), targetOffset: z.number().int().min(0).max(128).default(0), targetLimit: z.number().int().min(1).max(128).default(10) }, READ);
-  add('wake', 'Explicitly request VM wake once if discovery succeeds but its gateway is unavailable. Restores a dropped terminal connection, and may resume a suspended VM; if status still reports gateway_unavailable afterwards, an agent run resumes it. No agent prompt or command replay. wakeOutcome is acknowledgement, not readiness; unknown must not be automatically retried. waitMs bounds readiness checks after submission (0 skips); precheck up to 30s, each HTTP request up to 10s.',
+  add('wake', 'Explicitly request VM wake once if discovery succeeds but its gateway is unavailable. Restores a dropped terminal connection, and may resume a suspended VM; if cursor_vm_status still reports gateway_unavailable afterwards, an agent run resumes it. No agent prompt or command replay. wakeOutcome is acknowledgement, not readiness; unknown must not be automatically retried. waitMs bounds readiness checks after submission (0 skips); precheck up to 30s, each HTTP request up to 10s.',
     { waitMs: z.number().int().min(0).max(60000).default(30000) }, CANCEL);
-  add('execute', 'Run Bash once in the selected Cursor Cloud Agent VM\'s /tmp, not the caller\'s local checkout. Use status sessionId and a unique commandId; poll read. Identical requests deduplicate. waitMs (default 0) returns early on output or exit. expectedMachineFingerprint (from status) refuses with reason machine_mismatch, commandOutcome not_submitted, if the VM was replaced. Never retry uncertain execution under a new ID. command must be at most 16384 UTF-8 bytes; a schema or argument rejection means this request submitted nothing. Combined PTY output; startup profiles disabled. For jobs exceeding timeoutMs or needing recoverable results after MCP restart, use caller-owned detached tmux with output and the workload\'s exit status in VM files, polled by short commands.',
+  add('execute', 'Run Bash once in the selected Cursor Cloud Agent VM\'s /tmp, not the caller\'s local checkout. Use the cursor_vm_status sessionId and a unique commandId; poll read. Identical requests deduplicate. waitMs (default 0) returns early on output or exit. expectedMachineFingerprint (from cursor_vm_status) refuses with reason machine_mismatch, commandOutcome not_submitted, if the VM was replaced. Never retry uncertain execution under a new ID. command must be at most 16384 UTF-8 bytes; a schema or argument rejection means this request submitted nothing. Combined PTY output; startup profiles disabled. For jobs exceeding timeoutMs or needing recoverable results after MCP restart, use caller-owned detached tmux with output and the workload\'s exit status in VM files, polled by short commands.',
     // The service returns structured size-limit rejections.
     { sessionId, commandId: id, command: z.string().min(1).refine(value => !value.includes('\0'), 'command must not contain NUL'),
       timeoutMs: z.number().int().min(1).max(300000).default(30000), waitMs: z.number().int().min(0).max(MAX_TERMINAL_WAIT_MS).default(0),
@@ -160,14 +175,14 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   add('cancel', 'Terminate an owned command and verify PTY absence on its original machine. Unknown cleanup can be retried; absence does not prove descendant exit. MCP cancellation is separate. forget=true only releases a finished command stuck in cleanup identity_unknown or machine_changed: it makes no remote call, reports remoteOutcome unknown, frees the slot and keeps the ID deduplicated.', { sessionId, commandId: id, forget: z.boolean().default(false) }, CANCEL);
   add('reset', 'Release settled command results and rotate command sessionId. Active or unresolved results carry into the new session. Also releases a file transfer\'s unresolved private command that would otherwise keep blocking (transferReleased: true), locally and with no remote call. Old session IDs fail; interactive terminals are unaffected.', { sessionId }, CANCEL);
   const remotePath = z.string().min(1).max(1024);
-  add('put_file', `Upload one local file to an absolute path on the selected Cursor Cloud Agent VM. localPath must be inside the operator-configured terminal.inputRoot, otherwise the call is refused. Up to ${MAX_TRANSFER_BYTES} bytes. Chunks are positioned writes into a .part file beside the destination, verified by sha256 on the VM, then renamed; an existing destination is refused unless overwrite is true. Pinned to the machine seen at the start: a change stops with status unfinished and the steps done. Rerunning the same call is safe. Results carry counts and digests, never file bytes. Call status first, as for execute.`,
-    { localPath: z.string().min(1).max(4096), remotePath, overwrite: z.boolean().default(false) }, DESTRUCTIVE, args => transfer('put_file', args));
-  add('get_file', `Download one regular file from the selected Cursor Cloud Agent VM into the configured export root (exportRoot or CURSOR_MCP_EXPORT_ROOT), under <agentId>/files/<localName>. Up to ${MAX_TRANSFER_BYTES} bytes, verified by sha256 locally, never overwriting an existing local file. localName defaults to the remote file name. Pinned to the machine seen at the start. Results carry counts and digests, never file bytes. Call status first, as for execute.`,
-    { remotePath, localName: z.string().min(1).max(128).optional() }, DESTRUCTIVE, args => transfer('get_file', args));
+  add('put_file', `Upload one local file to an absolute path on the selected Cursor Cloud Agent VM. localPath must be inside the operator-configured vm.files.inputRoot, otherwise the call is refused. Up to ${MAX_TRANSFER_BYTES} bytes. Chunks are positioned writes into a .part file beside the destination, verified by sha256 on the VM, then renamed; an existing destination is refused unless overwrite is true, which also needs deleteEnabled. Pinned to the machine seen at the start: a change stops with status unfinished and the steps done. Rerunning the same call is safe. Results carry counts and digests, never file bytes. Call cursor_vm_status first, as for cursor_terminal_execute.`,
+    { localPath: z.string().min(1).max(4096), remotePath, overwrite: z.boolean().default(false) }, CREATE, args => transfer('put_file', args));
+  add('get_file', `Download one regular file from the selected Cursor Cloud Agent VM into the configured export root (exportRoot or CURSOR_MCP_EXPORT_ROOT), under <agentId>/files/<localName>. Up to ${MAX_TRANSFER_BYTES} bytes, verified by sha256 locally, never overwriting an existing local file. localName defaults to the remote file name. Pinned to the machine seen at the start. Results carry counts and digests, never file bytes. Call cursor_vm_status first, as for cursor_terminal_execute.`,
+    { remotePath, localName: z.string().min(1).max(128).optional() }, LOCAL_WRITE, args => transfer('get_file', args));
   const owned = { sessionId, terminalId: z.string().uuid() };
   const sequence = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);
   const dimensions = { cols: z.number().int().min(2).max(500), rows: z.number().int().min(2).max(300) };
-  add('session_list', 'Get this target’s interactive sessionId, nextCreateSequence, and owned terminals. This sessionId differs from status. Four retained terminals per target; close to release slots.', {}, READ);
+  add('session_list', 'Get this target’s interactive sessionId, nextCreateSequence, and owned terminals. This sessionId differs from the cursor_vm_status one. Four retained terminals per target; close to release slots.', {}, READ);
   add('session_create', 'Create persistent Bash in the selected Cursor Cloud Agent VM\'s /tmp, not the caller\'s local checkout, with session_list sessionId and nextCreateSequence. Latest identical sequence deduplicates; older ones fail. Never retry unknown creation under a new sequence. No command deadline; handles and retained output are lost on MCP restart, while the shell may keep running.',
     { sessionId, sequence, cols: dimensions.cols.default(80), rows: dimensions.rows.default(24) }, DESTRUCTIVE);
   add('session_input', 'Send UTF-8 text/control keys using nextInputSequence; newline submits, Ctrl-C is U+0003, EOF U+0004. Latest identical input deduplicates. inputOutcome is delivery, not execution. Never resend uncertain input under a new sequence. data must be at most 16384 UTF-8 bytes; a schema or argument rejection means this request submitted nothing.',
@@ -178,7 +193,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   add('session_read', 'Read recent 64 KiB with Unicode offsets; request up to 16384 code points per page (default 2000), subject to the response byte budget; follow outputNextOffset. outputGap counts evicted characters; reconnectGapPossible means uncertain continuity. Detached sessions attempt attachment once. waitMs cancellation leaves the shell running.', sessionRead, READ);
   add('session_attach', 'Reattach an owned terminal using its event cursor, then read output with session_read semantics; a detached terminal rediscovers the VM, so it gets fresh gateway credentials after a 401/403. Never replays input. No adoption or recovery across MCP restart.', sessionRead, READ);
   add('session_close', 'Terminate and verify owned PTY absence; retry uncertain cleanup explicitly. forget=true only releases lost/identity-unknown records, reporting remoteOutcome unknown. Healthy terminals cannot be forgotten. MCP shutdown only detaches.', { ...owned, forget: z.boolean().default(false) }, CANCEL);
-  if (probe && names.includes('cursor_terminal_status')) {
+  if (probe && names.includes('cursor_vm_status')) {
     probe.status = async (agentId: string) => {
       const result = await collect('status', { agentId });
       return typeof result.status === 'string' ? result.status : undefined;

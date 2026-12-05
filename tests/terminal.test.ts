@@ -222,15 +222,15 @@ test('terminal tool finalization retains an acknowledged wake when an inherited 
     server: {},
     registerTool(name: string, _config: unknown, handler: (args: Record<string, unknown>) => Promise<{ structuredContent?: unknown; content?: Array<{ text: string }> }>) { handlers.set(name, handler); },
   } as unknown as McpServer;
-  registerTerminalTools(server, PolicySchema.parse({ terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', supplied);
   try {
-    const pending = withWaitScope(parent, () => handlers.get('cursor_terminal_wake')!({ waitMs: 60000 }));
+    const pending = withWaitScope(parent, () => handlers.get('cursor_vm_wake')!({ waitMs: 60000 }));
     await vi.advanceTimersByTimeAsync(45000);
     const finalized = await pending;
     expect(finalized.structuredContent).toMatchObject({ status: 'wake', wakeOutcome: 'signaled', readiness: 'deadline', diagnosis: 'vm_probably_suspended' });
     // Text-only clients see the same diagnosis and next step.
-    expect(finalized.content?.[0]?.text).toMatch(/vm_probably_suspended[\s\S]*cursor_keep_awake/);
+    expect(finalized.content?.[0]?.text).toMatch(/vm_probably_suspended[\s\S]*cursor_vm_keep_awake/);
   } finally { supplied.close(); parent.dispose(); vi.useRealTimers(); }
 });
 
@@ -238,12 +238,12 @@ test('MCP reads accept larger requested pages, preserve the default and reject a
   const f = fixture(), output = 'v'.repeat(8214);
   const server = new McpServer({ name: 'fixture', version: '1' });
   registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true,
-    terminal: { agentId: 'bc-test', executeEnabled: true },
+    vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} });
     await f.service.handle(f.request('execute')); await f.started();
     f.data(Buffer.from(output)); f.exit(); await f.finished();
     const args = { sessionId: f.service.sessionId, commandId: 'one' };
@@ -372,16 +372,16 @@ test('terminal config is opt-in, unknown keys fail, and execute/cancel use their
   expect(() => PolicySchema.parse({ unknownOption: true })).toThrow();
   for (const deleteEnabled of [false, true]) for (const executeEnabled of [false, true]) {
     const server = new McpServer({ name: 'fixture', version: '1' });
-    const names = registerTerminalTools(server, PolicySchema.parse({ deleteEnabled, terminal: { agentId: 'bc-test', executeEnabled },
-      defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_execute', 'cursor_terminal_cancel', 'cursor_terminal_wake'] } } }));
+    const names = registerTerminalTools(server, PolicySchema.parse({ deleteEnabled, vm: { agentId: 'bc-test' }, terminal: { executeEnabled },
+      defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_execute', 'cursor_terminal_cancel', 'cursor_vm_wake'] } } }));
     expect(names.includes('cursor_terminal_execute')).toBe(deleteEnabled && executeEnabled);
     expect(names.includes('cursor_terminal_cancel')).toBe(executeEnabled);
-    expect(names.includes('cursor_terminal_wake')).toBe(executeEnabled);
+    expect(names.includes('cursor_vm_wake')).toBe(executeEnabled);
     if (names.length) {
       const client = new Client({ name: 'fixture-client', version: '1' });
       const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
       const list = await client.listTools();
-      if (executeEnabled) expect(list.tools.find(x => x.name === 'cursor_terminal_wake')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+      if (executeEnabled) expect(list.tools.find(x => x.name === 'cursor_vm_wake')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
       if (deleteEnabled && executeEnabled) expect(list.tools.find(x => x.name === 'cursor_terminal_execute')?.annotations).toMatchObject({ destructiveHint: true });
       await client.close(); await server.close();
     }
@@ -397,13 +397,13 @@ test('real MCP validates source and emits sanitized terminal output and identifi
       continuityUncertain: true, outputOffset: 0, outputLength: 0, output: '' }
     : { status: 'command', state: 'finished', sessionId: '11111111-1111-4111-8111-111111111111', commandId: 'one', output: '\u001b[31mUNIQUE_PAYLOAD', outputTruncated: true, exitCode: 7 }; }, close() {}, markDelivered() {} };
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
-    defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_status', 'cursor_terminal_execute', 'cursor_terminal_read'] } } }), '', backend);
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_vm_status', 'cursor_terminal_execute', 'cursor_terminal_read'] } } }), '', backend);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   const args = { sessionId: '11111111-1111-4111-8111-111111111111', commandId: 'one' };
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} });
     calls.length = 0;
     expect((await client.callTool({ name: 'cursor_terminal_execute', arguments: { ...args, command: 'x\0y' } })).isError).toBe(true);
     expect(calls).toEqual([]);
@@ -435,13 +435,13 @@ test('real MCP validates source and emits sanitized terminal output and identifi
 test('oversized command is refused before submission with machine-readable size fields', async () => {
   const f = fixture();
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   const args = { sessionId: f.service.sessionId, commandId: 'one', timeoutMs: 10000 };
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} });
     // 5462 euro signs are 16386 UTF-8 bytes: the cap counts bytes, not code points.
     const refused = await client.callTool({ name: 'cursor_terminal_execute', arguments: { ...args, command: '€'.repeat(5462) } });
     expect(refused.isError).not.toBe(true);
@@ -457,22 +457,23 @@ test('oversized command is refused before submission with machine-readable size 
 });
 
 test('multi-target configuration is explicit and keeps the thirteen-tool surface with normal profile filtering', () => {
-  expect(PolicySchema.parse({ terminal: { agentId: 'bc-test' } }).terminal).toMatchObject({ agentId: 'bc-test', targets: 'pinned', maxTargets: 16 });
-  expect(() => PolicySchema.parse({ terminal: {} })).toThrow();
-  expect(PolicySchema.parse({ terminal: { targets: 'profile' } }).terminal).toMatchObject({ targets: 'profile' });
-  for (const maxTargets of [0, 129, 1.5]) expect(() => PolicySchema.parse({ terminal: { targets: 'profile', maxTargets } })).toThrow();
+  expect(PolicySchema.parse({ vm: { agentId: 'bc-test' } }).vm).toMatchObject({ agentId: 'bc-test', targets: 'pinned', maxTargets: 16, files: { enabled: false } });
+  expect(() => PolicySchema.parse({ vm: {} })).toThrow();
+  expect(() => PolicySchema.parse({ terminal: { executeEnabled: true } })).toThrow();
+  expect(PolicySchema.parse({ vm: { targets: 'profile' } }).vm).toMatchObject({ targets: 'profile' });
+  for (const maxTargets of [0, 129, 1.5]) expect(() => PolicySchema.parse({ vm: { targets: 'profile', maxTargets } })).toThrow();
   const all = registerTerminalTools(new McpServer({ name: 'fixture', version: '1' }),
-    PolicySchema.parse({ deleteEnabled: true, terminal: { targets: 'profile', executeEnabled: true },
+    PolicySchema.parse({ deleteEnabled: true, vm: { targets: 'profile' }, terminal: { executeEnabled: true },
       defaultProfile: 'all-terminal', profiles: { 'all-terminal': { tools: [
         'status', 'wake', 'execute', 'read', 'cancel', 'reset', 'session_list', 'session_create',
         'session_input', 'session_resize', 'session_read', 'session_attach', 'session_close',
-      ].map(operation => `cursor_terminal_${operation}`) } } }));
+      ].map(operation => `cursor_${['status', 'wake'].includes(operation) ? 'vm' : 'terminal'}_${operation}`) } } }));
   expect(all).toHaveLength(13);
   expect(new Set(all).size).toBe(13);
   const filtered = registerTerminalTools(new McpServer({ name: 'fixture', version: '1' }),
-    PolicySchema.parse({ deleteEnabled: true, terminal: { targets: 'profile', executeEnabled: true },
-      defaultProfile: 'selected', profiles: { selected: { tools: ['cursor_terminal_status', 'cursor_terminal_read'] } } }));
-  expect(filtered).toEqual(['cursor_terminal_status', 'cursor_terminal_read']);
+    PolicySchema.parse({ deleteEnabled: true, vm: { targets: 'profile' }, terminal: { executeEnabled: true },
+      defaultProfile: 'selected', profiles: { selected: { tools: ['cursor_vm_status', 'cursor_terminal_read'] } } }));
+  expect(filtered).toEqual(['cursor_vm_status', 'cursor_terminal_read']);
 });
 
 test('MCP target selection enforces pinned identity and profile scope before backend admission', async () => {
@@ -481,11 +482,11 @@ test('MCP target selection enforces pinned identity and profile scope before bac
     const backend = { async handle(input: Record<string, unknown>) { calls.push(input); return { status: 'ready' }; }, close() {}, markDelivered() {} };
     const scope = { assert: vi.fn(async (agentId: string) => { if (agentId === 'bc-denied') throw new Error('target denied'); }) };
     const server = new McpServer({ name: 'fixture', version: '1' });
-    registerTerminalTools(server, PolicySchema.parse({ terminal: { agentId: mode === 'pinned' ? 'bc-default' : undefined,
+    registerTerminalTools(server, PolicySchema.parse({ vm: { agentId: mode === 'pinned' ? 'bc-default' : undefined,
       targets: mode === 'pinned' ? 'pinned' : 'profile' } }), '', backend, mode === 'missing-scope' ? undefined : scope);
     const client = new Client({ name: 'fixture-client', version: '1' });
     const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
-    const status = (args: Record<string, unknown>) => client.callTool({ name: 'cursor_terminal_status', arguments: args });
+    const status = (args: Record<string, unknown>) => client.callTool({ name: 'cursor_vm_status', arguments: args });
     try {
       expect((await status({ overview: true })).structuredContent).toMatchObject({ status: 'targets', retainedTargets: 0 });
       expect(scope.assert).not.toHaveBeenCalled(); expect(calls).toEqual([]);
@@ -512,11 +513,11 @@ test('profile-owned output and cleanup survive scope API failure while new work 
   const f = fixture(); let unavailable = false;
   const scope = { assert: vi.fn(async () => { if (unavailable) throw new Error('account API unavailable'); }) };
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ terminal: { targets: 'profile', executeEnabled: true }, deleteEnabled: true,
+  registerTerminalTools(server, PolicySchema.parse({ vm: { targets: 'profile' }, terminal: { executeEnabled: true }, deleteEnabled: true,
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service, scope);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
-  const call = (operation: string, args: Record<string, unknown> = {}) => client.callTool({ name: `cursor_terminal_${operation}`, arguments: { agentId: 'bc-test', ...args } });
+  const call = (operation: string, args: Record<string, unknown> = {}) => client.callTool({ name: `cursor_${operation === 'status' ? 'vm' : 'terminal'}_${operation}`, arguments: { agentId: 'bc-test', ...args } });
   try {
     await call('status'); await call('execute', f.request('execute')); await f.started();
     f.data(Buffer.from('retained during outage')); unavailable = true;
@@ -535,16 +536,16 @@ test('profile-owned output and cleanup survive scope API failure while new work 
 
 test.each([1024, 32768])('target overview fits both representations under %i bytes without skipping entries', async maxResponseBytes => {
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ terminal: { targets: 'profile' }, maxResponseBytes }), '',
+  registerTerminalTools(server, PolicySchema.parse({ vm: { targets: 'profile' }, maxResponseBytes }), '',
     { async handle() { return { status: 'ready' }; }, close() {}, markDelivered() {} }, { async assert() {} });
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   const ids = Array.from({ length: 8 }, (_, i) => `bc-${i}${'a'.repeat(124)}`);
   try {
-    for (const agentId of ids) await client.callTool({ name: 'cursor_terminal_status', arguments: { agentId } });
+    for (const agentId of ids) await client.callTool({ name: 'cursor_vm_status', arguments: { agentId } });
     let offset = 0; const seen: string[] = [];
     while (offset < ids.length) {
-      const result = await client.callTool({ name: 'cursor_terminal_status', arguments: { overview: true, targetOffset: offset, targetLimit: 128 } });
+      const result = await client.callTool({ name: 'cursor_vm_status', arguments: { overview: true, targetOffset: offset, targetLimit: 128 } });
       expect(result.content).toHaveLength(1);
       const page = result.structuredContent! as Record<string, unknown>;
       const text = (result.content as Array<{ text: string }>)[0]!.text;
@@ -567,9 +568,9 @@ test.each([true, false])('status reports prerequisites with WebSocket available:
   const client = new Client({ name: 'fixture-client', version: '1' });
   try {
     vi.stubGlobal('WebSocket', available ? class { constructor() { throw new Error('unexpected WebSocket construction'); } } : undefined);
-    registerTerminalTools(server, PolicySchema.parse({ terminal: { agentId: 'bc-test' } }));
+    registerTerminalTools(server, PolicySchema.parse({ vm: { agentId: 'bc-test' } }));
     const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
-    expect((await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent)
+    expect((await client.callTool({ name: 'cursor_vm_status', arguments: {} })).structuredContent)
       .toMatchObject({ status: available ? 'api_key_missing' : 'websocket_runtime_required' });
   } finally { vi.unstubAllGlobals(); await client.close(); await server.close(); }
 });
@@ -878,12 +879,12 @@ test('a full session releases its oldest fully read settled result and never run
 
 test('an unresolved cleanup result is never released, and only contiguous MCP pages to the end count as read', async () => {
   const f = fixture(65536, 1), server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} });
     await f.service.handle(f.request('execute')); await f.started(); f.failCleanup();
     await f.service.handle(f.request('cancel')); expect(await f.finished()).toMatchObject({ cleanup: 'termination_unconfirmed' });
     f.service.markDelivered('one', 0, 0, 0);
@@ -967,7 +968,7 @@ test.each(['precheck', 'readiness-detailed', 'readiness-plain'] as const)('wake 
 test('status/wake server timing includes admission while refusals and overview stay unchanged', async () => {
   let now = 100;
   const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
-  const policy = PolicySchema.parse({ terminal: { targets: 'profile', executeEnabled: true }, deleteEnabled: true,
+  const policy = PolicySchema.parse({ vm: { targets: 'profile' }, terminal: { executeEnabled: true }, deleteEnabled: true,
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } });
   const server = new McpServer({ name: 'fixture', version: '1' });
   const backend = { async handle() { now += 7; return { status: 'ready' }; }, close() {}, markDelivered() {} };
@@ -976,14 +977,14 @@ test('status/wake server timing includes admission while refusals and overview s
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    for (const name of ['cursor_terminal_status', 'cursor_terminal_wake']) {
+    for (const name of ['cursor_vm_status', 'cursor_vm_wake']) {
       const result = await client.callTool({ name, arguments: { agentId: 'bc-test' } });
       expect(result.structuredContent).toMatchObject({ serverElapsedMs: 22 });
       expect(JSON.stringify(result.content)).toContain('serverElapsedMs');
       expect(await client.callTool({ name, arguments: { agentId: 'bc-denied' } }))
         .toEqual(fail(new PolicyError('denied'), policy));
     }
-    expect((await client.callTool({ name: 'cursor_terminal_status', arguments: { overview: true } })).structuredContent)
+    expect((await client.callTool({ name: 'cursor_vm_status', arguments: { overview: true } })).structuredContent)
       .not.toHaveProperty('serverElapsedMs');
   } finally { await client.close(); await server.close(); clock.mockRestore(); }
 });
@@ -1016,7 +1017,7 @@ test.each([
     const result = await service.handle({ operation: 'wake', waitMs });
     expect(result).toMatchObject({ wakeOutcome: outcome ? 'signaled' : 'not_signaled', readiness: waitMs === 0 ? 'skipped' : recovers ? 'ready' : 'deadline' });
     if (diagnosed) {
-      expect(result).toMatchObject({ diagnosis: 'vm_probably_suspended', nextStep: expect.stringMatching(/may still be suspended.*gateway_unavailable.*cursor_keep_awake.*cursor_create_run/s) });
+      expect(result).toMatchObject({ diagnosis: 'vm_probably_suspended', nextStep: expect.stringMatching(/may still be suspended.*gateway_unavailable.*cursor_vm_keep_awake.*cursor_create_run/s) });
     } else {
       expect(result).not.toHaveProperty('diagnosis'); expect(result).not.toHaveProperty('nextStep');
     }
@@ -1065,18 +1066,18 @@ test.each(['deadline', 'cancel', 'shutdown', 'precheck-cancel'])('wake %s ends a
 test('profile wake checks scope before admission, validates wait and retains results', async () => {
   const f = fixture(); const scope = { assert: vi.fn(async (id: string) => { if (id === 'bc-denied') throw new Error('denied'); }) };
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ terminal: { targets: 'profile', executeEnabled: true }, deleteEnabled: true,
+  registerTerminalTools(server, PolicySchema.parse({ vm: { targets: 'profile' }, terminal: { executeEnabled: true }, deleteEnabled: true,
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service, scope);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
     for (const args of [{ agentId: 'bc-denied' }, { agentId: 'bc-test', waitMs: -1 }, { agentId: 'bc-test', waitMs: 60001 }])
-      expect((await client.callTool({ name: 'cursor_terminal_wake', arguments: args })).isError).toBe(true);
+      expect((await client.callTool({ name: 'cursor_vm_wake', arguments: args })).isError).toBe(true);
     expect(f.calls).toEqual([]);
-    expect((await client.callTool({ name: 'cursor_terminal_wake', arguments: { agentId: 'bc-test' } })).structuredContent).toMatchObject({ status: 'already_ready' });
+    expect((await client.callTool({ name: 'cursor_vm_wake', arguments: { agentId: 'bc-test' } })).structuredContent).toMatchObject({ status: 'already_ready' });
     await f.service.handle(f.request('execute')); await f.started(); f.exit(); await f.finished();
     const retained = await f.service.handle(f.request('read'));
-    await client.callTool({ name: 'cursor_terminal_wake', arguments: { agentId: 'bc-test' } });
+    await client.callTool({ name: 'cursor_vm_wake', arguments: { agentId: 'bc-test' } });
     expect(await f.service.handle(f.request('read'))).toEqual(retained);
     expect(f.calls.filter(x => x === 'SpawnPty')).toHaveLength(1);
   } finally { await client.close(); await server.close(); }
@@ -1084,7 +1085,7 @@ test('profile wake checks scope before admission, validates wait and retains res
 
 test('execute and session_create descriptions name the detached-job recipe and the restart loss', async () => {
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }));
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
@@ -1096,29 +1097,29 @@ test('execute and session_create descriptions name the detached-job recipe and t
   } finally { await client.close(); await server.close(); }
 });
 
-test('status probe is offered only when cursor_terminal_status is registered and reads the backend status', async () => {
+test('status probe is offered only when cursor_vm_status is registered and reads the backend status', async () => {
   const backend = { async handle(request: { operation: string }) { return { status: request.operation === 'status' ? 'ready' : 'other' }; }, close() {}, markDelivered() {} };
   const registerWith = (tools: string[], terminal: boolean) => {
     const server = new McpServer({ name: 'fixture', version: '1' });
     const probe: TerminalStatusProbe = {};
-    registerTerminalTools(server, PolicySchema.parse({ ...(terminal ? { terminal: { agentId: 'bc-test' } } : {}),
+    registerTerminalTools(server, PolicySchema.parse({ ...(terminal ? { vm: { agentId: 'bc-test' } } : {}),
       defaultProfile: 'terminal', profiles: { terminal: { tools } } }), '', backend as never, undefined, probe);
     return probe;
   };
-  expect(await registerWith(['cursor_terminal_status'], true).status?.('bc-test')).toBe('ready');
+  expect(await registerWith(['cursor_vm_status'], true).status?.('bc-test')).toBe('ready');
   expect(registerWith(['cursor_terminal_read'], true).status).toBeUndefined();
-  expect(registerWith(['cursor_terminal_status'], false).status).toBeUndefined();
+  expect(registerWith(['cursor_vm_status'], false).status).toBeUndefined();
 });
 
 test('cursor_terminal_cancel accepts forget and releases a stuck command through the real service', async () => {
   const f = fixture(); f.failSpawn(); await f.service.handle(f.request('execute')); await f.finished();
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
-    defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_status', 'cursor_terminal_cancel'] } } }), '', f.service);
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
+    defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_vm_status', 'cursor_terminal_cancel'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} }); f.calls.length = 0;
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} }); f.calls.length = 0;
     const result = await client.callTool({ name: 'cursor_terminal_cancel', arguments: { sessionId: f.service.sessionId, commandId: 'one', forget: true } });
     expect(result.structuredContent).toMatchObject({ status: 'released', remoteOutcome: 'unknown', cleanup: 'identity_unknown' });
     expect(f.calls).toEqual([]);
@@ -1267,7 +1268,7 @@ test('wake readiness polling backs off 1, 2, 4, 8 seconds', async () => {
 
 test('wait, offset and fingerprint arguments reach the tools with their documented bounds', async () => {
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { agentId: 'bc-test' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }));
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
@@ -1352,10 +1353,10 @@ function profileExecuteHarness(options: { admissionMs: number; connectMs: number
   const handlers = new Map<string, (args: Record<string, unknown>) => Promise<{ structuredContent?: Record<string, unknown> }>>();
   const server = { server: {}, registerTool(name: string, _config: unknown, handler: (args: Record<string, unknown>) => Promise<{ structuredContent?: Record<string, unknown> }>) { handlers.set(name, handler); } } as unknown as McpServer;
   const scope = { assert: async () => { if (slow) await delay(options.admissionMs); } };
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, terminal: { targets: 'profile', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, vm: { targets: 'profile' }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', service, scope);
   const execute = async (expectedMachineFingerprint?: string) => {
-    const status = (await handlers.get('cursor_terminal_status')!({ agentId: 'bc-test', overview: false, targetOffset: 0, targetLimit: 10 })).structuredContent!;
+    const status = (await handlers.get('cursor_vm_status')!({ agentId: 'bc-test', overview: false, targetOffset: 0, targetLimit: 10 })).structuredContent!;
     slow = true;
     return { calls, service, status, run: handlers.get('cursor_terminal_execute')!({ agentId: 'bc-test', sessionId: status.sessionId, commandId: 'one', command: 'true',
       timeoutMs: 1000, waitMs: 0, ...(expectedMachineFingerprint ? { expectedMachineFingerprint } : {}) }) };
@@ -1397,11 +1398,11 @@ test('a response too tight for the stream-loss hint drops the hint and still adv
   let pad = 0; while (fitTerminalPage(base(pad + 1), 1024).status !== 'response_budget_too_small') pad++;
   const server = new McpServer({ name: 'fixture', version: '1' });
   const backend = { async handle() { return base(pad); }, close() {}, markDelivered() {} };
-  registerTerminalTools(server, PolicySchema.parse({ maxResponseBytes: 1024, terminal: { agentId: 'bc-test' } }), '', backend);
+  registerTerminalTools(server, PolicySchema.parse({ maxResponseBytes: 1024, vm: { agentId: 'bc-test' } }), '', backend);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} }); // establishes the target
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} }); // establishes the target
     const result = await client.callTool({ name: 'cursor_terminal_read', arguments: { sessionId: '11111111-1111-4111-8111-111111111111', commandId: 'one' } });
     expect(result.structuredContent).toMatchObject({ status: 'command', outputNextOffset: 10 });
     expect(result.structuredContent).not.toHaveProperty('hint');

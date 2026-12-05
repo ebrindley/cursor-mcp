@@ -235,16 +235,23 @@ export const PolicySchema = z.strictObject({
    * the same reason root deletion and activation are separate from `tools`.
    */
   cursorCli: CursorCliSchema.optional(),
-  /** Optional direct terminal access; multiple targets require explicit profile opt-in. */
+  /** Direct terminal execution. Needs a `vm` block to name the target. */
   terminal: z.strictObject({
+    executeEnabled: z.boolean().default(false),
+  }).optional(),
+  /** The VM the VM and terminal tools operate on; multiple targets require explicit profile opt-in. */
+  vm: z.strictObject({
     agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(),
     targets: z.enum(['pinned', 'profile']).default('pinned'),
     maxTargets: z.number().int().min(1).max(128).default(16),
-    executeEnabled: z.boolean().default(false),
-    /** Folder `cursor_terminal_put_file` may read local files from. Absent means uploads are refused. */
-    inputRoot: z.string().trim().min(1).refine(isAbsolute, 'inputRoot must be an absolute path').optional(),
+    /** File transfer needs `enabled` here and `terminal.executeEnabled`. */
+    files: z.strictObject({
+      enabled: z.boolean().default(false),
+      /** Folder `cursor_vm_put_file` may read local files from. Absent means uploads are refused. */
+      inputRoot: z.string().trim().min(1).refine(isAbsolute, 'inputRoot must be an absolute path').optional(),
+    }).prefault({}),
   }).refine(value => value.targets !== 'pinned' || value.agentId !== undefined,
-    { message: 'agentId is required for pinned terminal targets', path: ['agentId'] }).optional(),
+    { message: 'agentId is required for pinned VM targets', path: ['agentId'] }).optional(),
   /**
    * Where `cursor_export_run` may write run exports.
    *
@@ -273,7 +280,8 @@ export const PolicySchema = z.strictObject({
    * this grants nothing: the bulk tools still need the profile allowlist.
    */
   bulk: BulkSchema.optional(),
-});
+}).refine(value => value.terminal === undefined || value.vm !== undefined,
+  { message: 'terminal requires a vm block naming the target', path: ['terminal'] });
 
 export type Policy = z.infer<typeof PolicySchema>;
 export type BulkSettings = z.infer<typeof BulkSchema>;
@@ -281,6 +289,108 @@ export type BulkSettings = z.infer<typeof BulkSchema>;
 /** The effective bulk pacing: the policy's block, or every default. */
 export function bulkSettings(policy: Policy): BulkSettings {
   return policy.bulk ?? BulkSchema.parse({});
+}
+
+/** Tool names that moved to `cursor_vm_*` in 0.21.0; accepted in profiles with a warning through 0.21.x. */
+const LEGACY_TOOL_NAMES: Readonly<Record<string, string>> = {
+  cursor_terminal_status: "cursor_vm_status",
+  cursor_terminal_wake: "cursor_vm_wake",
+  cursor_keep_awake: "cursor_vm_keep_awake",
+  cursor_terminal_put_file: "cursor_vm_put_file",
+  cursor_terminal_get_file: "cursor_vm_get_file",
+};
+
+/** `terminal` settings that moved to the `vm` block in 0.21.0. */
+const LEGACY_TERMINAL_KEYS = ["agentId", "targets", "maxTargets", "inputRoot"] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Translate a 0.20 policy into the current shape, in memory.
+ *
+ * Runs once on the parsed JSON, before schema validation, and never rewrites the
+ * file. A legacy policy keeps exactly the 0.20 tool surface: file transfer was
+ * registered when execution and deletion were both enabled, so that is what
+ * `vm.files.enabled` is derived from unless the policy states it. A setting
+ * present in both forms is ambiguous and is refused rather than merged.
+ */
+export function normalizeLegacyPolicy(
+  input: unknown,
+  warn: (message: string) => void = log.warn,
+): unknown {
+  if (!isRecord(input)) return input;
+  const policy: Record<string, unknown> = { ...input };
+
+  const terminal = policy.terminal;
+  const present = isRecord(terminal)
+    ? LEGACY_TERMINAL_KEYS.filter((key) => Object.hasOwn(terminal, key))
+    : [];
+  if (isRecord(terminal) && present.length > 0) {
+    const vm = policy.vm === undefined ? {} : policy.vm;
+    if (!isRecord(vm) || (vm.files !== undefined && !isRecord(vm.files))) return input;
+    const files = isRecord(vm.files) ? vm.files : {};
+    const conflicts = present.filter((key) =>
+      key === "inputRoot" ? Object.hasOwn(files, "inputRoot") : Object.hasOwn(vm, key),
+    );
+    if (conflicts.length > 0) {
+      throw new ConfigError(
+        "policy sets " +
+          conflicts
+            .map((key) => `terminal.${key} and vm.${key === "inputRoot" ? "files.inputRoot" : key}`)
+            .join("; ") +
+          "; keep only the vm form",
+      );
+    }
+    const nextVm: Record<string, unknown> = { ...vm };
+    for (const key of present) {
+      if (key !== "inputRoot") nextVm[key] = terminal[key];
+    }
+    const nextFiles: Record<string, unknown> = { ...files };
+    if (present.includes("inputRoot")) nextFiles.inputRoot = terminal.inputRoot;
+    if (!Object.hasOwn(nextFiles, "enabled")) {
+      nextFiles.enabled = terminal.executeEnabled === true && policy.deleteEnabled === true;
+    }
+    nextVm.files = nextFiles;
+    policy.vm = nextVm;
+    const rest = Object.fromEntries(
+      Object.entries(terminal).filter(([key]) => !(LEGACY_TERMINAL_KEYS as readonly string[]).includes(key)),
+    );
+    if (Object.keys(rest).length === 0) delete policy.terminal;
+    else policy.terminal = rest;
+    warn(
+      `policy: terminal.${present.join(", terminal.")} moved to the vm block in 0.21.0 ` +
+        "(inputRoot is vm.files.inputRoot); the legacy form is accepted through 0.21.x",
+    );
+  }
+
+  if (isRecord(policy.profiles)) {
+    const renamed = new Set<string>();
+    const profiles: Record<string, unknown> = {};
+    for (const [name, profile] of Object.entries(policy.profiles)) {
+      if (!isRecord(profile) || !Array.isArray(profile.tools) ||
+        !profile.tools.some((tool) => typeof tool === "string" && Object.hasOwn(LEGACY_TOOL_NAMES, tool))) {
+        profiles[name] = profile;
+        continue;
+      }
+      const tools = profile.tools.map((tool: unknown) => {
+        if (typeof tool !== "string" || !Object.hasOwn(LEGACY_TOOL_NAMES, tool)) return tool;
+        renamed.add(tool);
+        return LEGACY_TOOL_NAMES[tool];
+      });
+      profiles[name] = { ...profile, tools: [...new Set(tools)] };
+    }
+    if (renamed.size > 0) {
+      warn(
+        "policy: renamed tools in profiles: " +
+          [...renamed].map((old) => `${old} -> ${LEGACY_TOOL_NAMES[old]}`).join(", ") +
+          "; old names are accepted through 0.21.x",
+      );
+    }
+    policy.profiles = profiles;
+  }
+  return policy;
 }
 
 /** What we run as when no policy file exists: reads only, nothing else. */
@@ -337,7 +447,16 @@ export async function loadPolicy(
     throw new ConfigError(`policy file ${resolvedPath} is not valid JSON`);
   }
 
-  const result = PolicySchema.safeParse(parsed);
+  let normalized: unknown;
+  try {
+    normalized = normalizeLegacyPolicy(parsed);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      throw new ConfigError(`policy file ${resolvedPath} is invalid -- ${error.message}`);
+    }
+    throw error;
+  }
+  const result = PolicySchema.safeParse(normalized);
   if (!result.success) {
     const issues = result.error.issues
       .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)

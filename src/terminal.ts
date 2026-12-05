@@ -55,7 +55,7 @@ const RESUMABLE = new Set(['stream_ended_without_exit', 'gateway_unavailable', '
  *  record so resending it is reported, never executed again. */
 const SUSPENDED_VM_DIAGNOSIS = {
   diagnosis: 'vm_probably_suspended',
-  nextStep: 'The wake was acknowledged, but the terminal was not confirmed ready before the wait ended. The VM may still be suspended: check cursor_terminal_status, and if it still reports gateway_unavailable, an agent run resumes it (cursor_keep_awake, or cursor_create_run with a minimal prompt).',
+  nextStep: 'The wake was acknowledged, but the terminal was not confirmed ready before the wait ended. The VM may still be suspended: check cursor_vm_status, and if it still reports gateway_unavailable, an agent run resumes it (cursor_vm_keep_awake, or cursor_create_run with a minimal prompt).',
 } as const;
 
 export class TerminalService {

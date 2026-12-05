@@ -233,8 +233,8 @@ if [ "$MODE" = update ]; then
   existing_policy="${CURSOR_MCP_POLICY:-$HOME/.config/cursor-mcp/policy.json}"
   if [ -f "$existing_policy" ]; then
     terminal_rc=0
-    "$NODE" -e 'let p; try { p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch { process.exit(2); } process.exit(p && p.terminal ? 0 : 1);' "$existing_policy" </dev/null 2>/dev/null || terminal_rc=$?
-    [ "$terminal_rc" != 1 ] || log "Existing policy has no terminal block, so terminal tools are not registered. Preview the change with: $NODE $ROOT/current/dist/bin.js setup --account --preview"
+    "$NODE" -e 'let p; try { p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch { process.exit(2); } process.exit(p && (p.terminal || p.vm) ? 0 : 1);' "$existing_policy" </dev/null 2>/dev/null || terminal_rc=$?
+    [ "$terminal_rc" != 1 ] || log "Existing policy has no vm or terminal block, so VM and terminal tools are not registered. Preview the change with: $NODE $ROOT/current/dist/bin.js setup --account --preview"
   fi
 fi
 

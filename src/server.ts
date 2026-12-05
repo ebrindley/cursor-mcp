@@ -31,7 +31,7 @@ import { registerTerminalTools, type TerminalStatusProbe } from "./tools/termina
 import { VERSION } from "./version.js";
 
 export function registerTools(server: McpServer, client: CursorClient, policy: Awaited<ReturnType<typeof loadPolicy>>, scope: AgentScope, apiKey: string): string[] {
-  // Filled by the terminal tools and read by cursor_keep_awake, so the one
+  // Filled by the terminal tools and read by cursor_vm_keep_awake, so the one
   // terminal status read is shared and the terminal policy gates apply to it.
   const terminalProbe: TerminalStatusProbe = {};
   const runExports = registerRunExportTool(server, client, policy, scope);

@@ -195,12 +195,12 @@ export const MAX_RUN_WAIT_MS = 45_000;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 
 /**
- * The one prompt `cursor_keep_awake` sends. Fixed, so the run is as small as an
+ * The one prompt `cursor_vm_keep_awake` sends. Fixed, so the run is as small as an
  * agent run can be and the caller has no prompt to get wrong.
  */
 const KEEP_AWAKE_PROMPT = "Reply exactly: READY";
 /**
- * One wall-clock deadline for the whole `cursor_keep_awake` call, a margin under
+ * One wall-clock deadline for the whole `cursor_vm_keep_awake` call, a margin under
  * the MCP client's 60 s request timeout: a caller who times out after Cursor
  * accepted the run loses its run id. The poll and the later reads are sized from
  * the time left, so a slow probe or creation shortens them instead of the call.
@@ -345,7 +345,7 @@ export function registerAgentTools(
 
   /**
    * Poll one run until it is terminal or `waitMs` elapses. Shared by
-   * `cursor_wait_run` and `cursor_keep_awake`; the bound covers the scope lookup,
+   * `cursor_wait_run` and `cursor_vm_keep_awake`; the bound covers the scope lookup,
    * every GET and every sleep.
    */
   const pollRun = async (args: {
@@ -422,7 +422,7 @@ export function registerAgentTools(
     } finally { observation.dispose(); }
   };
 
-  /** One usage read, optionally scoped to a run. Shared by `cursor_get_usage` and `cursor_keep_awake`. */
+  /** One usage read, optionally scoped to a run. Shared by `cursor_get_usage` and `cursor_vm_keep_awake`. */
   const readUsage = async (agentId: string, runId?: string) => {
     const path = `/v1/agents/${seg(agentId)}/usage`;
     const payload = await client.get(path, UsageSchema, { query: { runId } });
@@ -431,7 +431,7 @@ export function registerAgentTools(
 
   /**
    * Create one run: model pin, image handling, scope check and usage guidance.
-   * Shared by `cursor_create_run` and `cursor_keep_awake`, so both go through the
+   * Shared by `cursor_create_run` and `cursor_vm_keep_awake`, so both go through the
    * same request and the same policy checks.
    */
   const createRun = async (args: {
@@ -1471,12 +1471,12 @@ export function registerAgentTools(
   });
 
   define({
-    name: "cursor_keep_awake",
+    name: "cursor_vm_keep_awake",
     waitBudgetMs: KEEP_AWAKE_REQUEST_BUDGET_MS,
     config: {
-      title: "Cursor Cloud: keep awake",
+      title: "Cursor Cloud: VM keep awake",
       description:
-        "Send one minimal run, keeping the conversation mode, to keep a VM up or resume it. Reports terminal status before and after. Paid; scheduling is the caller's.",
+        "Send one minimal run, keeping the conversation mode, to keep a VM up or resume it. Reports VM status before and after. Paid; scheduling is the caller's.",
       inputSchema: {
         agentId: AgentId,
         waitMs: z

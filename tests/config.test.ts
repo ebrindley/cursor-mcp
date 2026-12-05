@@ -338,6 +338,34 @@ describe("loadPolicy", () => {
   });
 });
 
+describe("legacy terminal policy", () => {
+  const profiles = (tools: string[]) => ({ defaultProfile: "p", profiles: { p: { tools } } });
+  const load = async (policy: object) => loadPolicy(await policyFile(JSON.stringify(policy)));
+
+  it("moves terminal settings into vm and keeps the 0.20 file-tool surface", async () => {
+    const legacy = { ...profiles(["*"]), terminal: { agentId: "bc-a", targets: "pinned", maxTargets: 4, executeEnabled: true, inputRoot: "/in" } };
+    const both = await load({ ...legacy, deleteEnabled: true });
+    expect(both.vm).toEqual({ agentId: "bc-a", targets: "pinned", maxTargets: 4, files: { enabled: true, inputRoot: "/in" } });
+    expect(both.terminal).toEqual({ executeEnabled: true });
+    // File tools needed deleteEnabled in 0.20, so a policy without it never had them.
+    expect((await load(legacy)).vm?.files.enabled).toBe(false);
+    expect((await load({ ...legacy, deleteEnabled: true, terminal: { ...legacy.terminal, executeEnabled: false } })).vm?.files.enabled).toBe(false);
+    expect((await load({ ...profiles(["*"]), terminal: { agentId: "bc-a" } })).terminal).toBeUndefined();
+  });
+
+  it("maps old tool names in profiles and collapses duplicates", async () => {
+    const policy = await load({ ...profiles(["cursor_terminal_status", "cursor_vm_status", "cursor_keep_awake", "cursor_terminal_wake",
+      "cursor_terminal_put_file", "cursor_terminal_get_file", "cursor_terminal_execute"]) });
+    expect(policy.profiles.p?.tools).toEqual(["cursor_vm_status", "cursor_vm_keep_awake", "cursor_vm_wake", "cursor_vm_put_file", "cursor_vm_get_file", "cursor_terminal_execute"]);
+  });
+
+  it("rejects a setting present in both forms", async () => {
+    await expect(load({ ...profiles(["*"]), terminal: { agentId: "bc-a" }, vm: { agentId: "bc-b" } })).rejects.toThrow(/terminal\.agentId and vm\.agentId/);
+    await expect(load({ ...profiles(["*"]), terminal: { agentId: "bc-a", inputRoot: "/in" }, vm: { files: { inputRoot: "/other" } } }))
+      .rejects.toThrow(/terminal\.inputRoot and vm\.files\.inputRoot/);
+  });
+});
+
 describe("isToolAllowed", () => {
   const profile = (tools: string[]): Profile => ({
     repos: [],

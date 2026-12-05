@@ -2500,7 +2500,7 @@ describe("late environment discovery", () => {
 
 
 describe("launch recovery evidence", () => {
-  it.each(["cursor_create_run", "cursor_keep_awake"])("reports read-only reconciliation for an uncertain %s", async name => {
+  it.each(["cursor_create_run", "cursor_vm_keep_awake"])("reports read-only reconciliation for an uncertain %s", async name => {
     const p = policy(["*"]);
     fetchImpl.mockImplementation(async (_input, init) => init?.method === "POST"
       ? json({ error: { code: "upstream_error" } }, 502) : json(createdPayload().agent));
@@ -3982,7 +3982,7 @@ describe("prompt images", () => {
   });
 });
 
-describe("cursor_keep_awake", () => {
+describe("cursor_vm_keep_awake", () => {
   const run = (status: string) => ({
     id: "run-1",
     agentId: "bc-1",
@@ -4031,13 +4031,13 @@ describe("cursor_keep_awake", () => {
     return client;
   }
   const keepAwake = (client: Client, args: Record<string, unknown> = {}) =>
-    client.callTool({ name: "cursor_keep_awake", arguments: { agentId: "bc-1", waitMs: 0, ...args } });
+    client.callTool({ name: "cursor_vm_keep_awake", arguments: { agentId: "bc-1", waitMs: 0, ...args } });
   const ready: TerminalStatusProbe = { status: async () => "ready" };
 
   it("sends one fixed prompt with no mode and reports a finished run, both terminal reads and usage", async () => {
     api({});
     const probed: string[] = [];
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), {
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), {
       status: async (agentId) => { probed.push(agentId); return "ready"; },
     });
     const result = await keepAwake(client);
@@ -4077,7 +4077,7 @@ describe("cursor_keep_awake", () => {
       return json(run("FINISHED"));
     });
     const reads = ["gateway_unavailable", "ready"];
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), {
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), {
       status: async () => { order.push("probe"); return reads.shift(); },
     });
     const result = await keepAwake(client);
@@ -4109,7 +4109,7 @@ describe("cursor_keep_awake", () => {
     });
     const server = new McpServer({ name: "cursor-mcp", version: "test" });
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
-    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), {
+    registerAgentTools(server, cursor, policy(["cursor_vm_keep_awake"]), new AgentScope(cursor, undefined), {
       sleep: async (ms: number) => { clock.now += ms; },
       now: () => clock.now,
     }, {
@@ -4163,7 +4163,7 @@ describe("cursor_keep_awake", () => {
     });
     const server = new McpServer({ name: "cursor-mcp", version: "test" });
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
-    const scoped = policy(["cursor_keep_awake"], ["ExampleOrg/ExampleRepo"]);
+    const scoped = policy(["cursor_vm_keep_awake"], ["ExampleOrg/ExampleRepo"]);
     registerAgentTools(server, cursor, scoped, new AgentScope(cursor, activeProfile(scoped)), {
       sleep: async (ms: number) => { clock.now += ms; },
       now: () => clock.now,
@@ -4200,7 +4200,7 @@ describe("cursor_keep_awake", () => {
     });
     const server = new McpServer({ name: "cursor-mcp", version: "test" });
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
-    registerAgentTools(server, cursor, policy(["cursor_keep_awake"]), new AgentScope(cursor, undefined), {
+    registerAgentTools(server, cursor, policy(["cursor_vm_keep_awake"]), new AgentScope(cursor, undefined), {
       sleep: async (ms: number) => { clock.now += ms; },
       now: () => clock.now,
     }, { status: async () => "ready" });
@@ -4216,7 +4216,7 @@ describe("cursor_keep_awake", () => {
 
   it("reports run_pending without waiting, and reads no usage for an unfinished run", async () => {
     api({ runStatus: "RUNNING" });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), ready);
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);
     const result = await keepAwake(client);
     expect(result.structuredContent).toEqual({
       agentId: "bc-1",
@@ -4232,7 +4232,7 @@ describe("cursor_keep_awake", () => {
 
   it("reports run_failed for a terminal status other than finished", async () => {
     api({ runStatus: "ERROR" });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), ready);
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);
     const result = await keepAwake(client);
     expect(result.structuredContent).toMatchObject({
       outcome: "run_failed",
@@ -4244,7 +4244,7 @@ describe("cursor_keep_awake", () => {
 
   it("reports already_active on 409 agent_busy, creates nothing more and still probes", async () => {
     api({ post: () => json({ error: { code: "agent_busy", message: "Agent has an active run" } }, 409) });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), { status: async () => "gateway_unavailable" });
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), { status: async () => "gateway_unavailable" });
     const result = await keepAwake(client, { waitMs: 30_000 });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual({
@@ -4262,7 +4262,7 @@ describe("cursor_keep_awake", () => {
 
   it("reports agent_archived on 409 agent_archived and says unarchiving is required", async () => {
     api({ post: () => json({ error: { code: "agent_archived", message: "Agent is archived" } }, 409) });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), ready);
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);
     const result = await keepAwake(client);
     expect(result.structuredContent).toMatchObject({ outcome: "agent_archived", runId: null, runStatus: null });
     expect(text(result)).toContain("unarchive");
@@ -4271,7 +4271,7 @@ describe("cursor_keep_awake", () => {
 
   it("surfaces any other creation error unchanged and never retries it", async () => {
     api({ post: () => json({ error: { code: "forbidden", message: "no" } }, 403) });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), ready);
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);
     const result = await keepAwake(client);
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("403");
@@ -4280,7 +4280,7 @@ describe("cursor_keep_awake", () => {
 
   it("reports null terminal and usage when neither is available, without failing", async () => {
     api({ usage: () => json({ error: { message: "down" } }, 404) });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]));
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]));
     const result = await keepAwake(client);
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({ outcome: "run_finished", terminalBefore: null, terminal: null, usage: null });
@@ -4288,25 +4288,25 @@ describe("cursor_keep_awake", () => {
 
   it("keeps rawCostCents null when Cursor returns no cost", async () => {
     api({ usage: () => json(usagePayload()) });
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]), ready);
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);
     const result = await keepAwake(client);
     expect(result.structuredContent).toMatchObject({ usage: { totalTokens: 25, rawCostCents: null } });
   });
 
   it("is withheld under read:* and registered as a paid write", async () => {
     const readOnly = await connectKeepAwake(policy(["read:*"]));
-    expect((await readOnly.listTools()).tools.map((t) => t.name)).not.toContain("cursor_keep_awake");
-    const client = await connectKeepAwake(policy(["cursor_keep_awake"]));
-    const tool = (await client.listTools()).tools.find((t) => t.name === "cursor_keep_awake");
+    expect((await readOnly.listTools()).tools.map((t) => t.name)).not.toContain("cursor_vm_keep_awake");
+    const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]));
+    const tool = (await client.listTools()).tools.find((t) => t.name === "cursor_vm_keep_awake");
     expect(tool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
     expect(JSON.stringify(tool?.inputSchema)).toContain("\"maximum\":45000");
     // The read-only call is refused by the profile before any request is made.
-    expect(await readOnly.callTool({ name: "cursor_keep_awake", arguments: { agentId: "bc-1" } }).then((r) => r.isError)).toBe(true);
+    expect(await readOnly.callTool({ name: "cursor_vm_keep_awake", arguments: { agentId: "bc-1" } }).then((r) => r.isError)).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("applies the repository scope and the model pin that cursor_create_run applies", async () => {
-    const pinned = policy(["cursor_keep_awake"]);
+    const pinned = policy(["cursor_vm_keep_awake"]);
     pinned.profiles.p!.model = "grok-4.6";
     api({});
     const client = await connectKeepAwake(pinned);
@@ -4321,7 +4321,7 @@ describe("cursor_keep_awake", () => {
     }));
     const server = new McpServer({ name: "cursor-mcp", version: "test" });
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test", fetchImpl, sleepImpl: async () => {} });
-    const scoped = policy(["cursor_keep_awake"], ["ExampleOrg/ExampleRepo"]);
+    const scoped = policy(["cursor_vm_keep_awake"], ["ExampleOrg/ExampleRepo"]);
     registerAgentTools(server, cursor, scoped, new AgentScope(cursor, activeProfile(scoped)));
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const other = new Client({ name: "test", version: "test" });

@@ -127,10 +127,13 @@ describe("capability onboarding", () => {
     await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
     await setup("O/R", path, opts, { CURSOR_API_KEY: key }, fetchImpl);
     const p = await loadPolicy(path, true);
-    expect(p.terminal).toMatchObject({ targets: "profile", executeEnabled: true });
+    expect(p.vm).toMatchObject({ targets: "profile", maxTargets: 16 });
+    expect(p.terminal).toEqual({ executeEnabled: true });
     expect(p.deleteEnabled).toBe(true);
     const profile = p.profiles[p.defaultProfile!]!;
-    expect(profile.tools.filter(n => n.startsWith("cursor_terminal_"))).toHaveLength(13);
+    expect(profile.tools.filter(n => n.startsWith("cursor_terminal_"))).toHaveLength(11);
+    expect(profile.tools).toEqual(expect.arrayContaining(["cursor_vm_status", "cursor_vm_wake"]));
+    expect(profile.tools.filter(n => n.includes("_file"))).toEqual([]);
     expect(profile.tools).not.toContain("cursor_delete_agent");
     expect(profile.tools).not.toContain("cursor_delete_environment");
     expect(profile.model).toEqual({ id: "example-model", params: [{ id: "fast", value: "false" }] });
@@ -151,16 +154,33 @@ describe("capability onboarding", () => {
     expect(result).not.toHaveProperty("maxResponseBytes");
     expect((await stat(path)).mode & 0o777).toBe(0o600);
   });
-  it.each(["wildcard", "deletion", "scope", "pinned"])("preserves conflicting policies: %s", async conflict => {
+  it.each(["wildcard", "deletion", "scope", "pinned", "pinned-vm"])("preserves conflicting policies: %s", async conflict => {
     const path = await destination(); await setup("O/R", path);
     const raw = JSON.parse(await readFile(path, "utf8"));
     if (conflict === "wildcard") raw.profiles.other = { repos: ["O/R"], tools: ["*"] };
     if (conflict === "deletion") raw.profiles[raw.defaultProfile].tools.push("cursor_delete_agent");
     if (conflict === "scope") raw.profiles[raw.defaultProfile].repos = ["Other/Repo"];
     if (conflict === "pinned") raw.terminal = { agentId: "bc-test" };
+    if (conflict === "pinned-vm") raw.vm = { agentId: "bc-test" };
     const before = JSON.stringify(raw); await writeFile(path, before);
     await expect(setup("O/R", path, { terminal: true, yes: true })).rejects.toThrow();
     expect(await readFile(path, "utf8")).toBe(before);
+  });
+  it("migrates a legacy terminal block to the vm form without widening or dropping file access", async () => {
+    const path = await destination(); await setup("O/R", path);
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    raw.deleteEnabled = true;
+    raw.terminal = { targets: "profile", maxTargets: 3, executeEnabled: true, inputRoot: "/in" };
+    raw.profiles[raw.defaultProfile].tools.push("cursor_terminal_status", "cursor_terminal_put_file");
+    await writeFile(path, JSON.stringify(raw));
+    await setup("O/R", path, { terminal: true, yes: true });
+    const result = JSON.parse(await readFile(path, "utf8"));
+    expect(result.vm).toEqual({ targets: "profile", maxTargets: 3, files: { enabled: true, inputRoot: "/in" } });
+    expect(result.terminal).toEqual({ executeEnabled: true });
+    const tools: string[] = result.profiles[result.defaultProfile].tools;
+    expect(tools).toContain("cursor_vm_put_file");
+    expect(tools).not.toContain("cursor_terminal_put_file");
+    expect(tools.filter(n => n === "cursor_vm_status")).toHaveLength(1);
   });
   it("refuses unverified model changes without altering existing policy", async () => {
     const path = await destination(); await setup("O/R", path); const before = await readFile(path, "utf8");
@@ -210,7 +230,7 @@ it("sets up account access without a model and explicitly migrates while preserv
   expect(resolveCreateAgentLaunch(profile, { noRepository: true })).toEqual({ kind: "no-repository" });
   expect(resolveAutoCreatePR(profile, false)).toBe(false);
   expect(resolveAutoCreatePR(profile, true)).toBe(true);
-  expect(profile.tools.filter((n: string) => n.startsWith("cursor_terminal_"))).toHaveLength(13);
+  expect(profile.tools.filter((n: string) => n.startsWith("cursor_terminal_"))).toHaveLength(11);
   expect(profile.tools).not.toContain("cursor_delete_agent");
   expect(profile.tools).not.toContain("cursor_delete_environment");
   for (const name of ["first", "new-environment"]) {

@@ -252,36 +252,80 @@ test('tools register only with the grants execute needs, and put and get run thr
   mkdirSync(exportRoot);
   const names = (policy: Record<string, unknown>) =>
     registerTerminalTools(new McpServer({ name: 'fixture', version: '1' }), PolicySchema.parse(policy), '', f.service).filter(name => name.endsWith('_file'));
-  const terminal = { agentId: 'bc-test', executeEnabled: true }, profile = { terminal: { tools: ['*'] } };
-  expect(names({ terminal, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile }))
-    .toEqual(['cursor_terminal_put_file', 'cursor_terminal_get_file']);
-  // Both directions need the destructive grant, like execute.
-  expect(names({ terminal, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
-  expect(names({ terminal: { agentId: 'bc-test' }, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
-  expect(names({ terminal, deleteEnabled: true, defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_get_file'] } } }))
-    .toEqual(['cursor_terminal_get_file']);
+  const terminal = { executeEnabled: true }, vmFiles = { agentId: 'bc-test', files: { enabled: true } }, profile = { terminal: { tools: ['*'] } };
+  expect(names({ vm: vmFiles, terminal, defaultProfile: 'terminal', profiles: profile }))
+    .toEqual(['cursor_vm_put_file', 'cursor_vm_get_file']);
+  // Both directions need vm.files.enabled and terminal.executeEnabled; deleteEnabled is not required.
+  expect(names({ vm: { agentId: 'bc-test' }, terminal, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
+  expect(names({ vm: vmFiles, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
+  expect(names({ vm: vmFiles, terminal: { executeEnabled: false }, deleteEnabled: true, defaultProfile: 'terminal', profiles: profile })).toEqual([]);
+  expect(names({ vm: vmFiles, terminal, defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_vm_get_file'] } } }))
+    .toEqual(['cursor_vm_get_file']);
   expect(names({ deleteEnabled: true })).toEqual([]);
 
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, exportRoot, terminal: { ...terminal, inputRoot: input },
+  registerTerminalTools(server, PolicySchema.parse({ exportRoot, terminal, vm: { ...vmFiles, files: { enabled: true, inputRoot: input } },
     defaultProfile: 'terminal', profiles: profile }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
     // A pinned target refuses another agent before any bytes move.
-    expect((await client.callTool({ name: 'cursor_terminal_put_file', arguments: { agentId: 'bc-other', localPath: 'data.bin', remotePath: f.remote('data.bin') } })).structuredContent)
+    expect((await client.callTool({ name: 'cursor_vm_put_file', arguments: { agentId: 'bc-other', localPath: 'data.bin', remotePath: f.remote('data.bin') } })).structuredContent)
       .toMatchObject({ status: 'target_mismatch', agentId: 'bc-other' });
     expect(existsSync(f.remote('data.bin'))).toBe(false);
     // No prior status, wake or session_list: the transfer acquires its own context.
-    const put = await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } });
+    const put = await client.callTool({ name: 'cursor_vm_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin') } });
     expect(put.structuredContent).toMatchObject({ status: 'transferred', agentId: 'bc-test', bytes: bytes.length });
     expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
-    const get = await client.callTool({ name: 'cursor_terminal_get_file', arguments: { remotePath: f.remote('data.bin'), localName: 'copy.bin' } });
+    const get = await client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: f.remote('data.bin'), localName: 'copy.bin' } });
     expect(get.structuredContent).toMatchObject({ status: 'transferred', localFile: 'bc-test/files/copy.bin' });
     expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'copy.bin')).equals(bytes)).toBe(true);
     const text = (get.content as Array<{ text: string }>)[0]!.text;
     expect(text).toContain('"status":"transferred"');
     expect(text).not.toContain(bytes.toString('base64').slice(0, 64));
+  } finally { await client.close(); await server.close(); f.service.close(); }
+});
+
+test('overwrite is refused before any remote command unless deleteEnabled', { timeout: 60000 }, async () => {
+  for (const deleteEnabled of [false, true]) {
+    const f = vm(), old = randomBytes(64), next = randomBytes(64), input = localFile('data.bin', next);
+    writeFileSync(f.remote('data.bin'), old);
+    const server = new McpServer({ name: 'fixture', version: '1' });
+    registerTerminalTools(server, PolicySchema.parse({ deleteEnabled, vm: { agentId: 'bc-test', files: { enabled: true, inputRoot: input } }, terminal: { executeEnabled: true },
+      defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
+    const client = new Client({ name: 'fixture-client', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+    try {
+      await client.callTool({ name: 'cursor_vm_status', arguments: {} });
+      const before = f.commands.length;
+      const put = await client.callTool({ name: 'cursor_vm_put_file', arguments: { localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: true } });
+      if (deleteEnabled) {
+        expect(put.structuredContent).toMatchObject({ status: 'transferred' });
+        expect(readFileSync(f.remote('data.bin')).equals(next)).toBe(true);
+      } else {
+        expect(put.structuredContent).toMatchObject({ status: 'refused', reason: 'overwrite_requires_delete_enabled', overwrite: true });
+        expect(f.commands.length).toBe(before);
+        expect(readFileSync(f.remote('data.bin')).equals(old)).toBe(true);
+      }
+    } finally { await client.close(); await server.close(); f.service.close(); }
+  }
+});
+
+test('file tools are local or remote writes: not destructive, and read:* does not grant them', async () => {
+  const f = vm(), input = localFile('data.bin', randomBytes(8));
+  const policy = (tools: string[]) => PolicySchema.parse({ vm: { agentId: 'bc-test', files: { enabled: true, inputRoot: input } },
+    terminal: { executeEnabled: true }, defaultProfile: 'terminal', profiles: { terminal: { tools } } });
+  const readOnly = registerTerminalTools(new McpServer({ name: 'fixture', version: '1' }), policy(['read:*']), '', f.service);
+  expect(readOnly).toContain('cursor_vm_status');
+  expect(readOnly.filter(name => name.endsWith('_file'))).toEqual([]);
+  const server = new McpServer({ name: 'fixture', version: '1' });
+  registerTerminalTools(server, policy(['cursor_vm_put_file', 'cursor_vm_get_file']), '', f.service);
+  const client = new Client({ name: 'fixture-client', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+  try {
+    const tools = (await client.listTools()).tools;
+    expect(tools.map(tool => tool.name).sort()).toEqual(['cursor_vm_get_file', 'cursor_vm_put_file']);
+    for (const tool of tools) expect(tool.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
   } finally { await client.close(); await server.close(); f.service.close(); }
 });
 
@@ -292,18 +336,18 @@ test('transfer output stays private: status, read and cancel never expose an in-
   const gate = new Promise<void>(resolve => { release = resolve; });
   f.hooks.holdExit = command => command.includes('XFER data 0') ? gate : undefined;
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, exportRoot, terminal: { agentId: 'bc-test', executeEnabled: true },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, exportRoot, vm: { agentId: 'bc-test', files: { enabled: true } }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    const first = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent as { sessionId: string };
-    const pending = client.callTool({ name: 'cursor_terminal_get_file', arguments: { remotePath: f.remote('out.bin') } });
+    const first = (await client.callTool({ name: 'cursor_vm_status', arguments: {} })).structuredContent as { sessionId: string };
+    const pending = client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: f.remote('out.bin') } });
     const internals = (f.service as unknown as { internals: Map<string, { output: { length: number } }> }).internals;
     // Chunk 0's data line has been delivered; only its exit event is withheld.
     await vi.waitFor(() => expect([...internals.values()].some(op => op.output.length > 0)).toBe(true));
     const id = [...internals.keys()][0]!;
-    const status = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent;
+    const status = (await client.callTool({ name: 'cursor_vm_status', arguments: {} })).structuredContent;
     expect(status).toMatchObject({ activeCommandId: null, retainedResults: 0, transferActive: true });
     expect(JSON.stringify(status)).not.toContain(id);
     for (const name of ['cursor_terminal_read', 'cursor_terminal_cancel']) {
@@ -318,7 +362,7 @@ test('transfer output stays private: status, read and cancel never expose an in-
     expect((await pending).structuredContent).toMatchObject({ status: 'transferred' });
     expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'out.bin')).equals(bytes)).toBe(true);
     // Once finished, the record is reclaimed rather than released: no ID replays, nothing counts toward released results.
-    const after = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent;
+    const after = (await client.callTool({ name: 'cursor_vm_status', arguments: {} })).structuredContent;
     expect(after).toMatchObject({ activeCommandId: null, retainedResults: 0, releasedResults: 0 });
     expect(after).not.toHaveProperty('transferActive');
     expect(await f.service.handle({ operation: 'read', sessionId: first.sessionId, commandId: id })).toMatchObject({ status: 'not_retained' });
@@ -410,15 +454,15 @@ test('a long destination path never pushes the recovery fields out of a small re
   expect(remotePath.length).toBeLessThanOrEqual(1024);
   f.hooks.lose = command => command.includes('XFER mv done');
   const server = new McpServer({ name: 'fixture', version: '1' });
-  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, maxResponseBytes: 1024, terminal: { agentId: 'bc-test', executeEnabled: true, inputRoot: input },
+  registerTerminalTools(server, PolicySchema.parse({ deleteEnabled: true, maxResponseBytes: 1024, vm: { agentId: 'bc-test', files: { enabled: true, inputRoot: input } }, terminal: { executeEnabled: true },
     defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
   const client = new Client({ name: 'fixture-client', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
   try {
-    await client.callTool({ name: 'cursor_terminal_status', arguments: {} });
+    await client.callTool({ name: 'cursor_vm_status', arguments: {} });
     // Status lists PTYs too, so the machine is replaced only once the lost rename's own cleanup lists them.
     f.hooks.afterInventory = () => f.switchMachineNow();
-    const put = await client.callTool({ name: 'cursor_terminal_put_file', arguments: { localPath: 'data.bin', remotePath } });
+    const put = await client.callTool({ name: 'cursor_vm_put_file', arguments: { localPath: 'data.bin', remotePath } });
     const text = (put.content as Array<{ text: string }>)[0]!.text;
     for (const shown of [put.structuredContent as Record<string, unknown>, JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as Record<string, unknown>]) {
       expect(shown).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });

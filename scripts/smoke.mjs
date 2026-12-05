@@ -54,7 +54,7 @@ const EXPECTED_TOOLS = [
   "cursor_get_artifact_url",
   "cursor_create_agent",
   "cursor_create_run",
-  "cursor_keep_awake",
+  "cursor_vm_keep_awake",
   "cursor_cancel_run",
   "cursor_archive_agent",
   "cursor_unarchive_agent",
@@ -281,7 +281,7 @@ async function writeTier(client) {
 
 /** Every tool the terminal tier's temporary policy exposes, and nothing else. */
 const TERMINAL_TOOLS = [
-  "cursor_terminal_status",
+  "cursor_vm_status",
   "cursor_terminal_execute",
   "cursor_terminal_read",
   "cursor_terminal_cancel",
@@ -317,7 +317,8 @@ function optionValue(name) {
  */
 function terminalPolicy(agentId) {
   return {
-    terminal: { agentId, executeEnabled: true },
+    vm: { agentId },
+    terminal: { executeEnabled: true },
     deleteEnabled: true,
     defaultProfile: "terminal-smoke",
     profiles: { "terminal-smoke": { tools: TERMINAL_TOOLS } },
@@ -436,7 +437,7 @@ async function terminalMain() {
     });
 
     await step("status reports ready", async () => {
-      const r = await call(client, "cursor_terminal_status", { agentId }, TERMINAL_CALL_MS);
+      const r = await call(client, "cursor_vm_status", { agentId }, TERMINAL_CALL_MS);
       assert(
         r.status === "ready",
         `status was ${describe(r)}; a suspended VM needs a wake or an agent run, which this tier never sends`,

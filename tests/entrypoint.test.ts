@@ -74,7 +74,7 @@ describe("entry-point detection", () => {
       deleteEnabled: true,
       defaultProfile: "p",
       profiles: { p: { tools: ["*"], repos: ["*"], environments: ["example"] } },
-      terminal: { agentId: "bc-metadata-test", executeEnabled: true },
+      vm: { agentId: "bc-metadata-test" }, terminal: { executeEnabled: true },
       exportRoot: dir,
     }));
     const client = new Client({ name: "presentation-test", version: "1" });

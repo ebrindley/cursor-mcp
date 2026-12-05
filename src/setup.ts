@@ -9,7 +9,7 @@ import { dirname } from "node:path";
 import { CursorClient } from "./client.js";
 import { AgentScope } from "./agent-scope.js";
 import { registerTools } from "./server.js";
-import { activeProfile, loadPolicy, policyPath, readApiKey, PolicySchema } from "./config.js";
+import { activeProfile, loadPolicy, normalizeLegacyPolicy, policyPath, readApiKey, PolicySchema } from "./config.js";
 import { CursorApiError } from "./errors.js";
 import { canonicalRepo, environmentBindingProblems } from "./policy.js";
 import { MeSchema, RepositoriesSchema } from "./schemas.js";
@@ -31,7 +31,7 @@ export interface SetupOptions {
   preview?: boolean;
   yes?: boolean;
 }
-const terminalTools = ["status", "wake", "execute", "read", "cancel", "reset", "session_list", "session_create", "session_input", "session_resize", "session_read", "session_attach", "session_close"].map(n => `cursor_terminal_${n}`);
+const terminalTools = ["status", "wake", "execute", "read", "cancel", "reset", "session_list", "session_create", "session_input", "session_resize", "session_read", "session_attach", "session_close"].map(n => `cursor_${["status", "wake"].includes(n) ? "vm" : "terminal"}_${n}`);
 const deletionTools = ["cursor_delete_agent", "cursor_delete_environment"];
 const setupCatalog = z.object({ items: z.array(z.object({
   id: z.string(), parameters: z.array(z.object({ id: z.string(), values: z.array(z.object({ value: z.string() })) })).optional(),
@@ -65,8 +65,9 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   if (original !== undefined && !options.yes && !options.preview) {
     throw Object.assign(new Error("Existing policy requires --preview or --yes."), { code: "EEXIST" });
   }
-  // Keep the raw JSON: schema parsing injects defaults and removes legacy keys.
-  const raw = JSON.parse(original ?? await setupIo(() => readFile(new URL("../policy.quickstart.json", import.meta.url), "utf8")));
+  // Keep the raw JSON: schema parsing injects defaults and removes legacy keys. A 0.20 policy is
+  // translated to the current shape here, so the rewrite below writes the vm form.
+  const raw = normalizeLegacyPolicy(JSON.parse(original ?? await setupIo(() => readFile(new URL("../policy.quickstart.json", import.meta.url), "utf8")))) as any;
   const parsed = PolicySchema.parse(raw);
   const name = raw.defaultProfile;
   if (!name || !activeProfile(parsed)) throw new Error("A valid default profile is required.");
@@ -99,8 +100,9 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   if (options.terminal || account) {
     if (Object.values(parsed.profiles).some(p => p.tools.includes("*"))) throw new Error("Replace wildcard tool grants in every profile before enabling terminal execution.");
     if (deletionTools.some(n => profile.tools.includes(n))) throw new Error("Remove deletion tools from the default profile before enabling terminal execution.");
-    if (raw.terminal && raw.terminal.targets !== "profile") throw new Error("Existing pinned terminal configuration conflicts; edit it separately.");
-    raw.terminal = { ...raw.terminal, targets: "profile", executeEnabled: true, maxTargets: raw.terminal?.maxTargets ?? 16 };
+    if (raw.vm && raw.vm.targets !== "profile") throw new Error("Existing pinned VM configuration conflicts; edit it separately.");
+    raw.vm = { ...raw.vm, targets: "profile", maxTargets: raw.vm?.maxTargets ?? 16 };
+    raw.terminal = { ...raw.terminal, executeEnabled: true };
     raw.deleteEnabled = true;
     profile.tools = [...new Set([...profile.tools, ...terminalTools])];
   }
@@ -116,7 +118,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   }
   const validated = PolicySchema.parse(raw);
   if (Object.values(validated.profiles).some(p => environmentBindingProblems(p).length > 0)) throw new Error("Existing environment bindings conflict; edit them separately.");
-  const changes = JSON.stringify({ repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
+  const changes = JSON.stringify({ repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
   const advisory = Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))
     ? "\nOther profiles contain explicit deletion grants; changing the default profile can activate them." : "";
   if (options.preview) return `Preview; nothing written:\n${changes}${advisory}\nUse the same options with --yes to apply.`;
@@ -170,10 +172,10 @@ async function doctorWithin(
     add("environments", "info", profile.environmentAccess === "account" ? "Account-wide environment access; no per-name grants required." : profile.environments?.length
       ? "Environment grants configured; repository restrictions still apply."
       : "No environment grants. Agents reporting a named environment are refused; use setup --account --yes, or setup --repo OWNER/REPO --environment NAME --yes.");
-    add("terminal", "info", !loaded.terminal ? "Not configured. Use setup --account --yes, or setup --repo OWNER/REPO --terminal --yes."
-      : !loaded.terminal.executeEnabled || !loaded.deleteEnabled || !["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input"].every(allowed)
+    add("terminal", "info", !loaded.vm ? "Not configured. Use setup --account --yes, or setup --repo OWNER/REPO --terminal --yes."
+      : !loaded.terminal?.executeEnabled || !loaded.deleteEnabled || !["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input"].every(allowed)
         ? "Configured with restricted execution permissions; live access not checked."
-        : `Execution configured (${loaded.terminal.targets} targets); live access not checked.`);
+        : `Execution configured (${loaded.vm.targets} targets); live access not checked.`);
     add("cursor-cli", "info", loaded.cursorCli ? "Optional CLI configured; readiness not checked." : "Optional CLI not configured; not required for terminal access.");
     if (loaded.deleteEnabled && Object.values(loaded.profiles).some(p => p.tools.includes("*"))) {
       add("permissions", "info", "Warning: wildcard grants combined with deleteEnabled permit destructive tools. Use explicit tool lists.");
