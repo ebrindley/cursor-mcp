@@ -892,6 +892,36 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.21.0
+
+The VM lifecycle and file tools are renamed to `cursor_vm_*`. The server registers no
+aliases, so clients and prompts must call the new names. `cursor_terminal_execute`,
+`read`, `cancel`, `reset` and `session_*` keep their names. Status output keeps its
+`sessionId` and `retainedResults` fields.
+
+| Before | Now |
+| --- | --- |
+| `cursor_terminal_status` | `cursor_vm_status` |
+| `cursor_terminal_wake` | `cursor_vm_wake` |
+| `cursor_keep_awake` | `cursor_vm_keep_awake` |
+| `cursor_terminal_put_file` | `cursor_vm_put_file` |
+| `cursor_terminal_get_file` | `cursor_vm_get_file` |
+
+The policy gains a top-level `vm` block holding `agentId`, `targets`, `maxTargets` and
+`files: { enabled, inputRoot }`; `terminal` keeps only `executeEnabled`. File transfer
+registers when `vm.files.enabled` and `terminal.executeEnabled` are both true and no
+longer needs `deleteEnabled`. `cursor_vm_put_file` with `overwrite: true` is refused
+unless `deleteEnabled` is true, and `cursor_vm_get_file` is a local write that `read:*`
+does not grant.
+
+Migration: a 0.20 policy still loads through 0.21.x. `terminal.agentId`, `targets`,
+`maxTargets` and `inputRoot` are read as the `vm` equivalents, and the old tool names in
+profile `tools` lists are mapped to the new ones, each with a logged warning; the file
+is never rewritten. A legacy-form policy keeps the 0.20 tool surface, with file
+transfer enabled only when both `terminal.executeEnabled` and `deleteEnabled` are true.
+A setting present in both forms is rejected. Update the plugin first so its prompts use
+the new names, then update the server and, when convenient, the policy file.
+
 ### Changes in 0.20.0
 
 New tools `cursor_terminal_put_file` and `cursor_terminal_get_file` copy one file of up
