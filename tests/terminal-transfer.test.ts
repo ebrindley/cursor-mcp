@@ -9,6 +9,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { PolicySchema } from '../src/config.js';
 import { MAX_COMMAND_BYTES, TerminalService } from '../src/terminal.js';
+import { machineFingerprint } from '../src/terminal-output.js';
 import { TerminalFailure, type TerminalConnector, type TerminalPeer } from '../src/terminal-gateway.js';
 import { DOWNLOAD_CHUNK_BYTES, getFile, MAX_TRANSFER_BYTES, putFile, UPLOAD_CHUNK_BYTES, writeLocalFile, type TransferEnv } from '../src/terminal-transfer.js';
 import { registerTerminalTools } from '../src/tools/terminal.js';
@@ -36,7 +37,9 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
   chmodSync(join(bin, 'mv'), 0o755);
   const commands: string[] = [];
   const hooks: { beforeRun?: (command: string) => void; lose?: (command: string) => boolean; hang?: (command: string) => boolean;
-    holdExit?: (command: string) => Promise<void> | undefined } = {};
+    holdExit?: (command: string) => Promise<void> | undefined; afterInventory?: () => void } = {};
+  // PTYs whose output was lost for good: the pod no longer has their history, so a reattach finds nothing.
+  const reaped = new Set<string>();
   let machine = 'machine-1';
   let connects = 0, switchAfter = Infinity, ptys = 0;
   const peer = (): TerminalPeer => {
@@ -46,14 +49,16 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
     const deliver = (event: Record<string, unknown>) => emit ? emit(event) : buffered.push(event);
     return {
       async unary(method, input, submitted) {
-        if (method !== 'SpawnPty') return method === 'ListPtys' ? { ptys: [] } : {};
+        if (method !== 'SpawnPty') { if (method === 'ListPtys') queueMicrotask(() => hooks.afterInventory?.()); return method === 'ListPtys' ? { ptys: [] } : {}; }
         submitted?.();
         const command = (input.process as { args: string[] }).args[3]!;
         commands.push(command);
         hooks.beforeRun?.(command);
         const drop = hooks.lose?.(command) ?? false;
+        const ptyId = `pty-${++ptys}`;
+        if (drop) reaped.add(ptyId);
         // A command that never starts and never ends, until the caller gives up on it.
-        if (hooks.hang?.(command)) return { ptyId: `pty-${++ptys}` };
+        if (hooks.hang?.(command)) return { ptyId };
         execFile('/bin/bash', ['--noprofile', '--norc', '-c', command], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}:/sbin:/usr/sbin:/usr/bin:/bin` }, maxBuffer: 1 << 24 },
           async (error, stdout) => {
             // A lost result: the command's effects are applied but no output or exit is ever seen.
@@ -63,9 +68,10 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
             const code = typeof error?.code === 'number' ? error.code : 0;
             deliver({ ptyExited: code ? { exitCode: code } : {} });
           });
-        return { ptyId: `pty-${++ptys}` };
+        return { ptyId };
       },
-      stream(_method, _input, event, signal) {
+      stream(_method, input, event, signal) {
+        if (typeof input.ptyId === 'string' && reaped.has(input.ptyId) && !lost) return Promise.reject(new TerminalFailure('terminal_stream_error'));
         emit = event;
         for (const queued of buffered.splice(0)) event(queued);
         return new Promise<void>((resolve, reject) => {
@@ -104,7 +110,8 @@ test('uploads in positioned chunks, verifies on the VM, and keeps payload, local
   const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
   expect(result).toMatchObject({ status: 'transferred', operation: 'put_file', bytes: bytes.length, sha256: sha(bytes), chunksTotal: 3,
     chunksConfirmed: 3, chunksResent: 0, destinationVerified: true, stepsCompleted: ['preflight', 'chunks', 'verify', 'rename'] });
-  expect(result.machine).toMatch(/^[0-9a-f]{16}$/);
+  // The same opaque label status and execute results use for the machine, never the raw identity.
+  expect(result.machine).toBe(machineFingerprint('machine-1'));
   expect(typeof result.durationMs).toBe('number');
   expect(readFileSync(f.remote('data.bin')).equals(bytes)).toBe(true);
   expect(readdirSync(join(f.root, 'dst'))).toEqual(['data.bin']);
@@ -284,9 +291,9 @@ test('transfer output stays private: status, read and cancel never expose an in-
   try {
     const first = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent as { sessionId: string };
     const pending = client.callTool({ name: 'cursor_terminal_get_file', arguments: { remotePath: f.remote('out.bin') } });
-    const internals = (f.service as unknown as { internals: Map<string, { bytes: Buffer }> }).internals;
+    const internals = (f.service as unknown as { internals: Map<string, { output: { length: number } }> }).internals;
     // Chunk 0's data line has been delivered; only its exit event is withheld.
-    await vi.waitFor(() => expect([...internals.values()].some(op => op.bytes.length > 0)).toBe(true));
+    await vi.waitFor(() => expect([...internals.values()].some(op => op.output.length > 0)).toBe(true));
     const id = [...internals.keys()][0]!;
     const status = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent;
     expect(status).toMatchObject({ activeCommandId: null, retainedResults: 0, transferActive: true });
@@ -302,6 +309,13 @@ test('transfer output stays private: status, read and cancel never expose an in-
     release();
     expect((await pending).structuredContent).toMatchObject({ status: 'transferred' });
     expect(readFileSync(join(exportRoot, 'bc-test', 'files', 'out.bin')).equals(bytes)).toBe(true);
+    // Once finished, the record is reclaimed rather than released: no ID replays, nothing counts toward released results.
+    const after = (await client.callTool({ name: 'cursor_terminal_status', arguments: {} })).structuredContent;
+    expect(after).toMatchObject({ activeCommandId: null, retainedResults: 0, releasedResults: 0 });
+    expect(after).not.toHaveProperty('transferActive');
+    expect(await f.service.handle({ operation: 'read', sessionId: first.sessionId, commandId: id })).toMatchObject({ status: 'not_retained' });
+    expect(await f.service.handle({ operation: 'cancel', sessionId: first.sessionId, commandId: id, forget: true })).toMatchObject({ status: 'not_retained' });
+    expect(await f.service.handle({ operation: 'reset', sessionId: first.sessionId })).toMatchObject({ status: 'reset', carriedResults: 0 });
   } finally { release(); await client.close(); await server.close(); f.service.close(); }
 });
 
@@ -351,8 +365,8 @@ test('a machine replaced during a chunk is reported as a machine change, not an 
 test('a machine replaced after an unacknowledged rename keeps the fact that the rename may have run', { timeout: 60000 }, async () => {
   const f = vm(), input = localFile('data.bin', randomBytes(300));
   f.hooks.lose = command => command.includes('XFER mv done');
-  // Connects: preflight, chunk, verify, rename, cleanup of the lost rename; the destination check is the next.
-  f.switchMachineAfter(5);
+  // Once the lost rename's cleanup has listed the PTYs, the machine is replaced before the destination check connects.
+  f.hooks.afterInventory = () => f.switchMachineNow();
   const result = await putFile(f.env(), { inputRoot: input, localPath: 'data.bin', remotePath: f.remote('data.bin'), overwrite: false });
   expect(result).toMatchObject({ status: 'unfinished', reason: 'machine_changed', renameMayHaveRun: true, destinationChecked: false });
   expect(existsSync(f.remote('data.bin'))).toBe(true);
