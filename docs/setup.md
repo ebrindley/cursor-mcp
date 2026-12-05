@@ -206,6 +206,11 @@ For a restricted profile, use `setup --repo OWNER/REPO`, optionally adding
 profile's repository scope to match. Account setup uses `repos: ["*"]` and
 `environmentAccess: "account"`, subject to Cursor account permissions.
 
+`--cleanup-profile` adds a `cleanup` profile that can delete agents and sets
+`deleteEnabled: true`, leaving the default profile unchanged. It works alone on an
+existing policy. Start a server under it with `CURSOR_MCP_PROFILE=cleanup`; see the
+[cleanup profile](reference.md#the-cleanup-profile).
+
 `--model ID` and optional `--fast false|true` select a catalog-verified model.
 This requires authentication; setup without a model selection does not.
 Pinned terminal settings, wildcard tool grants, and default-profile deletion tools

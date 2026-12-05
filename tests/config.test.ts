@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { Profile } from "../src/config.js";
 import {
   READ_ONLY_POLICY,
+  activeProfile,
   isToolAllowed,
   loadPolicy,
   readApiKey,
@@ -19,6 +20,50 @@ async function policyFile(contents: string): Promise<string> {
 }
 
 describe("loadPolicy", () => {
+  const twoProfiles =
+    '{"defaultProfile":"p","profiles":{"p":{"tools":["read:*"]},"cleanup":{"tools":["cursor_delete_agent"]}}}';
+
+  it("runs under the profile CURSOR_MCP_PROFILE names, for every caller of activeProfile", async () => {
+    const path = await policyFile(twoProfiles);
+    const selected = await loadPolicy(path, true, { CURSOR_MCP_PROFILE: "cleanup" });
+    expect(selected.defaultProfile).toBe("cleanup");
+    expect(activeProfile(selected)?.tools).toEqual(["cursor_delete_agent"]);
+  });
+
+  it("keeps defaultProfile when the variable is unset or empty", async () => {
+    const path = await policyFile(twoProfiles);
+    for (const env of [{}, { CURSOR_MCP_PROFILE: "" }]) {
+      expect((await loadPolicy(path, true, env)).defaultProfile).toBe("p");
+    }
+  });
+
+  it("matches the name exactly: whitespace is neither trimmed nor treated as unset", async () => {
+    const path = await policyFile(twoProfiles);
+    for (const value of [" cleanup", "cleanup ", "  "]) {
+      await expect(loadPolicy(path, true, { CURSOR_MCP_PROFILE: value })).rejects.toThrow(/is not defined/);
+    }
+    const both = await policyFile(
+      '{"defaultProfile":"p","profiles":{"p":{"tools":["read:*"]},"a":{"tools":["cursor_get_agent"]},"a ":{"tools":["cursor_list_agents"]}}}',
+    );
+    expect(activeProfile(await loadPolicy(both, true, { CURSOR_MCP_PROFILE: "a" }))?.tools).toEqual(["cursor_get_agent"]);
+    expect(activeProfile(await loadPolicy(both, true, { CURSOR_MCP_PROFILE: "a " }))?.tools).toEqual(["cursor_list_agents"]);
+  });
+
+  it("refuses an unknown profile name and lists the available ones", async () => {
+    const path = await policyFile(twoProfiles);
+    await expect(loadPolicy(path, true, { CURSOR_MCP_PROFILE: "clean" })).rejects.toThrow(
+      /"clean" is not defined.*available profiles: p, cleanup/,
+    );
+    await expect(loadPolicy(path, true, { CURSOR_MCP_PROFILE: "toString" })).rejects.toThrow(ConfigError);
+  });
+
+  it("refuses a requested profile when there is no policy file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cursor-mcp-test-"));
+    await expect(
+      loadPolicy(join(dir, "absent.json"), false, { CURSOR_MCP_PROFILE: "cleanup" }),
+    ).rejects.toThrow(/available profiles: \(none\)/);
+  });
+
   it("degrades to read-only when no policy file exists", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cursor-mcp-test-"));
     await expect(loadPolicy(join(dir, "absent.json"))).resolves.toEqual(

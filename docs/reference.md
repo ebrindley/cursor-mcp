@@ -94,7 +94,9 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
 - `deleteEnabled` — permanent deletion is off unless you turn it on, *including* under
   `tools: ["*"]`. It is a second gate behind the allowlist, keyed on the tool's
   `destructiveHint` annotation rather than a name list, so `cursor_delete_agent` simply does
-  not appear until you set it. Archive is reversible and is the normal path.
+  not appear until you set it. Archive is reversible and suits VMs you will reuse; delete
+  is permanent and is the normal end for a finished VM. Delete runs under a separate
+  [cleanup profile](#the-cleanup-profile) rather than the everyday one.
 - `activationEnabled` — a second gate, off by default, for one operation: the non-draft
   rebuild (`cursor_trigger_build` with `kind: "rebuild"`), whose successful Build is what new
   agents boot from. It also needs `confirmNonDraft: true` on the call, and the handler
@@ -167,6 +169,15 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   profile does not name stops startup. Under a `"*"` profile a binding without `repos`
   inherits the wildcard, a binding with `repos` is exactly that list, and `"*"` inside a
   binding's own `repos` stops startup.
+- **Profile selection is per process.** The server runs under `defaultProfile` unless
+  `CURSOR_MCP_PROFILE=<name>` is set when it starts, in which case it runs under
+  `profiles.<name>`. Unset or empty means `defaultProfile`. The name is matched
+  exactly, with no trimming, so a name the policy does not define (including a value of
+  only spaces) stops startup and lists the profile names that exist; so does naming a
+  profile when there is no policy file. There is no per-call switch: one process serves
+  one profile.
+  `deleteEnabled` and every other gate apply to the selected profile unchanged, and
+  `doctor` reports the selected profile when the variable is set in its environment.
 - Enforcement is at **registration**: a tool the active profile does not permit is never
   registered, so it never appears in `tools/list` and cannot be called. It also costs the
   client no context.
@@ -176,6 +187,37 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   tools also stops
   startup — serving an empty tool list makes a client report the server as broken, so it is
   treated as the misconfiguration it is.
+
+#### The cleanup profile
+
+The everyday profile names no deletion tool, and `setup` refuses to add one next to
+terminal execution. `setup --cleanup-profile` adds a second profile, named `cleanup`,
+for removing finished VMs:
+
+```bash
+node dist/bin.js setup --cleanup-profile --preview
+node dist/bin.js setup --cleanup-profile --yes
+```
+
+It works on its own against an existing policy. It sets `repos: ["*"]`,
+`environmentAccess: "account"` and `allowNoRepository: true`, names exactly the agent
+listing, artifact listing, bulk job and `cursor_delete_agent` tools, replaces any earlier
+`cleanup` profile, and sets `deleteEnabled: true`. No other profile and not
+`defaultProfile` changes. It is refused when `defaultProfile` is `cleanup`, and when
+`deleteEnabled` is off and turning it on would widen another profile (see below).
+Without a policy file it creates the everyday policy as well.
+
+Run a process under it with `CURSOR_MCP_PROFILE=cleanup`. It is meant for a private
+helper process, such as the plugin's `cleanup` command, that owns the preview and the
+human confirmation before it starts a delete job. Do not register it as a server on a
+model-facing client: the model could then pass `confirm: true` itself.
+
+`deleteEnabled` is one switch for every profile, so setup refuses to turn it on when that
+would widen another profile. In the current tool set, `deleteEnabled` unlocks deletion
+tools, terminal `execute`, `session_create` and `session_input`, and `overwrite` on
+`cursor_vm_put_file`. If any other profile names one of those, setup lists the profile
+and the tools and stops; review them and set `deleteEnabled` yourself, or remove the
+tools, then rerun.
 
 There is deliberately no cap on concurrent agents. One was specified and removed: the
 server keeps no durable state, Cursor cannot attribute an existing agent to a profile, and
@@ -266,6 +308,7 @@ did not echo them.
 |---|---|
 | `CURSOR_API_KEY` | Required. Create one at <https://cursor.com/dashboard/api>. |
 | `CURSOR_MCP_POLICY` | Optional path to the policy file. If set, the file must exist. |
+| `CURSOR_MCP_PROFILE` | Optional profile name to run under instead of `defaultProfile`. Unknown names stop startup. See [Guardrails](#guardrails). |
 | `CURSOR_MCP_LOG_LEVEL` | `debug`, `info` (default), `warn`, `error`. Always stderr. |
 | `CURSOR_MCP_EXPORT_ROOT` | Optional absolute directory for `cursor_export_run`. Unset, or relative, and that tool is not registered. `exportRoot` in the policy file wins. |
 
@@ -595,8 +638,10 @@ structured output. Branch metadata is agent-level state; only a `prUrl` proves t
 pushed work to the remote.
 
 **Archive is list hygiene.** Do not use it as a capacity-control operation.
-Agents can accumulate and make lists difficult to navigate. Archive the
-finished ones and pass `includeArchived: false` to hide them. Cursor's own default is
+Archive is reversible, so use it for VMs you will reuse. A finished VM you will not
+return to should be deleted, which is permanent and runs under the
+[cleanup profile](#the-cleanup-profile). Agents that stay can accumulate and make lists
+difficult to navigate: archive them and pass `includeArchived: false` to hide them. Cursor's own default is
 `true`, and this server does not override it.
 
 **Bulk archive and unarchive run as a background job.** Cursor has no bulk endpoint
@@ -902,6 +947,22 @@ semantics bumps the minor version; a behavior fix with no contract change bumps 
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
+
+### Changes in 0.22.0
+
+`CURSOR_MCP_PROFILE=<name>` selects the profile a server process runs under, and
+`setup --cleanup-profile` adds a `cleanup` profile for deleting agents. Nothing changes
+unless the variable is set or the flag is run: an existing policy and a server started
+without the variable behave as in 0.21.1, and no tool is added, renamed or removed.
+
+The policy schema is unchanged. A server started with an unknown profile name refuses to
+start, as an invalid policy does. `doctor` shows the selected profile and reports an
+unknown one with the available names. Running `setup --cleanup-profile --yes` sets
+`deleteEnabled: true`, and refuses when that would give another profile a tool the
+switch unlocks (see [the cleanup profile](#the-cleanup-profile)). To undo it, remove
+the `cleanup` profile, restoring any earlier `cleanup` profile that setup replaced, and
+restore `deleteEnabled` to its previous value; standard account setup also sets it to
+`true` for the terminal tools, so do not set it to `false` by habit.
 
 ### Changes in 0.21.0
 

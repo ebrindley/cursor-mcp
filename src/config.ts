@@ -178,11 +178,12 @@ export function isToolAllowed(
 }
 
 /**
- * The profile a call runs under.
+ * The profile this process runs under.
  *
  * `undefined` means read-only mode: either no policy file exists, or one exists
- * that names no default profile. Per-call profile selection arrives with the
- * mutating tools; until then the default is the only profile in play.
+ * that names no default profile. Selection is per process, never per call:
+ * `loadPolicy` applies `CURSOR_MCP_PROFILE` to `defaultProfile` once at startup,
+ * so every caller reads the same profile here.
  */
 export function activeProfile(policy: Policy): Profile | undefined {
   if (policy.defaultProfile === undefined) return undefined;
@@ -211,6 +212,27 @@ export function resolveExportRoot(
     return undefined;
   }
   return configured;
+}
+
+/** The operator named a profile the policy does not define. */
+export class ProfileSelectionError extends ConfigError {}
+
+/**
+ * Apply `CURSOR_MCP_PROFILE` to a validated policy. Unset or empty keeps the
+ * policy's own default; any other value is matched exactly, so a name the policy
+ * lacks (a typo, stray whitespace) is refused rather than falling back to a
+ * different set of permissions.
+ */
+function selectProfile(policy: Policy, env: NodeJS.ProcessEnv): Policy {
+  const selected = env.CURSOR_MCP_PROFILE;
+  if (selected === undefined || selected === "") return policy;
+  if (!Object.hasOwn(policy.profiles, selected)) {
+    throw new ProfileSelectionError(
+      `CURSOR_MCP_PROFILE "${selected}" is not defined in the policy; ` +
+        `available profiles: ${Object.keys(policy.profiles).join(", ") || "(none)"}`,
+    );
+  }
+  return { ...policy, defaultProfile: selected };
 }
 
 export const PolicySchema = z.strictObject({
@@ -420,6 +442,7 @@ export function policyPath(): string {
 export async function loadPolicy(
   path?: string,
   requireFile?: boolean,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<Policy> {
   const configuredPath = process.env.CURSOR_MCP_POLICY;
   const resolvedPath = path ?? policyPath();
@@ -434,6 +457,8 @@ export async function loadPolicy(
       if (mustExist) {
         throw new ConfigError(`configured policy file ${resolvedPath} does not exist`);
       }
+      // Read-only mode has no profiles, so a requested one cannot exist.
+      selectProfile(READ_ONLY_POLICY, env);
       log.warn(
         `no policy file at ${resolvedPath}; running read-only (no launches, no delete)`,
       );
@@ -492,7 +517,7 @@ export async function loadPolicy(
       );
     }
   }
-  return policy;
+  return selectProfile(policy, env);
 }
 
 /**

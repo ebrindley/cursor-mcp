@@ -2,7 +2,7 @@ import { mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { doctor, runSetupCommand, setup } from "../src/setup.js";
+import { CLEANUP_TOOLS, doctor, runSetupCommand, setup } from "../src/setup.js";
 import { resolveAutoCreatePR, resolveCreateAgentLaunch, assertAgentAccess, assertEnvironmentIdentity, resolveEnvironmentBinding } from "../src/policy.js";
 import { loadPolicy } from "../src/config.js";
 import { createWaitScope } from "../src/wait.js";
@@ -257,4 +257,131 @@ it("sets up account access without a model and explicitly migrates while preserv
   expect(resolveEnvironmentBinding(profile, "pinned").repos).toEqual(["O/R"]);
   await expect(setup("O/R", path, { yes: true })).rejects.toThrow("scope differs");
   expect((await doctor(path, true, {})).find(r => r.check === "environments")?.message).toContain("Account-wide");
+});
+
+describe("cleanup profile setup", () => {
+  const dev = { repos: ["O/R"], tools: ["cursor_list_agents", "cursor_create_agent"] };
+  async function existing(extra: Record<string, unknown> = {}) {
+    const path = await destination();
+    await writeFile(path, JSON.stringify({ defaultProfile: "dev", profiles: { dev }, ...extra }));
+    return path;
+  }
+
+  it("adds the cleanup profile alone to an existing policy and leaves the default profile untouched", async () => {
+    const path = await existing();
+    await expect(setup(undefined, path, { cleanupProfile: true })).rejects.toMatchObject({ code: "EEXIST" });
+    const preview = await setup(undefined, path, { cleanupProfile: true, preview: true });
+    expect(preview).toContain("cursor_delete_agent");
+    expect(preview).toContain("CURSOR_MCP_PROFILE=cleanup");
+    expect(JSON.parse(await readFile(path, "utf8")).profiles.cleanup).toBeUndefined();
+    await setup(undefined, path, { cleanupProfile: true, yes: true });
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    expect(raw.deleteEnabled).toBe(true);
+    expect(raw.defaultProfile).toBe("dev");
+    expect(raw.profiles.dev).toEqual(dev);
+    expect(raw.vm).toBeUndefined();
+    expect(raw.profiles.cleanup).toEqual({
+      repos: ["*"], environmentAccess: "account", allowNoRepository: true, tools: CLEANUP_TOOLS,
+    });
+    const policy = await loadPolicy(path, true, { CURSOR_MCP_PROFILE: "cleanup" });
+    expect(policy.defaultProfile).toBe("cleanup");
+  });
+
+  it("replaces an existing cleanup profile and keeps other profiles", async () => {
+    const path = await existing({ profiles: { dev, cleanup: { tools: ["*"] }, other: { tools: ["read:*"] } } });
+    await setup(undefined, path, { cleanupProfile: true, yes: true });
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+    expect(raw.profiles.other).toEqual({ tools: ["read:*"] });
+  });
+
+  it("refuses when cleanup is the default profile", async () => {
+    const asDefault = await existing({ defaultProfile: "cleanup", profiles: { cleanup: dev } });
+    await expect(setup(undefined, asDefault, { cleanupProfile: true, yes: true })).rejects.toThrow("named cleanup");
+  });
+
+  it("refuses to turn deleteEnabled on when that widens another profile, naming the profile and tools", async () => {
+    const vm = { agentId: "bc-test", targets: "pinned" };
+    const terminalDev = { ...dev, tools: [...dev.tools, "cursor_terminal_execute", "cursor_terminal_session_create", "cursor_vm_put_file"] };
+    const path = await existing({ deleteEnabled: false, vm: { ...vm, files: { enabled: true, inputRoot: "/tmp/inputs" } }, terminal: { executeEnabled: true }, profiles: { dev: terminalDev } });
+    const before = await readFile(path, "utf8");
+    for (const options of [{ yes: true }, { preview: true }]) {
+      const refusal = setup(undefined, path, { cleanupProfile: true, ...options });
+      await expect(refusal).rejects.toThrow(/profile "dev" would gain .*cursor_terminal_execute.*cursor_terminal_session_create.*cursor_vm_put_file overwrite/);
+      await expect(refusal).rejects.toThrow(/Set deleteEnabled deliberately/);
+    }
+    expect(await readFile(path, "utf8")).toBe(before);
+    const errors: string[] = [];
+    expect(await runSetupCommand(["setup", "--cleanup-profile", "--yes", "--policy", path], () => {}, (s) => errors.push(s))).toBe(1);
+    expect(errors.join("\n")).toContain('profile "dev" would gain');
+    // The operator turning the gate on first makes the same command proceed.
+    await writeFile(path, JSON.stringify({ ...JSON.parse(before), deleteEnabled: true }));
+    await setup(undefined, path, { cleanupProfile: true, yes: true });
+    expect(JSON.parse(await readFile(path, "utf8")).profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+    // A wildcard or an explicit deletion grant in another profile is refused the same way.
+    for (const other of [{ tools: ["*"] }, { tools: ["cursor_delete_agent"] }]) {
+      const gated = await existing({ profiles: { dev, other } });
+      await expect(setup(undefined, gated, { cleanupProfile: true, yes: true })).rejects.toThrow(/profile "other" would gain/);
+    }
+    const defaultDeletion = await existing({ profiles: { dev: { ...dev, tools: [...dev.tools, "cursor_delete_agent"] } } });
+    await expect(setup(undefined, defaultDeletion, { cleanupProfile: true, yes: true })).rejects.toThrow(/profile "dev" would gain cursor_delete_agent/);
+  });
+
+  it("does not report an overwrite gain when uploads cannot run without an input root", async () => {
+    const terminalDev = { ...dev, tools: [...dev.tools, "cursor_vm_put_file"] };
+    const path = await existing({ deleteEnabled: false, vm: { agentId: "bc-test", targets: "pinned", files: { enabled: true } }, terminal: { executeEnabled: true }, profiles: { dev: terminalDev } });
+    await setup(undefined, path, { cleanupProfile: true, yes: true });
+    expect(JSON.parse(await readFile(path, "utf8")).profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+  });
+
+  it("judges the gate as it was before --account or --terminal turned it on", async () => {
+    const dormant = await existing({ deleteEnabled: false, profiles: { dev, other: { tools: ["read:*", "cursor_delete_agent"] } } });
+    const before = await readFile(dormant, "utf8");
+    for (const flags of [{ account: true }, { terminal: true }]) {
+      const refusal = setup(flags.terminal ? "O/R" : undefined, dormant, { ...flags, cleanupProfile: true, yes: true });
+      await expect(refusal).rejects.toThrow(/profile "other" would gain cursor_delete_agent/);
+    }
+    expect(await readFile(dormant, "utf8")).toBe(before);
+    // The default profile's own requested terminal tools are not a refusal.
+    const clean = await existing({ profiles: { dev, other: { tools: ["read:*"] } } });
+    await setup(undefined, clean, { account: true, cleanupProfile: true, yes: true });
+    const raw = JSON.parse(await readFile(clean, "utf8"));
+    expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+    expect(raw.profiles.dev.tools).toContain("cursor_terminal_execute");
+  });
+
+  it("tells operators the cleanup profile is for a helper process and needs no client restart", async () => {
+    const path = await existing();
+    const preview = await setup(undefined, path, { cleanupProfile: true, preview: true });
+    expect(preview).toContain("private helper process");
+    expect(preview).toContain("model-facing MCP client");
+    const done = await setup(undefined, path, { cleanupProfile: true, yes: true });
+    expect(done).toContain("private helper process");
+    expect(done).toContain("No MCP client restart is needed");
+    expect(done).not.toContain("restart your MCP clients");
+  });
+
+  it("still refuses deletion tools in the default profile when enabling terminal execution", async () => {
+    const path = await existing({ profiles: { dev: { ...dev, tools: [...dev.tools, "cursor_delete_agent"] } } });
+    await expect(setup(undefined, path, { account: true, terminal: true, yes: true })).rejects.toThrow("deletion tools");
+  });
+
+  it("creates a new policy with the cleanup profile and parses the flag", async () => {
+    const path = await destination();
+    const out: string[] = [];
+    expect(await runSetupCommand(["setup", "--cleanup-profile", "--policy", path], (s) => out.push(s), () => {})).toBe(0);
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+    expect(raw.profiles[raw.defaultProfile].tools).not.toContain("cursor_delete_agent");
+  });
+
+  it("doctor reports the selected profile and refuses an unknown one with the available names", async () => {
+    const path = await existing({ profiles: { dev, cleanup: { tools: ["cursor_list_agents"] } } });
+    const rows = await doctor(path, true, { CURSOR_MCP_PROFILE: "cleanup" });
+    expect(rows.find(r => r.check === "profile")?.message).toContain('"cleanup"');
+    expect(rows.some(r => r.status === "error")).toBe(false);
+    expect((await doctor(path, true, {})).some(r => r.check === "profile")).toBe(false);
+    const bad = await doctor(path, true, { CURSOR_MCP_PROFILE: "nope" });
+    expect(bad.find(r => r.status === "error")?.message).toContain("available profiles: dev, cleanup");
+  });
 });

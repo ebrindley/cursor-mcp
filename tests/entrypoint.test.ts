@@ -122,4 +122,40 @@ describe("entry-point detection", () => {
       await client.close();
     }
   }, 30_000);
+
+  it("registers only the tools of the profile CURSOR_MCP_PROFILE selects", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cursor-mcp-profile-"));
+    const policy = join(dir, "policy.json");
+    await writeFile(policy, JSON.stringify({
+      deleteEnabled: true,
+      defaultProfile: "dev",
+      profiles: {
+        dev: { tools: ["cursor_list_agents", "cursor_create_agent"], repos: ["*"] },
+        cleanup: { tools: ["cursor_list_agents", "cursor_delete_agent"], repos: ["*"] },
+      },
+    }));
+    const listed = async (profile?: string) => {
+      const client = new Client({ name: "profile-test", version: "1" });
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: ["node_modules/tsx/dist/cli.mjs", "src/server.ts"],
+        env: {
+          ...process.env,
+          CURSOR_API_KEY: "dummy-not-real",
+          CURSOR_MCP_POLICY: policy,
+          CURSOR_MCP_LOG_LEVEL: "error",
+          CURSOR_MCP_PROFILE: profile ?? "",
+        },
+        stderr: "pipe",
+      });
+      try {
+        await client.connect(transport);
+        return (await client.listTools()).tools.map(tool => tool.name).sort();
+      } finally {
+        await client.close();
+      }
+    };
+    expect(await listed()).toEqual(["cursor_create_agent", "cursor_list_agents"]);
+    expect(await listed("cleanup")).toEqual(["cursor_delete_agent", "cursor_list_agents"]);
+  }, 60_000);
 });

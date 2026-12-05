@@ -9,15 +9,18 @@ import { dirname } from "node:path";
 import { CursorClient } from "./client.js";
 import { AgentScope } from "./agent-scope.js";
 import { registerTools } from "./server.js";
-import { activeProfile, loadPolicy, normalizeLegacyPolicy, policyPath, readApiKey, PolicySchema } from "./config.js";
+import { activeProfile, loadPolicy, type Policy, normalizeLegacyPolicy, policyPath, readApiKey, PolicySchema, ProfileSelectionError } from "./config.js";
 import { CursorApiError } from "./errors.js";
 import { canonicalRepo, environmentBindingProblems } from "./policy.js";
 import { MeSchema, RepositoriesSchema } from "./schemas.js";
 
-export const HELP = `Usage: cursor-mcp [--version | --help | setup [--repo OWNER/REPO | --account] [--terminal] [--environment NAME] [--model ID --fast false|true] [--preview | --yes] [--policy PATH] | doctor [--policy PATH] [--offline]]
+export const HELP = `Usage: cursor-mcp [--version | --help | setup [--repo OWNER/REPO | --account] [--terminal] [--cleanup-profile] [--environment NAME] [--model ID --fast false|true] [--preview | --yes] [--policy PATH] | doctor [--policy PATH] [--offline]]
 No arguments starts the stdio MCP server.
 setup defaults to account-wide agent management and terminal access, without a model pin.
 --repo selects restricted setup. --account explicitly migrates an existing policy.
+--cleanup-profile adds a "cleanup" profile that can delete agents and turns on deleteEnabled;
+it can run alone on an existing policy and leaves the default profile unchanged.
+CURSOR_MCP_PROFILE=NAME starts a server process under another profile. Use cleanup only from a private helper process, never as a model-facing client entry.
 Existing policies require --yes; use --preview to review changes first.
 Model selections require CURSOR_API_KEY and catalog verification. Keys are never stored.
 doctor --offline checks configuration, not live access or client connections.`;
@@ -25,6 +28,7 @@ doctor --offline checks configuration, not live access or client connections.`;
 export interface SetupOptions {
   terminal?: boolean;
   account?: boolean;
+  cleanupProfile?: boolean;
   environment?: string;
   model?: string;
   fast?: string;
@@ -33,9 +37,41 @@ export interface SetupOptions {
 }
 const terminalTools = ["status", "wake", "execute", "read", "cancel", "reset", "session_list", "session_create", "session_input", "session_resize", "session_read", "session_attach", "session_close"].map(n => `cursor_${["status", "wake"].includes(n) ? "vm" : "terminal"}_${n}`);
 const deletionTools = ["cursor_delete_agent", "cursor_delete_environment"];
+export const CLEANUP_TOOLS = ["cursor_list_agents", "cursor_get_agent", "cursor_list_artifacts", "cursor_plan_agent_cleanup", "cursor_start_bulk_job", "cursor_get_bulk_job", "cursor_cancel_bulk_job", "cursor_delete_agent"];
 const setupCatalog = z.object({ items: z.array(z.object({
   id: z.string(), parameters: z.array(z.object({ id: z.string(), values: z.array(z.object({ value: z.string() })) })).optional(),
 })) });
+
+/** A refusal whose message names only profiles and tools, so the CLI may print it. */
+class SetupRefusal extends Error {}
+
+/**
+ * What each other profile would gain if `deleteEnabled` were switched on.
+ *
+ * Read off the real registration gates rather than a list: registering every
+ * tool with the gate off and on shows the tools it unlocks (destructive
+ * annotations, including terminal execution), and an upload tool that is already
+ * registered gains `overwrite`, which `deleteEnabled` also guards.
+ */
+async function deleteGateGains(policy: Policy, skip: readonly string[]): Promise<string[]> {
+  const client = new CursorClient({ apiKey: "setup-offline", fetchImpl: async () => { throw new Error("Offline registration must not use HTTP"); } });
+  const registered = async (deleteEnabled: boolean, profileName: string) => {
+    const probe = new McpServer({ name: "cursor-mcp-setup", version: "offline" });
+    try {
+      return registerTools(probe, client, { ...policy, deleteEnabled, defaultProfile: profileName }, new AgentScope(client, policy.profiles[profileName]), "setup-offline");
+    } finally { await probe.close(); }
+  };
+  const gains: string[] = [];
+  for (const profileName of Object.keys(policy.profiles)) {
+    if (skip.includes(profileName)) continue;
+    const before = await registered(false, profileName);
+    const gained = (await registered(true, profileName)).filter(n => !before.includes(n));
+    // Overwrite is refused only for an upload that could otherwise run, and uploads need an input root.
+    if (before.includes("cursor_vm_put_file") && policy.vm?.files.inputRoot !== undefined) gained.push("cursor_vm_put_file overwrite");
+    if (gained.length > 0) gains.push(`profile "${profileName}" would gain ${gained.join(", ")}`);
+  }
+  return gains;
+}
 
 async function setupIo<T>(start: () => Promise<T>): Promise<T> { return within(currentRequestScope()!, start); }
 async function setupOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -69,11 +105,17 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   // translated to the current shape here, so the rewrite below writes the vm form.
   const raw = normalizeLegacyPolicy(JSON.parse(original ?? await setupIo(() => readFile(new URL("../policy.quickstart.json", import.meta.url), "utf8")))) as any;
   const parsed = PolicySchema.parse(raw);
+  // The gate as it stood before this run: --account and --terminal turn it on themselves.
+  const deleteWasEnabled = raw.deleteEnabled === true;
   const name = raw.defaultProfile;
   if (!name || !activeProfile(parsed)) throw new Error("A valid default profile is required.");
+  if (options.cleanupProfile && name === "cleanup") throw new Error("The default profile is named cleanup; deletion tools must not be in the default profile.");
   const profile = raw.profiles[name];
   const account = options.account || (original === undefined && !target);
-  if (original !== undefined && !target && !options.account) throw new Error("Use --account explicitly to migrate an existing policy.");
+  // --cleanup-profile alone edits only the cleanup profile, so it needs no migration choice.
+  const cleanupOnly = options.cleanupProfile && original !== undefined && !target && !options.account && !options.terminal
+    && options.environment === undefined && options.model === undefined && options.fast === undefined;
+  if (original !== undefined && !target && !options.account && !cleanupOnly) throw new Error("Use --account explicitly to migrate an existing policy.");
   if (original !== undefined && target && ((profile.repos ?? []).length !== 1 || profile.repos[0] === "*" || canonicalRepo(profile.repos[0]).key !== target.key)) {
     throw new Error("Existing repository scope differs; edit the scope separately before setup.");
   }
@@ -90,7 +132,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   else if (original === undefined && target) profile.repos = [target.url];
   const quickstart = JSON.parse(await setupIo(() => readFile(new URL("../policy.quickstart.json", import.meta.url), "utf8")));
   const management: string[] = quickstart.profiles[quickstart.defaultProfile].tools;
-  profile.tools = [...new Set([...profile.tools, ...management])];
+  if (!cleanupOnly) profile.tools = [...new Set([...profile.tools, ...management])];
   if (options.environment !== undefined) {
     const environment = options.environment.trim();
     if (!environment) throw new Error("Environment name must not be empty.");
@@ -116,11 +158,25 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
     }
     profile.model = { id: entry.id, ...(options.fast !== undefined ? { params: [{ id: "fast", value: options.fast }] } : {}) };
   }
+  if (options.cleanupProfile) {
+    // deleteEnabled applies to every profile, so it must not widen one that is not cleanup.
+    if (!deleteWasEnabled) {
+      // Judged on the proposed policy. The default profile is exempt when this run enabled terminal
+      // execution for it, since that is the requested change and its own checks ran above.
+      const gains = await deleteGateGains(PolicySchema.parse(raw), ["cleanup", ...(options.terminal || account ? [name] : [])]);
+      if (gains.length > 0) throw new SetupRefusal(`This setup turns on deleteEnabled, which applies to every profile: ${gains.join("; ")}. Set deleteEnabled deliberately after reviewing those profiles, or remove those tools from them, then retry.`);
+    }
+    raw.profiles.cleanup = { repos: ["*"], environmentAccess: "account", allowNoRepository: true, tools: [...CLEANUP_TOOLS] };
+    raw.deleteEnabled = true;
+  }
   const validated = PolicySchema.parse(raw);
   if (Object.values(validated.profiles).some(p => environmentBindingProblems(p).length > 0)) throw new Error("Existing environment bindings conflict; edit them separately.");
-  const changes = JSON.stringify({ repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
-  const advisory = Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))
-    ? "\nOther profiles contain explicit deletion grants; changing the default profile can activate them." : "";
+  const cleanup = options.cleanupProfile ? { cleanupProfile: raw.profiles.cleanup, deleteEnabled: raw.deleteEnabled } : {};
+  const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
+  const cleanupNote = options.cleanupProfile ? "\nThe cleanup profile can delete agents permanently. Run it only from a private helper process such as the toolkit's cleanup command (CURSOR_MCP_PROFILE=cleanup), which owns the preview and the human confirmation; do not add it as an entry in a model-facing MCP client. No other profile gains a tool from deleteEnabled." : "";
+  // Cleanup-only setup does not touch the default profile, so the default-profile advisory does not apply.
+  const advisory = (!cleanupOnly && Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))
+    ? "\nOther profiles contain explicit deletion grants; changing the default profile can activate them." : "") + cleanupNote;
   if (options.preview) return `Preview; nothing written:\n${changes}${advisory}\nUse the same options with --yes to apply.`;
   await setupIo(() => mkdir(dirname(path), { recursive: true }));
   const content = `${JSON.stringify(raw, null, 2)}\n`;
@@ -139,6 +195,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
       });
     }
   }
+  if (cleanupOnly) return `OK: cleanup profile added. No MCP client restart is needed.${advisory}\nIf you chose a custom path, pass it as CURSOR_MCP_POLICY to the helper process.`;
   return `OK: policy configured. Run doctor and restart your MCP clients.${advisory}\nIf you chose a custom path, pass it as CURSOR_MCP_POLICY to the MCP server.`;
 }
 
@@ -158,7 +215,7 @@ async function doctorWithin(
   let policy;
   try {
     await setupIo(() => access(path));
-    const loaded = await setupIo(() => loadPolicy(path, true));
+    const loaded = await setupIo(() => loadPolicy(path, true, env));
     const profile = activeProfile(loaded);
     if (!profile || profile.tools.length === 0) throw new Error("no tools");
     const probe = new McpServer({ name: "cursor-mcp-doctor", version: "offline" });
@@ -181,12 +238,15 @@ async function doctorWithin(
       add("permissions", "info", "Warning: wildcard grants combined with deleteEnabled permit destructive tools. Use explicit tool lists.");
     }
     add("policy", "ok", "Active profile loaded. Permissions still apply to each tool call.");
+    if (env.CURSOR_MCP_PROFILE) add("profile", "info", `Profile "${loaded.defaultProfile}" is selected by CURSOR_MCP_PROFILE in this process; client environments may differ.`);
     add("launch", "info", profile.tools.includes("*") || profile.tools.includes("cursor_create_agent")
       ? "Agent launches are enabled by the tool list; repository and environment restrictions still apply."
       : "Agent launches are disabled. Enable them deliberately if needed.");
-  } catch {
-    // Do not reflect schema errors, profile names, or file contents to a terminal.
-    add("policy", "error", "Policy is missing, unreadable, invalid, or permits no tools. Check JSON, the active profile, and repository entries (GitHub OWNER/REPO or URL). Run setup to configure a new policy; use --preview before editing an existing one.");
+  } catch (error) {
+    // Do not reflect schema errors or file contents to a terminal. A refused profile
+    // selection is the exception: it lists only the operator's own profile names.
+    if (error instanceof ProfileSelectionError) add("policy", "error", error.message);
+    else add("policy", "error", "Policy is missing, unreadable, invalid, or permits no tools. Check JSON, the active profile, and repository entries (GitHub OWNER/REPO or URL). Run setup to configure a new policy; use --preview before editing an existing one.");
   }
   let apiKey = "";
   try {
@@ -254,9 +314,10 @@ export async function runSetupCommand(args: string[], write: (line: string) => v
     if (seen.has(flag)) { writeError(HELP); return 1; }
     seen.add(flag);
     if (flag === "--offline" && command === "doctor") { offline = true; continue; }
-    if (command === "setup" && ["--terminal", "--preview", "--yes", "--account"].includes(flag)) {
+    if (command === "setup" && ["--terminal", "--preview", "--yes", "--account", "--cleanup-profile"].includes(flag)) {
       if (flag === "--account") options.account = true;
       if (flag === "--terminal") options.terminal = true;
+      if (flag === "--cleanup-profile") options.cleanupProfile = true;
       if (flag === "--preview") options.preview = true;
       if (flag === "--yes") options.yes = true;
       continue;
@@ -277,6 +338,7 @@ export async function runSetupCommand(args: string[], write: (line: string) => v
     if ((repo && options.account) || (options.preview && options.yes)) { writeError(HELP); return 1; }
     try { write(await setup(repo, path, options)); return 0; }
     catch (error) {
+      if (error instanceof SetupRefusal) { writeError(`Error: ${error.message}`); return 1; }
       writeError((error as NodeJS.ErrnoException).code === "EEXIST"
         ? "Error: policy already exists; nothing changed. Review with --preview, then apply with --yes."
         : "Error: setup did not complete. Check repository scope, policy conflicts or wildcard/deletion grants, model credentials and parameters, and file permissions. Existing policy was not replaced.");
