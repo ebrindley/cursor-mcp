@@ -671,6 +671,8 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   `pending`, `inFlight` and `retrying` while running. `uncertain` (`OUTCOME_UNKNOWN`,
   `SERVER_ERROR`, `IDENTITY_MISMATCH`, `CONTRACT_ERROR`) means the POST was sent and its
   answer was lost or unusable; Cursor may have applied it, and the job never re-sends it.
+  When the answer was lost in transit, the item's `detail` holds the client's account of
+  how, such as a timeout after 30 seconds or a dropped connection.
 - **Cancel and limits.** `cursor_cancel_bulk_job` stops new work; requests already sent
   finish and completed changes are not reverted. `jobTimeoutMinutes` (default 60) stops a
   job the same way. Shutdown cuts off in-flight requests, which then read `uncertain`.
@@ -695,11 +697,18 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   agent read or the DELETE is `done` with `ALREADY_GONE`, so re-submitting a job that
   partly ran is safe. An `agentIds` job applies no pull-request rule. Scope checks,
   `uncertain` and the other outcomes are as for archive, except that a DELETE with no
-  usable answer is followed by one read of that agent: a 404 settles it `done` with
-  `ALREADY_GONE`, and a 200, a failed read or a read cut off by shutdown leaves the
-  original `uncertain` code and status. The DELETE is never re-sent; the read takes a
-  read slot, has no client retries, and does not start after cancel or timeout. A
-  deletion is permanent and does not touch the agent's GitHub branches or pull requests.
+  usable answer is followed by up to three reads of that agent, about 0, 20 and 60
+  seconds after the answer was lost, because Cursor can finish a delete after the client
+  stops waiting. The first 404 settles it `done` with `ALREADY_GONE`. A 200, a 5xx or a
+  lost read waits for the next one; a 429 uses up its read and pauses reads for the job;
+  another error ends the reads, and usage exhaustion also stops the job. If no read finds
+  it gone, the original `uncertain` code and status stand. The DELETE is never re-sent.
+  Each read takes a read slot and has no client retries. The agent stays `inFlight`
+  while it waits, holding one of `maxInFlight` slots. Cancel or timeout starts no further
+  read: a read already sent finishes, and a 404 from it still settles the agent `done`,
+  as other sent requests finish. Shutdown cuts the read off. Either way the agent is
+  otherwise `uncertain`. A deletion is permanent and does not touch the agent's
+  GitHub branches or pull requests.
 - **Archived agents with no repository metadata.** Some older archived agents have no
   `repos` field even in their full record, which leaves them `unresolved` everywhere. A
   bulk delete, in a plan or a job, treats such an agent as a no-repository agent when its
@@ -715,11 +724,13 @@ the original ids, which is safe because archive, unarchive and delete are idempo
   1,000) caps DELETE attempts in any 60-minute window, retries included, on top of
   `writesPerMinute`. When the hour is full the job waits before the next read, so the read
   it acts on is fresh. A `Retry-After` is honoured in full. A delete job's lifetime is
-  `jobTimeoutMinutes` plus the sum of `ceil(4n / readsPerMinute)` minutes,
+  `jobTimeoutMinutes` plus the sum of `ceil(6n / readsPerMinute)` minutes,
   `ceil(n / writesPerMinute)` minutes and `ceil(n / deletesPerHour)` hours (summed, because
   an agent waits for a read slot and then a write slot and few workers cannot overlap
-  those waits), so 1,500 agents at the defaults get 60 + 25 + 19 + 120 minutes and finish
-  instead of stopping with `JOB_TIMEOUT`. The deadline is a chain of timers, so a lifetime of weeks (a low
+  those waits), so 1,500 agents at the defaults get 60 + 38 + 19 + 120 minutes and finish
+  instead of stopping with `JOB_TIMEOUT`. The minute a lost DELETE spends waiting between
+  readbacks is not budgeted, so a job that loses many answers can still reach
+  `JOB_TIMEOUT`. The deadline is a chain of timers, so a lifetime of weeks (a low
   `deletesPerHour` on a large job) is honoured rather than firing at once. Archive and
   unarchive jobs keep `jobTimeoutMinutes`. Other processes using the same key share
   Cursor's limit and are not metered here.
@@ -1031,6 +1042,15 @@ semantics bumps the minor version; a behavior fix with no contract change bumps 
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
+
+### Changes in 0.27.1
+
+A bulk delete whose answer was lost now reads the agent up to three times over about a
+minute before calling it `uncertain`, instead of once straight away. In a 432-agent
+cleanup all 22 lost answers were deletes that had applied, yet the immediate read
+confirmed none of them. An `uncertain` item lost in transit also carries a `detail` saying
+whether the client timed out or the connection failed. Each delete's read budget rises
+from four reads to six, which lengthens a delete job's computed lifetime.
 
 ### Changes in 0.27.0
 

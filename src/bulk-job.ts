@@ -26,8 +26,10 @@
  * and its latest run is finished; a 404 anywhere means it is already gone. And
  * deletes also draw on an hourly budget, because Cursor allows about 1,000
  * deletes per hour per account. A DELETE whose response was lost is `uncertain`,
- * and is never re-sent. It is read back once: a 404 means it did apply and the
- * item is `done` with `ALREADY_GONE`; any other answer leaves it `uncertain`.
+ * and is never re-sent. It is read back up to three times over about a minute,
+ * because Cursor can finish a delete after the client stopped waiting: a 404
+ * means it did apply and the item is `done` with `ALREADY_GONE`; otherwise it
+ * stays `uncertain`.
  *
  * A job lives in this process. Shutdown aborts in-flight requests and the
  * record is gone; recovery is re-submitting the original ids.
@@ -82,6 +84,8 @@ export interface BulkItem {
   attempts: number;
   /** When a retrying agent may next be attempted (epoch ms). */
   nextAttemptAt?: number;
+  /** For an `uncertain` write lost in transit, the client's account of how it was lost. */
+  detail?: string;
 }
 
 /** Time source and abortable sleep. Real timers by default; tests fake them. */
@@ -110,8 +114,14 @@ export const realClock: Clock = {
 
 const WINDOW_MS = 60_000;
 const HOUR_MS = 3_600_000;
-/** Agent, latest run, agent again, and the readback of a delete that came back uncertain. */
-const READS_PER_DELETE = 4;
+/** Agent, latest run, agent again, and the readbacks of a delete that came back uncertain. */
+const READS_PER_DELETE = 6;
+/**
+ * When, after a DELETE's response was lost, the agent is read to see whether the
+ * delete applied, measured from the loss. Cursor can finish a delete after the
+ * client stops waiting, so an immediate read alone still finds the agent.
+ */
+const READBACK_OFFSETS_MS = [0, 20_000, 60_000];
 /** A scope verdict older than this is re-read before the POST it authorizes. */
 const FRESHNESS_MS = 15_000;
 /** Times a delete re-checks an agent whose latest run keeps changing before calling it active. */
@@ -662,41 +672,57 @@ export class BulkJob {
             : failure.httpStatus !== undefined
               ? "SERVER_ERROR"
               : "OUTCOME_UNKNOWN";
-        if (deleting && await this.#confirmGone(item)) {
+        const lostAt = clock.now();
+        if (deleting && await this.#confirmGone(item, lostAt)) {
           return this.#settle(item, "done", "ALREADY_GONE");
         }
-        return this.#settle(item, "uncertain", code, failure.httpStatus);
+        this.#settle(item, "uncertain", code, failure.httpStatus);
+        if (error instanceof CursorTransportError) item.detail = error.message;
+        return;
       }
     }
   }
 
   /**
-   * Read an agent whose DELETE came back uncertain, once, to see whether it
-   * applied. True only for a 404. Every other result (it still exists, the read
-   * failed, or shutdown cut it off) is false, and the caller keeps the original
+   * Read an agent whose DELETE came back uncertain, at each `READBACK_OFFSETS_MS`
+   * after the loss, to see whether it applied. True on the first 404. A 200 or a
+   * transient failure waits for the next read; a 429 also sets the read cooldown
+   * and uses up its read. A permanent error, usage exhaustion (which stops the
+   * job), cancel, timeout or shutdown ends it early. False leaves the original
    * uncertain outcome. Unlike `#readAgent` this never settles the item: a
-   * submitted delete is not "not submitted" or "skipped". It takes a read slot
-   * like any read, and cancel or timeout stops it from starting.
+   * submitted delete is not "not submitted" or "skipped", and the item stays
+   * `inFlight` until this returns.
    */
-  async #confirmGone(item: BulkItem): Promise<boolean> {
-    const { client, reads } = this.deps;
-    if (!(await reads.acquire(this.#admission.signal))) return false;
-    item.attempts += 1;
-    this.#readAttempts += 1;
-    try {
-      await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
-        signal: this.#shutdown.signal,
-        retry: false,
-      });
-      return false;
-    } catch (error) {
-      const failure = classify(error);
-      if (failure.kind === "rate") {
-        this.rateLimited += 1;
-        reads.cooldown(this.#backoff(1, failure.waitMs));
+  async #confirmGone(item: BulkItem, lostAt: number): Promise<boolean> {
+    const { client, reads, clock } = this.deps;
+    const admission = this.#admission.signal;
+    for (const offset of READBACK_OFFSETS_MS) {
+      const wait = lostAt + offset - clock.now();
+      if (wait > 0 && !(await clock.sleep(wait, admission))) return false;
+      if (!(await reads.acquire(admission))) return false;
+      item.attempts += 1;
+      this.#readAttempts += 1;
+      try {
+        await client.get(`/v1/agents/${seg(item.agentId)}`, AgentSchema, {
+          signal: this.#shutdown.signal,
+          retry: false,
+        });
+      } catch (error) {
+        const failure = classify(error);
+        if (failure.kind === "final" && failure.httpStatus === 404) return true;
+        if (failure.kind === "usage") {
+          this.#stop("usage-exhausted");
+          return false;
+        }
+        if (failure.kind === "rate") {
+          this.rateLimited += 1;
+          reads.cooldown(this.#backoff(1, failure.waitMs));
+        } else if (failure.kind === "final") {
+          return false;
+        }
       }
-      return failure.kind === "final" && failure.httpStatus === 404;
     }
+    return false;
   }
 }
 
