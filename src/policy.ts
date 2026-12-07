@@ -60,7 +60,10 @@ export function canonicalRepo(value: string): CanonicalRepo {
     path = url.pathname.replace(/^\/+/, "");
   }
 
-  path = path.replace(/\/+$/, "").replace(/\.git$/i, "");
+  // A loop, not /\/+$/, which is quadratic on a long run of slashes that does not end the input.
+  let end = path.length;
+  while (end > 0 && path[end - 1] === "/") end -= 1;
+  path = path.slice(0, end).replace(/\.git$/i, "");
   const match = REPO_PATH.exec(path);
   if (match === null) {
     throw new PolicyError("repository must identify exactly one GitHub owner/name");
