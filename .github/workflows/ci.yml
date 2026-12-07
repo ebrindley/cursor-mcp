@@ -48,7 +48,8 @@ jobs:
           fetch-depth: 0
       - name: Fail if a Cursor key pattern is committed
         run: |
-          if git grep -nIE 'key_[A-Za-z0-9]{24,}' -- . ':!*.md'; then
+          # -l names files only: printing a matched line would publish the key in this log.
+          if git grep -lIE 'key_[A-Za-z0-9]{24,}' -- .; then
             echo "::error::possible Cursor API key committed"
             exit 1
           fi
