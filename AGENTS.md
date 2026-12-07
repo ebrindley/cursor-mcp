@@ -7,6 +7,10 @@
 PRs are currently disabled here. Follow the [landing workflow](docs/reference.md#landing).
 If PR creation fails, check GitHub's `has_pull_requests` setting before diagnosing authentication.
 
+## Credentials
+
+Run `gitleaks git --redact .` before pushing. The ci workflow scans each push's new commits.
+
 <!-- build-usage:begin -->
 ## Build
 
