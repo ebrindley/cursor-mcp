@@ -116,7 +116,7 @@ test('execute holds the shell open briefly after the source; transfer commands k
   await f.service.handle(f.request('execute'));
   await f.started(); f.data(Buffer.from('RESULT\n')); f.exit();
   expect(await f.finished()).toMatchObject({ exitCode: 7, outputComplete: true });
-  expect(f.spawns[0].process.args).toEqual(['--noprofile', '--norc', '-c', FLUSH_PAUSE_PREFIX + "printf 'x\ty'\nexit 7"]);
+  expect(f.spawns[0]!.process.args).toEqual(['--noprofile', '--norc', '-c', FLUSH_PAUSE_PREFIX + "printf 'x\ty'\nexit 7"]);
   f.service.close();
 
   const g = fixture(), scope = createWaitScope({ timeoutMs: 5000 });
@@ -124,7 +124,7 @@ test('execute holds the shell open briefly after the source; transfer commands k
     const run = g.service.runPinned('echo chunk', 5000, undefined, scope);
     await g.started(); g.data(Buffer.from('chunk\n')); g.exit(0);
     expect(await run).toMatchObject({ admitted: true, finished: true });
-    expect(g.spawns[0].process.args.at(-1)).toBe('echo chunk');
+    expect(g.spawns[0]!.process.args.at(-1)).toBe('echo chunk');
   } finally { scope.dispose(); g.service.close(); }
 });
 
