@@ -427,6 +427,13 @@ test('busy/capacity/session checks preserve deduplication and reject unsupported
   expect(await f.service.handle(f.request('read', 'missing'))).toMatchObject({ status: 'not_retained' }); f.service.close();
 });
 
+test('a session_mismatch refusal marks only execute as not submitted', async () => {
+  const f = fixture();
+  expect(await f.service.handle({ ...f.request('execute'), sessionId: 'other' })).toEqual({ status: 'session_mismatch', sessionId: expect.any(String), commandOutcome: 'not_submitted' });
+  expect(await f.service.handle({ ...f.request('read'), sessionId: 'other' })).not.toHaveProperty('commandOutcome');
+  expect(f.calls).toEqual([]); f.service.close();
+});
+
 test('terminal config is opt-in, unknown keys fail, and execute/cancel use their existing distinct gates', async () => {
   const server = new McpServer({ name: 'fixture', version: '1' }); expect(registerTerminalTools(server, PolicySchema.parse({}))).toEqual([]);
   expect(() => PolicySchema.parse({ unknownOption: true })).toThrow();

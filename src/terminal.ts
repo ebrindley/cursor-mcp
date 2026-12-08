@@ -45,8 +45,8 @@ export const MAX_COMMAND_BYTES = 16384;
  * Cursor's gateway can report a command's exit before it has read the command's last PTY output, and that tail is then
  * lost (6 of 20 commands printing about 32 KB; 0 of 20 when the command slept 0.3 s before exiting). Every execute
  * command is prefixed, on the same line so $LINENO is unchanged, with an EXIT trap that holds the shell open for a
- * moment after the source finishes. The trap leaves the exit status alone, and a signal sent to the shell itself still
- * ends it by that signal; a signal that kills only the source's own child is seen by the shell as status 128+N, as for
+ * moment after the source finishes. The trap leaves the exit status alone, and a signal the shell receives directly (a
+ * hangup, or a kill of the shell) still ends it by that signal; a signal that kills only the source's own child is seen by the shell as status 128+N, as for
  * any multi-command source. It silences xtrace and uses `command -p sleep`, so a user's `set -x`, `sleep` function or
  * final PATH cannot change what runs. A user EXIT trap replaces it, and `exec` bypasses it; the pause is lost then,
  * nothing else changes. The prefix is not counted against MAX_COMMAND_BYTES, which measures the caller's source.
@@ -255,7 +255,7 @@ export class TerminalService {
         return { ...base, ...result, machineFingerprint: machineId === undefined ? null : machineFingerprint(machineId), ...(result.status === 'ready' ? { transport: 'direct_pty', inferenceRequired: false } : {}) };
       } finally { scope.dispose(); }
     }
-    if (request.sessionId !== this.sessionId) return { status: 'session_mismatch', sessionId: this.sessionId };
+    if (request.sessionId !== this.sessionId) return { status: 'session_mismatch', sessionId: this.sessionId, ...(request.operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) };
     if (request.operation === 'reset') {
       if (this.closed) return { status: 'closed' };
       // Unresolved and active records move to the new session so their IDs stay deduplicated and readable.
