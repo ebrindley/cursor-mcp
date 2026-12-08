@@ -95,7 +95,8 @@ function fixture(maxBytes = 65536, maxResults = 32) {
     exit(code = 7, eventId?: string) { present = false; listener!({ ...(eventId ? { eventId } : {}), ptyExited: code ? { exitCode: code } : {} }); },
     async finished(id = 'one') {
       let result: Record<string, unknown> = {};
-      await vi.waitFor(async () => { result = await service.handle(request('read', id)); expect(result.state).toBe('finished'); });
+      // A deadline command also waits out the flush-pause allowance, past waitFor's 1 s default.
+      await vi.waitFor(async () => { result = await service.handle(request('read', id)); expect(result.state).toBe('finished'); }, { timeout: 3000 });
       return result;
     },
   };
