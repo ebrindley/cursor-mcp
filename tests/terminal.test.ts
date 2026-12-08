@@ -1,9 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { test, expect, vi } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { PolicySchema } from '../src/config.js';
-import { TerminalService } from '../src/terminal.js';
+import { FLUSH_PAUSE_PREFIX, TerminalService } from '../src/terminal.js';
 import { CursorTerminalConnector, TerminalFailure, TerminalGateway, type TerminalConnector, type TerminalPeer } from '../src/terminal-gateway.js';
 import { registerTerminalTools, type TerminalStatusProbe } from '../src/tools/terminal.js';
 import { PolicyError } from '../src/errors.js';
@@ -13,6 +14,7 @@ import { currentRequestSignal, withWaitScope } from '../src/request-context.js';
 
 function fixture(maxBytes = 65536, maxResults = 32) {
   const calls: string[] = [];
+  const spawns: Record<string, any>[] = [];
   const attachments: Record<string, unknown>[] = [];
   const peers: { closed: boolean }[] = [];
   const connectFailures: (string | TerminalFailure)[] = [];
@@ -35,7 +37,7 @@ function fixture(maxBytes = 65536, maxResults = 32) {
     const state = { closed: false };
     peers.push(state);
     const peer: TerminalPeer = {
-      async unary(method, _input, submitted, acknowledged, sendGate) {
+      async unary(method, input, submitted, acknowledged, sendGate) {
         // The real gateway checks the gate when its socket opens, after the caller can already have cancelled.
         if (method === 'SpawnPty' && holdSpawn) {
           holdSpawn = false; await new Promise<void>(resolve => { releaseSpawn = resolve; });
@@ -43,6 +45,7 @@ function fixture(maxBytes = 65536, maxResults = 32) {
         }
         calls.push(method);
         if (method === 'SpawnPty') {
+          spawns.push(input as Record<string, any>);
           submitted?.(); present = true;
           if (failSpawn) {
             failSpawn = false; lateSpawn = acknowledged;
@@ -74,7 +77,7 @@ function fixture(maxBytes = 65536, maxResults = 32) {
   } };
   const service = new TerminalService('bc-test', connector, maxBytes, maxResults);
   const request = (operation: string, commandId = 'one') => ({ operation, sessionId: service.sessionId, commandId, command: "printf 'x\ty'\nexit 7", timeoutMs: 10000 });
-  return { service, calls, request, attachments, peers, connectSignals,
+  return { service, calls, spawns, request, attachments, peers, connectSignals,
     event: (event: Record<string, unknown>) => listener!(event),
     breakStream: (code = 'gateway_disconnected', httpStatus?: number) =>
       rejectStream!(new TerminalFailure(code, true, httpStatus ? { operation: 'AttachPty', httpStatus } : {})),
@@ -106,6 +109,48 @@ test('protocol exit completes despite a held-open attachment, accepts multiline/
   expect(await f.service.handle(f.request('execute'))).toMatchObject({ exitCode: 7 });
   expect(await f.service.handle({ ...f.request('execute'), command: 'changed' })).toMatchObject({ status: 'command_id_conflict' });
   expect(f.calls.filter(x => x === 'SpawnPty')).toHaveLength(1); f.service.close();
+});
+
+test('execute holds the shell open briefly after the source; transfer commands keep their own pause', async () => {
+  const f = fixture();
+  await f.service.handle(f.request('execute'));
+  await f.started(); f.data(Buffer.from('RESULT\n')); f.exit();
+  expect(await f.finished()).toMatchObject({ exitCode: 7, outputComplete: true });
+  expect(f.spawns[0].process.args).toEqual(['--noprofile', '--norc', '-c', FLUSH_PAUSE_PREFIX + "printf 'x\ty'\nexit 7"]);
+  f.service.close();
+
+  const g = fixture(), scope = createWaitScope({ timeoutMs: 5000 });
+  try {
+    const run = g.service.runPinned('echo chunk', 5000, undefined, scope);
+    await g.started(); g.data(Buffer.from('chunk\n')); g.exit(0);
+    expect(await run).toMatchObject({ admitted: true, finished: true });
+    expect(g.spawns[0].process.args.at(-1)).toBe('echo chunk');
+  } finally { scope.dispose(); g.service.close(); }
+});
+
+// The exact string execute spawns, run by the local bash, to prove the trap changes neither status nor signal.
+const runWrapped = (source: string) => {
+  const started = Date.now();
+  const result = spawnSync('bash', ['--noprofile', '--norc', '-c', FLUSH_PAUSE_PREFIX + source], { encoding: 'utf8', env: { PATH: process.env.PATH, BASH_ENV: '/dev/null' } });
+  return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, elapsed: Date.now() - started };
+};
+
+test('the flush pause keeps the source exit status and waits before the shell exits', () => {
+  expect(runWrapped('echo hi')).toMatchObject({ status: 0, stdout: 'hi\n' });
+  expect(runWrapped('echo hi').elapsed).toBeGreaterThanOrEqual(250);
+  expect(runWrapped('echo a; exit 7')).toMatchObject({ status: 7, stdout: 'a\n' });
+  expect(runWrapped('set -e; echo a; false; echo b')).toMatchObject({ status: 1, stdout: 'a\n' });
+  expect(runWrapped('nosuchcommand 2>/dev/null')).toMatchObject({ status: 127 });
+  expect(runWrapped('exit 143')).toMatchObject({ status: 143, signal: null });
+  expect(runWrapped('sleep() { echo FAKE; }; set -x; echo x')).toMatchObject({ status: 0, stdout: 'x\n', stderr: '+ echo x\n' });
+  expect(runWrapped('echo "[$0] [$#]"').stdout).toBe('[bash] [0]\n');
+});
+
+test('the flush pause leaves signal termination a signal and tolerates a user EXIT trap', () => {
+  expect(runWrapped('kill -TERM $$')).toMatchObject({ status: null, signal: 'SIGTERM' });
+  expect(runWrapped('kill -KILL $$')).toMatchObject({ status: null, signal: 'SIGKILL' });
+  expect(runWrapped('kill -HUP $$')).toMatchObject({ status: null, signal: 'SIGHUP' });
+  expect(runWrapped("trap 'echo mine' EXIT; exit 4")).toMatchObject({ status: 4, stdout: 'mine\n' });
 });
 
 test('accepted command startup sheds the MCP observer context and survives its cancellation', async () => {

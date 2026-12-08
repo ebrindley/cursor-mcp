@@ -41,6 +41,18 @@ export type PinnedRun =
     outputReadFailed: boolean; text: string };
 
 export const MAX_COMMAND_BYTES = 16384;
+/**
+ * Cursor's gateway can report a command's exit before it has read the command's last PTY output, and that tail is then
+ * lost (6 of 20 commands printing about 32 KB; 0 of 20 when the command slept 0.3 s before exiting). Every execute
+ * command is prefixed, on the same line so $LINENO is unchanged, with an EXIT trap that holds the shell open for a
+ * moment after the source finishes. The trap leaves the exit status alone, and a signal death still ends the shell by
+ * that signal. It silences xtrace and uses `command` so a user's `set -x` or `sleep` function cannot change what runs.
+ * A user EXIT trap replaces it, and `exec` bypasses it; the pause is lost then, nothing else changes. The prefix is
+ * not counted against MAX_COMMAND_BYTES, which measures the caller's source. Transfer commands are internal and
+ * carry their own pause.
+ */
+export const FLUSH_PAUSE_PREFIX =
+  `trap '{ set +x; } 2>/dev/null; command sleep 0.3 2>/dev/null || command sleep 1 2>/dev/null || :' EXIT; `;
 const MAX_REATTACHMENTS = 3;
 /** Released command IDs kept per session; once full, nothing more is released and capacity refuses as before. */
 const MAX_RELEASED = 4096;
@@ -421,7 +433,7 @@ export class TerminalService {
       if (this.closed || op.cancelRequested) { op.reason = 'cancelled_before_submission'; return; }
       // Nothing has been sent yet, so a replaced VM is refused with the command still not_submitted.
       if (op.expectedFingerprint && op.expectedFingerprint !== machineFingerprint(connection.machineId)) { op.reason = 'machine_mismatch'; return; }
-      const spawned = await withWaitScope(startup, () => within(startup, () => op.peer!.unary('SpawnPty', { process: { shell: '/bin/bash', args: ['--noprofile', '--norc', '-c', command] },
+      const spawned = await withWaitScope(startup, () => within(startup, () => op.peer!.unary('SpawnPty', { process: { shell: '/bin/bash', args: ['--noprofile', '--norc', '-c', op.internal ? command : FLUSH_PAUSE_PREFIX + command] },
         cwd: '/tmp', env: { BASH_ENV: '/dev/null', TERM: 'dumb' }, cols: 80, rows: 24 }, () => { op.commandOutcome = 'unknown'; }, acknowledgeSpawn,
         // A cancel or shutdown that lands while the gateway is still opening must stop the send; afterwards it cannot.
         attachment.signal)
