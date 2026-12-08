@@ -128,6 +128,16 @@ test('execute holds the shell open briefly after the source; transfer commands k
   } finally { scope.dispose(); g.service.close(); }
 });
 
+test('a wrapped command that exits within the pause is not timed out by it', async () => {
+  const f = fixture();
+  await f.service.handle({ ...f.request('execute'), timeoutMs: 1 });
+  await f.started();
+  await new Promise(resolve => setTimeout(resolve, 100)); // Past the 1 ms deadline, within the pause allowance.
+  f.exit(7);
+  expect(await f.finished()).toMatchObject({ commandOutcome: 'ended', exitCode: 7, reason: 'completed' });
+  f.service.close();
+});
+
 // The exact string execute spawns, run by the local bash, to prove the trap changes neither status nor signal.
 const runWrapped = (source: string) => {
   const started = Date.now();
@@ -144,6 +154,10 @@ test('the flush pause keeps the source exit status and waits before the shell ex
   expect(runWrapped('exit 143')).toMatchObject({ status: 143, signal: null });
   expect(runWrapped('sleep() { echo FAKE; }; set -x; echo x')).toMatchObject({ status: 0, stdout: 'x\n', stderr: '+ echo x\n' });
   expect(runWrapped('echo "[$0] [$#]"').stdout).toBe('[bash] [0]\n');
+  // A final PATH without sleep in it must not skip the pause.
+  const unpathed = runWrapped('PATH=/nonexistent; echo x; exit 5');
+  expect(unpathed).toMatchObject({ status: 5, stdout: 'x\n' });
+  expect(unpathed.elapsed).toBeGreaterThanOrEqual(250);
 });
 
 test('the flush pause leaves signal termination a signal and tolerates a user EXIT trap', () => {

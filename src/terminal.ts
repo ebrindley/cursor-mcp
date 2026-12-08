@@ -45,14 +45,17 @@ export const MAX_COMMAND_BYTES = 16384;
  * Cursor's gateway can report a command's exit before it has read the command's last PTY output, and that tail is then
  * lost (6 of 20 commands printing about 32 KB; 0 of 20 when the command slept 0.3 s before exiting). Every execute
  * command is prefixed, on the same line so $LINENO is unchanged, with an EXIT trap that holds the shell open for a
- * moment after the source finishes. The trap leaves the exit status alone, and a signal death still ends the shell by
- * that signal. It silences xtrace and uses `command` so a user's `set -x` or `sleep` function cannot change what runs.
- * A user EXIT trap replaces it, and `exec` bypasses it; the pause is lost then, nothing else changes. The prefix is
- * not counted against MAX_COMMAND_BYTES, which measures the caller's source. Transfer commands are internal and
- * carry their own pause.
+ * moment after the source finishes. The trap leaves the exit status alone, and a signal sent to the shell itself still
+ * ends it by that signal; a signal that kills only the source's own child is seen by the shell as status 128+N, as for
+ * any multi-command source. It silences xtrace and uses `command -p sleep`, so a user's `set -x`, `sleep` function or
+ * final PATH cannot change what runs. A user EXIT trap replaces it, and `exec` bypasses it; the pause is lost then,
+ * nothing else changes. The prefix is not counted against MAX_COMMAND_BYTES, which measures the caller's source.
+ * Transfer commands are internal and carry their own pause.
  */
 export const FLUSH_PAUSE_PREFIX =
-  `trap '{ set +x; } 2>/dev/null; command sleep 0.3 2>/dev/null || command sleep 1 2>/dev/null || :' EXIT; `;
+  `trap '{ set +x; } 2>/dev/null; command -p sleep 0.3 2>/dev/null || command -p sleep 1 2>/dev/null || :' EXIT; `;
+/** Added to a wrapped command's deadline so the pause itself, 1 s at most, cannot turn a finished command into a timeout. */
+export const FLUSH_PAUSE_ALLOWANCE_MS = 1000;
 const MAX_REATTACHMENTS = 3;
 /** Released command IDs kept per session; once full, nothing more is released and capacity refuses as before. */
 const MAX_RELEASED = 4096;
@@ -442,7 +445,7 @@ export class TerminalService {
       op.ptyId = spawned.ptyId; op.state = 'running';
       if (this.closed || op.cancelRequested) { op.reason = this.closed ? 'server_closed' : 'cancel_requested'; return; }
       startup.dispose();
-      execution = createWaitScope({ timeoutMs, signal: this.shutdown.signal, signalReason: 'shutdown' });
+      execution = createWaitScope({ timeoutMs: op.internal ? timeoutMs : timeoutMs + FLUSH_PAUSE_ALLOWANCE_MS, signal: this.shutdown.signal, signalReason: 'shutdown' });
       execution.signal.addEventListener('abort', () => op.wake?.(execution!.stopReason() === 'shutdown' ? 'server_closed' : 'deadline_exceeded'), { once: true });
       let lost = observe(connection.peer);
       for (;;) {
