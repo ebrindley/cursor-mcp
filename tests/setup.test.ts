@@ -328,11 +328,13 @@ describe("cleanup profile setup", () => {
     await expect(setup(undefined, defaultDeletion, { cleanupProfile: true, yes: true })).rejects.toThrow(/profile "dev" would gain cursor_delete_agent/);
   });
 
-  it("does not report an overwrite gain when uploads cannot run without an input root", async () => {
+  it("refuses a cleanup profile that would enable overwrites from default upload roots", async () => {
     const terminalDev = { ...dev, tools: [...dev.tools, "cursor_vm_put_file"] };
     const path = await existing({ deleteEnabled: false, vm: { agentId: "bc-test", targets: "pinned", files: { enabled: true } }, terminal: { executeEnabled: true }, profiles: { dev: terminalDev } });
-    await setup(undefined, path, { cleanupProfile: true, yes: true });
-    expect(JSON.parse(await readFile(path, "utf8")).profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
+    const before = await readFile(path, "utf8");
+    await expect(setup(undefined, path, { cleanupProfile: true, yes: true }))
+      .rejects.toThrow('profile "dev" would gain cursor_vm_put_file overwrite');
+    expect(await readFile(path, "utf8")).toBe(before);
   });
 
   it("judges the gate as it was before --account or --terminal turned it on", async () => {

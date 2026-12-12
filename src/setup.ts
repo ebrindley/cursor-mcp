@@ -67,8 +67,8 @@ async function deleteGateGains(policy: Policy, skip: readonly string[]): Promise
     if (skip.includes(profileName)) continue;
     const before = await registered(false, profileName);
     const gained = (await registered(true, profileName)).filter(n => !before.includes(n));
-    // Overwrite is refused only for an upload that could otherwise run, and uploads need an input root.
-    if (before.includes("cursor_vm_put_file") && policy.vm?.files.inputRoot !== undefined) gained.push("cursor_vm_put_file overwrite");
+    // Upload roots can come from the launcher, so setup cannot infer them from the policy file.
+    if (before.includes("cursor_vm_put_file")) gained.push("cursor_vm_put_file overwrite");
     if (gained.length > 0) gains.push(`profile "${profileName}" would gain ${gained.join(", ")}`);
   }
   return gains;
