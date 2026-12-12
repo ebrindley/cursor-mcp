@@ -28,6 +28,8 @@ jobs:
         if: matrix.node != '20'
       - run: npm run build
       - run: npm run check:bin
+        env:
+          CURSOR_MCP_PROFILE: cleanup
 
   audit:
     runs-on: ubuntu-latest

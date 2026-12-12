@@ -27,6 +27,7 @@ const child = spawn(process.execPath, [binPath], {
     ...process.env,
     CURSOR_API_KEY: "dummy-not-real",
     CURSOR_MCP_POLICY: policyPath,
+    CURSOR_MCP_PROFILE: "read",
   },
   stdio: ["pipe", "pipe", "pipe"],
 });
