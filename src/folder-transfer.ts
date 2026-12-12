@@ -214,7 +214,8 @@ export async function getFolder(env: TransferEnv, pinned: Pinned, args: GetFolde
   const quarantine = { set: 0, unsupported: 0, failed: 0 };
 
   for (const rel of listing.dirs) {
-    try { await mkdir(inside(rel), { recursive: true, mode: 0o700 }); }
+    // Parents are already present. An existing directory can be another VM name that aliases this one locally.
+    try { await mkdir(inside(rel), { mode: 0o700 }); }
     catch { return await abort('local_write_failed', { failedFile: shown(rel) }); }
   }
   for (const file of listing.files) {

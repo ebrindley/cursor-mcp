@@ -854,6 +854,22 @@ test('a VM folder downloads whole into the download folder, with a manifest besi
     .toMatchObject({ status: 'transferred', localPath: join(downloads(), 'proj (1)'), quarantine: { set: 3, unsupported: 0, failed: 0 } });
 });
 
+test('a folder download preserves distinct VM directory names or refuses their local collision', async () => {
+  const f = vm(), source = join(f.root, 'dst', 'proj');
+  mkdirSync(join(source, 'Data'), { recursive: true });
+  mkdirSync(join(source, 'data'), { recursive: true });
+  // A Linux VM lists both spellings even when the filesystem hosting this fixture aliases them.
+  writeFileSync(join(dir, 'bin', 'find'), '#!/bin/bash\nprintf "%s\\0" "${1%/}/Data" "${1%/}/data"\n', { mode: 0o755 });
+  const result = await getFile(f.env(), { settings: S(), remotePath: source });
+  if (readdirSync(source).length === 2) {
+    expect(result.status).toBe('transferred');
+    expect(readdirSync(join(downloads(), 'proj')).sort()).toEqual(['Data', 'data']);
+  } else {
+    expect(result).toMatchObject({ status: 'unfinished', failedFile: 'data' });
+    expect(readdirSync(downloads())).toEqual([]);
+  }
+});
+
 test('every file is checked against the listing: a file that changes before its download leaves no folder behind', { timeout: 60000 }, async () => {
   const f = vm(), source = join(f.root, 'dst', 'proj');
   mkdirSync(source);
