@@ -1081,15 +1081,15 @@ describe("cursor_trigger_build rebuild review fixes", () => {
   const activePath = `${buildPath}/active`;
   const newRow = { ...draftRow, id: "bld-20261205-3c59dc04-8a1d-4b6e-9f2a-7e5d1c0b9a8f", draft: false };
   const history = Array.from({ length: 100 }, (_, i) => ({ ...draftRow, id: `bld-20261101-3c59dc04-8a1d-4b6e-9f2a-${String(i).padStart(12, "0")}` }));
-  const routes = (post: unknown = { id: newRow.id, environmentId: ENV_ID }) => {
+  const routes = (post: unknown = { id: newRow.id, environmentId: ENV_ID }, priorActiveId = history[0]!.id) => {
     let reads = 0;
     return { [`GET ${buildPath}?limit=100`]: { items: history },
-      [`GET ${activePath}`]: () => ({ type: "build", buildId: ++reads === 1 ? history[0]!.id : newRow.id }),
+      [`GET ${activePath}`]: () => ({ type: "build", buildId: ++reads === 1 ? priorActiveId : newRow.id }),
       [`POST ${buildPath}`]: post, [`GET ${buildPath}/${newRow.id}`]: newRow };
   }
 
-  async function run(post: unknown, maxBytes: number) {
-    const api = draftApi(routes(post));
+  async function run(post: unknown, maxBytes: number, priorActiveId?: string) {
+    const api = draftApi(routes(post, priorActiveId));
     const { runner } = reporting({ mission: "trigger-build" });
     const client = await connect(policy(["*"], maxBytes, true), runner, undefined, api.client);
     const result = await client.callTool({ name: "cursor_trigger_build", arguments: {
@@ -1122,6 +1122,24 @@ describe("cursor_trigger_build rebuild review fixes", () => {
     expect(structured).toMatchObject({ status: "NEEDS_RECONCILIATION", trigger: { reconciliation: {
       method: "newest-first-until-baseline", overlapMs: 600_000 } }, predecessor: { baselineComplete: false } });
     expect(JSON.stringify(result.content)).toContain("clock skew");
+  });
+
+  it("preserves the active and newest baseline IDs for reconciliation at 1024 bytes", async () => {
+    const { structured, result, api } = await run(Response.json({ error: { code: "upstream_error" } }, { status: 503 }), 1024, "bld-previous-active");
+    expect(result.isError).toBeFalsy();
+    expect(api.writes()).toHaveLength(1);
+    expect(structured).toMatchObject({ status: "NEEDS_RECONCILIATION",
+      predecessor: { activeBuild: { buildId: "bld-previous-active" }, baselineComplete: false },
+      activation: { status: "NOT_OBSERVED" } });
+    expect(structured.predecessor.recentBuildIds[0]).toBe(history[0]!.id);
+    expect(Buffer.byteLength(JSON.stringify(structured))).toBeLessThanOrEqual(1024);
+  });
+
+  it("withholds the POST when even a compact rebuild recovery receipt cannot fit", async () => {
+    const { api, result } = await run(undefined, 1024, "b".repeat(1024));
+    expect(api.writes()).toEqual([]);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("Increase maxResponseBytes");
   });
 
   it.each([

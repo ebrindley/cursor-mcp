@@ -325,13 +325,24 @@ export interface RebuildCall extends MonitorCall {
 // Clock skew between this host and Cursor makes the submit time a hint only.
 const RECONCILE_OVERLAP_MS = 10 * 60_000;
 
+function baselinePage(ids: readonly string[], count: number) {
+  return { recentBuildIds: ids.slice(0, count), recentBuildIdsReturned: count,
+    recentBuildIdsTotal: ids.length, baselineComplete: count === ids.length };
+}
+
+function fitsRecoveryReceipt(result: { predecessor: Record<string, unknown> }, ids: readonly string[], maxBytes?: number) {
+  return maxBytes === undefined || fitsStructuredResponse({
+    ...result, predecessor: { ...result.predecessor, ...baselinePage(ids, Math.min(1, ids.length)) },
+  }, maxBytes);
+}
+
 // The recent-id baseline is the least valuable structured field. It is added
 // after receipt, predecessor and activation evidence, newest first, as whole ids.
 function fitBaseline<R extends { predecessor: Record<string, unknown>; text: string }>(
   result: R, ids: readonly string[], maxBytes: number | undefined) {
   const total = ids.length;
   const withIds = (n: number) => ({ ...result, predecessor: { ...result.predecessor,
-    recentBuildIds: ids.slice(0, n), recentBuildIdsReturned: n, recentBuildIdsTotal: total, baselineComplete: n === total } });
+    ...baselinePage(ids, n) } });
   const fits = (n: number) => {
     const { text: _text, ...structured } = withIds(n);
     return maxBytes === undefined || fitsStructuredResponse(structured, maxBytes);
@@ -397,6 +408,15 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
     const predecessor = await readActive(client, environment.id).catch(preflightFailure);
     if (scope.stopReason()) throw new PolicyError("Rebuild preflight stopped before dispatch. No Build was requested.");
     const submittedAtMs = Date.now();
+    const all = [...ids];
+    const recovery = { status: "NEEDS_RECONCILIATION", authority: "api-key",
+      trigger: { dispatched: null, upstreamError: false, submittedAt: new Date(submittedAtMs).toISOString() },
+      environment: { environmentPublicId: environment.id }, predecessor: { activeBuild: describeActive(predecessor) },
+      activation: { status: "NOT_OBSERVED" } };
+    // A lost receipt has no Build id of its own. Reserve the evidence needed to reconcile before the POST.
+    if (!fitsRecoveryReceipt(recovery, all, call.maxResponseBytes)) {
+      throw new PolicyError("Increase maxResponseBytes to retain the rebuild recovery IDs. No Build was requested.");
+    }
     let receipt: z.infer<typeof Receipt> | undefined;
     let failure: CursorApiError | undefined;
     try {
@@ -407,17 +427,16 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
       if (error instanceof CursorApiError) failure = error;
       // A lost or malformed receipt cannot disprove acceptance.
     }
-    return { environment, ids, predecessor, submittedAtMs, receipt, failure };
+    return { environment, ids, all, predecessor, submittedAtMs, receipt, failure, recovery };
   }).finally(() => scope.dispose());
 
-  const { environment, ids, predecessor, submittedAtMs, receipt, failure } = submitted;
+  const { environment, ids, all, predecessor, submittedAtMs, receipt, failure, recovery } = submitted;
   const target = { environmentPublicId: environment.id,
     ...(environment.versionId ? { environmentVersionPublicId: environment.versionId } : {}) };
   const reads = recoveryReads(profile);
   const base = { trust: "api-key", requestedDraft: false };
   const common = { authority: "api-key", environment: target, evidence: { trust: "api-key" },
     predecessor: { activeBuild: describeActive(predecessor) } };
-  const all = [...ids];
   const finish = <R extends { predecessor: Record<string, unknown>; text: string }>(result: R) =>
     fitBaseline(result, all, call.maxResponseBytes);
 
@@ -437,11 +456,16 @@ export async function startRebuild(client: CursorClient, profile: Profile | unde
       : "The rebuild request did not return a new Build id bound to the requested environment. Its outcome is unknown.";
     const reconciliation = { method: "newest-first-until-baseline", submittedAt, overlapMs: RECONCILE_OVERLAP_MS,
       createdAfterHint: new Date(submittedAtMs - RECONCILE_OVERLAP_MS).toISOString() };
-    const nextSteps = [`${reads.reconcile} List Builds newest first and stop at the first id in predecessor.recentBuildIds; non-draft rows above it are candidates. Treat submittedAt as a hint only and allow ${RECONCILE_OVERLAP_MS / 60_000} minutes of clock skew, so do not filter on it alone. Read the active Build before deciding anything.`];
-    return finish({ status: "NEEDS_RECONCILIATION", trigger: { ...base, status: "NEEDS_RECONCILIATION", dispatched: null,
+    const search = all.length ? "List Builds newest first and stop at the first id in predecessor.recentBuildIds; non-draft rows above it are candidates."
+      : "The baseline was empty. List Builds newest first and examine the non-draft rows.";
+    const nextSteps = [`${reads.reconcile} ${search} Treat submittedAt as a hint only and allow ${RECONCILE_OVERLAP_MS / 60_000} minutes of clock skew, so do not filter on it alone. Read the active Build before deciding anything.`];
+    const detail = { status: "NEEDS_RECONCILIATION", trigger: { ...base, status: "NEEDS_RECONCILIATION", dispatched: null,
       upstreamError: upstream, submittedAt, submittedAtMs, source: "none", reconciliation, reason, nextSteps },
-      ...common, activation: { status: "NOT_OBSERVED", reason: "No Build id was adopted." },
-      text: `NEEDS_RECONCILIATION\n${reason} ${nextSteps.join(" ")}` });
+      ...common, activation: { status: "NOT_OBSERVED", reason: "No Build id was adopted." } };
+    const result = fitsRecoveryReceipt(detail, all, call.maxResponseBytes) ? detail
+      : { ...recovery, trigger: { ...recovery.trigger, upstreamError: upstream } };
+    const active = predecessor.type === "build" ? predecessor.buildId : predecessor.type;
+    return finish({ ...result, text: `NEEDS_RECONCILIATION  previousActive=${active}  newestBaseline=${all[0] ?? "(empty)"}\n${reason} ${nextSteps.join(" ")}` });
   }
 
   const { build, monitor } = await observe(client, profile, environment, receipt.id, call, false);
