@@ -140,12 +140,22 @@ const handle: DelegationHandle = {
 };
 
 it("retains a pending handle when admission lookup ignores cancellation", async () => {
+  // All nested waits inherit the same deadline. Advance it after admission starts so
+  // a rounded HTTP timer cannot win the race against the observation under test.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const observation = createWaitScope({ timeoutMs: 10 });
-  const outcome = await withWaitScope(observation, () => runner(policy({}), async () => new Promise<Response>(() => {}))
-    .collect({ handle, waitMs: 0 }));
-  observation.dispose();
-  expect(outcome).toMatchObject({ state: "pending", handle, stopReason: "deadline" });
-  expect(outcome).not.toHaveProperty("runStatus");
+  try {
+    const lookup = vi.fn(async () => new Promise<Response>(() => {}));
+    const collecting = withWaitScope(observation, () => runner(policy({}), lookup).collect({ handle, waitMs: 0 }));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10);
+    const outcome = await collecting;
+    expect(outcome).toMatchObject({ state: "pending", handle, stopReason: "deadline" });
+    expect(outcome).not.toHaveProperty("runStatus");
+  } finally {
+    observation.dispose();
+    vi.useRealTimers();
+  }
 });
 
 it("describes a stopped delegated launch as unknown after POST admission", async () => {
