@@ -434,8 +434,10 @@ or inspecting secrets.
 
 Measured 2026-09-25 with one API key (`observed`). Cursor publishes no figure for these
 endpoints; its documented 20 requests/minute default did not apply. OpenAPI
-(`documented`, 2026-10-14) gives repository listing (`GET /v1/repositories`) 1
-request per user per minute and 30 per user per hour; Cursor's
+(`documented`, rechecked 2026-12-15) gives repository listing (`GET /v1/repositories`) 5
+requests per minute and 30 per hour for each caller (service account keys count against
+the service account) and warns it can take tens of seconds; the 2026-10-14 reading said 1
+request per minute; Cursor's
 [rate-limit page](https://cursor.com/docs/api#rate-limits) gives a generic default of
 20/minute unless overridden. These are not re-measured here.
 

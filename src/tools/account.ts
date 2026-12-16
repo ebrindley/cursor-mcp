@@ -139,7 +139,7 @@ export function registerAccountTools(
     config: {
       title: "Cursor Cloud: list repositories",
       description:
-        "List GitHub repositories Cursor can launch an agent against. Rate limited to one call per minute.",
+        "List GitHub repositories Cursor can launch an agent against. Strictly rate limited (documented 5 a minute, 30 an hour) and can be slow; reuse the result.",
       outputSchema: { repos: z.array(z.string()) },
       annotations: READ,
     },

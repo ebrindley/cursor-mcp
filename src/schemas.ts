@@ -49,7 +49,7 @@ export function modelLines(payload: Models): string[] {
   return payload.items.map((entry) => `${entry.id}  ${entry.displayName}`);
 }
 
-/** GET /v1/repositories -- `{ items: [{ url }] }`. Rate limited to 1/min. */
+/** GET /v1/repositories -- `{ items: [{ url }] }`. Rate limited to 5/min and 30/hour. */
 export const RepositoriesSchema = z.looseObject({
   items: z.array(z.looseObject({ url: z.string() })),
 });
