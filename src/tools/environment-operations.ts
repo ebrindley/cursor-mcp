@@ -1187,8 +1187,8 @@ export function registerEnvironmentOperationTools(
         });
       }
 
-      // No delegation and no VM: no published API-key, SDK, or delegated
-      // operation persists Install/Start, so there is nothing to attempt.
+      // No CLI request and no verification: REST PATCH /v1/environments/{id} is
+      // documented but this MCP does not implement it, so there is nothing to attempt.
       throw new CapabilityError(
         saveEnvironmentResidual({
           environmentPublicId: call.environmentPublicId,

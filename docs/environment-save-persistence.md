@@ -295,6 +295,8 @@ Do not add speculative receipt or version fields.
 | Writing when the target id is not pre-declared out of band | **NO-GO** |
 | Missing or unknown `environmentJsonPath` | **STOP**, do not write |
 
+Checked 2026-12-15: `PATCH /v1/environments/{id}` is documented and not implemented by this MCP. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so the configured-adapter row cannot apply on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+
 Implementations must not create `.cursor/environment.json` in a caller's
 workspace. Because repository configuration takes precedence, introducing that
 file could change how the environment resolves configuration for every user of

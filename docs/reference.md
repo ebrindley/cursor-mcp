@@ -528,6 +528,8 @@ counts only from a freshly booted run. That delegated readback may withhold the 
 document, so it cannot establish a content match. The separate configuration read
 returns digests when REST supplies content.
 
+As of 2026-12-15, `PATCH /v1/environments/{id}` is documented in the OpenAPI spec and is not implemented here. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+
 **A successful Build is not the active Build.** `cursor_get_active_build` reads the
 current boot selection through the public API. Delegated inspection still reports
 `activeBuild` as `{ readable: false }` with its authority-specific reason.

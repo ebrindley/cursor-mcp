@@ -2190,6 +2190,14 @@ function divergences(layers: {
 const NO_WRITE_RETRY =
   "Do not retry this write. Re-read the environment and reconcile identifiers; a second dispatch is a second mutation.";
 
+const SAVE_WITHOUT_CLI_STEP =
+  "To save without the CLI, record the current environmentVersionPublicId from environment-info " +
+  "in a run that booted just before the Save, Save a database-managed environment in the Cursor dashboard, " +
+  "then call cursor_save_environment with environmentPublicId, that baseline as " +
+  "environmentVersionPublicId, and verify { freshlyBooted: true, exclusiveChangeWindow: true, " +
+  "observedVersionPublicId } where the observed version is the one a run that booted after the " +
+  "Save reports (a repository-file environment is saved by committing its file instead).";
+
 const NEVER_PERSISTED =
   "Publication opens a pull request. It is not a database Save or a persistence receipt.";
 
@@ -2646,7 +2654,11 @@ async function saveEnvironmentWithCliWithin(
       dispatched: false,
       environmentPublicId,
       reason: prepared.reason,
-      nextSteps: prepared.nextSteps,
+      // The readiness steps are shared with reads and cannot lead to a Save, so
+      // a CLI that is absent, gated or incompatible also gets the route that works.
+      nextSteps: prepared.readiness.ready
+        ? prepared.nextSteps
+        : [...prepared.nextSteps, SAVE_WITHOUT_CLI_STEP],
       cli: writeCliBlock(prepared.readiness),
       ...disclose,
       trust: CLI_WRITE_TRUST,

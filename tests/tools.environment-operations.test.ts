@@ -840,6 +840,16 @@ describe("cursor_save_environment", () => {
     );
     expect(result).toMatchObject({ isError: false });
     expect(result.structured).toMatchObject({ status: "CLI_FEATURE_GATED" });
+    expect(result.structured).toMatchObject({
+      result: {
+        dispatched: false,
+        nextSteps: expect.arrayContaining([
+          expect.stringMatching(
+            /environmentVersionPublicId[\s\S]*before the Save[\s\S]*cursor_save_environment[\s\S]*observedVersionPublicId/,
+          ),
+        ]),
+      },
+    });
     expect(calls).toEqual(["--version", "--help"]);
   });
 
