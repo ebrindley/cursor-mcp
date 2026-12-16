@@ -198,6 +198,39 @@ describe("public Build reads", () => {
     expect(calls).toEqual(["/v1/environments/env-alpha", "/v1/environments/env-alpha/builds?cursor=page2"]);
     expect(result.structuredContent).toMatchObject({ builds: [], nextCursor: "page3", page: { hasMore: true } });
   });
+
+  it("keeps a legacy wrapped cursor unfiltered upstream", async () => {
+    const legacy = "cursor-mcp:builds:" + Buffer.from(JSON.stringify(["page2", 0, ""])).toString("base64url");
+    const { result, calls } = await invoke("cursor_list_builds", { environment: "alpha", statuses: ["FAILED"], cursor: legacy }, {
+      ...base, "/v1/environments/env-alpha/builds": { items: [build], nextCursor: "page3" },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(calls).toEqual(["/v1/environments/env-alpha", "/v1/environments/env-alpha/builds?cursor=page2"]);
+  });
+
+  it("sends only a single supported status upstream", async () => {
+    const path = "/v1/environments/env-alpha/builds";
+    const read = (statuses: string[]) => invoke("cursor_list_builds", { environment: "alpha", statuses }, { ...base, [path]: { items: [build] } });
+    expect((await read(["FAILED", "SUCCEEDED"])).calls).toEqual(["/v1/environments/env-alpha", path]);
+    expect((await read(["failed"])).calls).toEqual(["/v1/environments/env-alpha", path]);
+  });
+
+  it("refuses a cursor replayed under a different status filter", async () => {
+    const path = "/v1/environments/env-alpha/builds";
+    const first = await invoke("cursor_list_builds", { environment: "alpha", statuses: ["FAILED"] },
+      { ...base, [path]: { items: [build], nextCursor: "page2" } });
+    const cursor = (first.result.structuredContent as { nextCursor: string }).nextCursor;
+    const replay = (statuses?: string[]) => invoke("cursor_list_builds", { environment: "alpha", statuses, cursor },
+      { ...base, [path]: { items: [build] } });
+    for (const statuses of [["SUCCEEDED"], ["FAILED", "SUCCEEDED"], undefined]) {
+      const { result, calls } = await replay(statuses);
+      expect(result.isError).toBe(true);
+      expect(calls).toEqual(["/v1/environments/env-alpha"]);
+    }
+    const same = await replay(["FAILED"]);
+    expect(same.result.isError).not.toBe(true);
+    expect(same.calls).toEqual(["/v1/environments/env-alpha", path + "?status=FAILED&cursor=page2"]);
+  });
   it("returns an exact Build with its outcome without inferring activation", async () => {
     const { result, calls } = await invoke("cursor_get_build", { environmentPublicId: "env-alpha", buildId: "bld-1" }, {
       ...base, "/v1/environments/env-alpha/builds/bld-1": build,

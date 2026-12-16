@@ -14,6 +14,7 @@ import { READ } from "./annotations.js";
 import { sanitize } from "../untrusted.js";
 import { fitsStructuredResponse, ok } from "./result.js";
 import { registerBuildLogTool } from "./build-logs.js";
+import { BUILD_STATUS_FILTERS } from "../delegated-run.js";
 
 // Metadata on public Build rows that downstream tools accept alongside their
 // own required evidence. Keep their row inputs strict so misspellings fail.
@@ -42,21 +43,27 @@ type TargetArgs = { environment?: string; environmentPublicId?: string };
 
 // Upstream cursors stay opaque. Only a split page needs a local position and a
 // fingerprint of the result set, so an intervening insertion cannot shift it.
+// The last element is the upstream status the token was issued under; a plain
+// token or a 3-element cursor means none. Upstream requires the same filters with
+// a cursor, so a continuation keeps its status and a conflicting request is refused.
 const CURSOR_PREFIX = "cursor-mcp:builds:";
 const UpstreamCursor = z.string().min(1).max(512);
 const Slice = z.tuple([UpstreamCursor.nullable(), z.number().int().nonnegative(), z.string()]);
+const BoundSlice = z.tuple([UpstreamCursor.nullable(), z.number().int().nonnegative(), z.string(), z.string().nullable()]);
 
-function buildCursor(upstream: string | undefined, offset: number, fingerprint: string): string {
-  return CURSOR_PREFIX + Buffer.from(JSON.stringify([upstream ?? null, offset, fingerprint])).toString("base64url");
+function buildCursor(upstream: string | undefined, offset: number, fingerprint: string, status: string | undefined): string {
+  return CURSOR_PREFIX + Buffer.from(JSON.stringify([upstream ?? null, offset, fingerprint, status ?? null])).toString("base64url");
 }
 
-function readBuildCursor(input?: string): z.infer<typeof Slice> {
+function readBuildCursor(input?: string): [...z.infer<typeof Slice>, string | null] {
   if (input?.startsWith(CURSOR_PREFIX)) {
     try {
-      return Slice.parse(JSON.parse(Buffer.from(input.slice(CURSOR_PREFIX.length), "base64url").toString()));
+      const raw: unknown = JSON.parse(Buffer.from(input.slice(CURSOR_PREFIX.length), "base64url").toString());
+      if (Array.isArray(raw) && raw.length === 4) return BoundSlice.parse(raw);
+      return [...Slice.parse(raw), null];
     } catch { /* An existing caller may have a plain upstream token with this prefix. */ }
   }
-  return [UpstreamCursor.nullable().parse(input ?? null), 0, ""];
+  return [UpstreamCursor.nullable().parse(input ?? null), 0, "", null];
 }
 
 export function registerBuildReadTools(server: McpServer, client: CursorClient, policy: Policy): string[] {
@@ -66,15 +73,23 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
     name: "cursor_list_builds",
     config: {
       title: "Cursor Cloud: list Builds",
-      description: "Read environment Builds through the public API. Follow nextCursor, including on filtered empty pages. No agent run is launched.",
+      description: "Read environment Builds through the public API. Follow nextCursor, including on filtered empty pages, and repeat the same statuses with it. A single status is filtered by Cursor; several are filtered after each page is read. No agent run is launched.",
       inputSchema: { ...Target, cursor: z.string().min(1).max(4096).optional(), statuses: z.array(z.string()).optional() },
       outputSchema: { status: z.string(), authority: z.string(), builds: z.array(Block), page: Block, nextCursor: z.string().optional() },
       annotations: READ,
     },
     handler: async (args: TargetArgs & { cursor?: string; statuses?: string[] }) => {
       const environment = await target(args);
-      const [upstream, offset, expectedPage] = readBuildCursor(args.cursor);
-      const page = await client.get(`/v1/environments/${seg(environment.id)}/builds`, BuildPageSchema, { query: { cursor: upstream ?? undefined } });
+      const [upstream, offset, expectedPage, issuedFor] = readBuildCursor(args.cursor);
+      // A new read sends a lone valid status upstream; a continuation sends the one
+      // it was issued under. The local filter below covers everything else.
+      const only = args.statuses?.length === 1 ? args.statuses[0] : undefined;
+      const requested = only !== undefined && (BUILD_STATUS_FILTERS as readonly string[]).includes(only) ? only : undefined;
+      if (issuedFor !== null && issuedFor !== (requested ?? null)) {
+        throw new Error("The cursor was issued for a different status filter. Repeat the original statuses or restart cursor_list_builds without a cursor.");
+      }
+      const status = args.cursor ? issuedFor ?? undefined : requested;
+      const page = await client.get(`/v1/environments/${seg(environment.id)}/builds`, BuildPageSchema, { query: { status, cursor: upstream ?? undefined } });
       const visible = environmentRepositoryVisibility(profile, environment);
       const builds = page.items.map(b => publicBuildView(b, environment, visible)).filter(b => !args.statuses?.length || args.statuses.includes(b.status));
       const fingerprint = createHash("sha256").update(JSON.stringify([
@@ -85,8 +100,8 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
       }
 
       const upstreamNext = page.nextCursor && UpstreamCursor.parse(page.nextCursor);
-      const next = upstreamNext && (upstreamNext.startsWith(CURSOR_PREFIX) || sanitize(upstreamNext) !== upstreamNext)
-        ? buildCursor(upstreamNext, 0, "") : upstreamNext;
+      const next = upstreamNext && (status || upstreamNext.startsWith(CURSOR_PREFIX) || sanitize(upstreamNext) !== upstreamNext)
+        ? buildCursor(upstreamNext, 0, "", status) : upstreamNext;
       type BuildRow = { buildId: string; status: string; [field: string]: unknown };
       const resultPage = (rows: BuildRow[], nextCursor?: string) => ({
         status: "BUILDS_LISTED", authority: "api-key", builds: rows,
@@ -97,7 +112,7 @@ export function registerBuildReadTools(server: McpServer, client: CursorClient, 
         const rows: BuildRow[] = [];
         for (let index = offset; index < builds.length; index++) {
           const row = builds[index]!;
-          const continuation = index + 1 === builds.length ? next : buildCursor(upstream ?? undefined, index + 1, fingerprint);
+          const continuation = index + 1 === builds.length ? next : buildCursor(upstream ?? undefined, index + 1, fingerprint, status);
           let candidate = resultPage([...rows, row], continuation);
           if (!fitsStructuredResponse(candidate, policy.maxResponseBytes)) {
             if (rows.length) break;
