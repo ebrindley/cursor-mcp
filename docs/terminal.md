@@ -126,8 +126,10 @@ Download:
 Upload:
 
 - `localPath` is absolute or relative to the server's working folder, and must be inside `uploadRoots`. A path outside is refused with `local_path_outside_upload_roots`, and an empty list with `upload_roots_empty`. Symlinks are resolved first, and the opened file is checked against the resolved path afterwards, so a link or a swapped directory pointing outside the roots is refused.
-- Known secret locations are always refused with `local_path_secret`, whatever the roots say: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, the gcloud and `gh` config folders, `.netrc`, `.npmrc`, `.git-credentials`, `.env` files (except `.env.example`, `.env.sample` and `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and similar, but not `.pub`), credentials JSON files, anything inside a folder named `secret`, `secrets` or `.secrets`, and files named `secrets.*` such as `config/secrets.yaml`.
+- Known secret locations are always refused with `local_path_secret`, whatever the roots say: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, the gcloud and `gh` config folders, `.netrc`, `.npmrc`, `.git-credentials`, files named `.env` or `.env.*` (except `.env.example`, `.env.sample` and `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa` and similar, but not `.pub`), credentials JSON files, anything inside a folder named `secret`, `secrets` or `.secrets`, and files named `secrets.*` such as `config/secrets.yaml`.
 - With no `remotePath`, the file lands in `remoteDir` under its own name. An existing remote folder, or a trailing `/`, means "inside it". An existing destination is replaced only with `overwrite: true`, which also needs `deleteEnabled`.
+
+Uploaded files get the VM's default file mode (its umask) with no execute bits, so run an uploaded script with `bash` or `chmod` it first; uploaded folders get its default folder mode. Downloaded files are written as `0600` and downloaded folders as `0700`.
 
 ### Folders
 
@@ -156,6 +158,8 @@ Limits apply per call, on top of `maxFileBytes` for each file: `maxFolderFiles` 
 ### Larger files
 
 `maxFileBytes` can go up to 64 MiB, and a folder's `maxFolderBytes` up to 1 GiB, but the terminal channel moves about 24 KiB per command when downloading and 8 KiB when uploading, so large files are slow. Measured on a Cloud Agent VM in December 2026, downloads ran at about 35 KiB/s and uploads at about 20 KiB/s: a 64 MiB file takes roughly half an hour down and close to an hour up, so raise `timeoutMinutes` with `maxFileBytes`. For a large job output, an artifact is usually faster.
+
+A transfer runs inside one tool call. When the host's tool timeout is shorter than the transfer budget (`timeoutMinutes` x 60 seconds, after a target check of up to 30 seconds in profile mode), the host abandons or cancels the call, and the caller gets no result either way. An interrupted upload can leave its part file `<remotePath>.cursor-mcp-<id>.part` or, for a folder, its staging folder `.<name>.cursor-mcp-<id>.partial` beside the destination on the VM, and an interrupted folder download can leave its listing file `/tmp/.cursor-mcp-list-<id>`; each `<id>` is 16 hex characters. Set the host's tool timeout at least 60 seconds above the budget; [Codex](setup.md#codex) shows how.
 
 ### How a transfer runs
 

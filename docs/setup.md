@@ -44,9 +44,13 @@ Codex limits each MCP tool call with a per-server `tool_timeout_sec`. In Codex
 0.162.1 the source default is 300 s (`DEFAULT_TOOL_TIMEOUT` in
 `codex-rs/codex-mcp/src/rmcp_client.rs`, tag `rust-v0.162.1`), while the Codex
 docs still say 60 s; checked 2026-10-14. Most cursor-mcp tools finish within 45 s.
-Delegation, terminal wake, and configured CLI operations can run longer, so when
-you enable them set an explicit value under `[mcp_servers.cursor]`, for example
-`tool_timeout_sec = 300`. The installer does not write this setting.
+Delegation, terminal wake, file transfers (`cursor_vm_put_file` and
+`cursor_vm_get_file`), and configured CLI operations can run longer, so when you
+enable them set an explicit value under `[mcp_servers.cursor]`. A transfer may run
+for `vm.files.timeoutMinutes` (10 by default, 60 at most) after a target check of up
+to 30 s in profile mode, so set `tool_timeout_sec` to at least `timeoutMinutes` x 60
+plus 60 seconds: `tool_timeout_sec = 660` for the default of 10 minutes. The
+installer does not write this setting.
 
 ## Grok
 
