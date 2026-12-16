@@ -113,13 +113,16 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     const budget = requestScope(settings.timeoutMs);
     const progress = currentRequestProgress();
     try {
-      const result = await targets.withTerminal(admitted.agentId, terminal => {
-        const env = { runner: terminal, scope: budget, agentId: admitted.agentId, progress: (message: string) => progress?.report(message, 1000) };
-        return operation === 'put_file'
-          ? putFile(env, { settings, localPath: String(args.localPath), overwrite: args.overwrite === true,
-            ...(typeof args.remotePath === 'string' ? { remotePath: args.remotePath } : {}) })
-          : getFile(env, { settings, remotePath: String(args.remotePath),
-            ...(typeof args.localPath === 'string' ? { localPath: args.localPath } : {}) });
+      const result = await targets.withTerminal(admitted.agentId, async terminal => {
+        const runner = terminal.transferRunner(budget);
+        const env = { runner, scope: budget, agentId: admitted.agentId, progress: (message: string) => progress?.report(message, 1000) };
+        try {
+          return await (operation === 'put_file'
+            ? putFile(env, { settings, localPath: String(args.localPath), overwrite: args.overwrite === true,
+              ...(typeof args.remotePath === 'string' ? { remotePath: args.remotePath } : {}) })
+            : getFile(env, { settings, remotePath: String(args.remotePath),
+              ...(typeof args.localPath === 'string' ? { localPath: args.localPath } : {}) }));
+        } finally { runner.release(); }
       });
       const hint = operation === 'get_file' && artifactsReachable && result.status === 'refused' && 'reason' in result && typeof result.reason === 'string' ? GET_FILE_HINTS[result.reason] : undefined;
       return render(fitTransferResult({ ...result, agentId: admitted.agentId, ...(hint ? { hint } : {}) }, policy.maxResponseBytes));

@@ -79,6 +79,8 @@ export class TerminalService {
   private readonly released = new Map<string, Released>();
   private readonly internals = new Map<string, Command>();
   private active: Command | undefined;
+  /** Held by one transfer from its first admitted command until it releases, so the gap between its commands is not open to others. */
+  private lease: object | undefined;
   private closed = false;
   private readonly shutdown = new AbortController();
   constructor(private readonly agentId: string, private readonly connector: TerminalConnector,
@@ -242,11 +244,11 @@ export class TerminalService {
     finally { scope.dispose(); signal?.removeEventListener('abort', cancel); }
   }
 
-  private async dispatch(request: TerminalRequest, signal?: AbortSignal, internal = false): Promise<Record<string, unknown>> {
+  private async dispatch(request: TerminalRequest, signal?: AbortSignal, internal = false, lease?: object): Promise<Record<string, unknown>> {
     if (signal?.aborted) return { status: 'request_cancelled', ...(request.operation === 'execute' ? { commandOutcome: 'not_submitted' } : {}) };
     if (request.operation === 'status') {
       const base = { sessionId: this.sessionId, agentId: this.agentId, activeCommandId: this.publicBlocking?.commandId ?? null,
-        ...(this.blockingCommand?.internal ? { transferActive: true } : {}),
+        ...(this.lease || this.blockingCommand?.internal ? { transferActive: true } : {}),
         retainedResults: this.results.size, releasedResults: this.released.size, maxOutputBytes: this.maxOutputBytes, maxResults: this.maxResults };
       if (this.closed) return { ...base, status: 'closed' };
       const scope = requestScope(30000);
@@ -303,8 +305,9 @@ export class TerminalService {
     if (gone) return gone.digest === digest ? this.releasedResult(commandId, gone) : { status: 'command_id_conflict' };
     if (this.closed) return { status: 'closed', commandOutcome: 'not_submitted' };
     const blocking = this.blockingCommand;
-    if (blocking) return { status: 'busy', commandOutcome: 'not_submitted', activeCommandId: blocking.internal ? null : blocking.commandId,
-      ...(blocking.internal ? { reason: 'file_transfer_in_progress' } : {}) };
+    if (blocking || (this.lease !== undefined && this.lease !== lease)) return { status: 'busy', commandOutcome: 'not_submitted',
+      activeCommandId: blocking && !blocking.internal ? blocking.commandId : null,
+      ...(!blocking || blocking.internal ? { reason: 'file_transfer_in_progress' } : {}) };
     if (!internal && this.results.size >= this.maxResults && !this.releaseOldest()) return { status: 'session_capacity', commandOutcome: 'not_submitted' };
     const op: Command = { commandId, digest, state: 'starting', commandOutcome: 'not_submitted', exitCode: null, signal: null,
       executionEnded: false, outputComplete: false, outputReadFailed: false,
@@ -312,6 +315,7 @@ export class TerminalService {
       resumable: true, gapCheck: false, seen: new Set(), output: new HeadTailOutput(this.maxOutputBytes), deliveredTo: 0, fullyRead: false,
       watchers: new Set(), ...(expected !== undefined ? { expectedFingerprint: expected } : {}), ...(internal ? { internal: true as const } : {}) };
     (internal ? this.internals : this.results).set(commandId, op); this.active = op;
+    if (lease) this.lease = lease;
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
     return this.observeStart(op, wait, true);
@@ -356,12 +360,12 @@ export class TerminalService {
    *  the command is refused before submission unless the connected machine matches it, which pins a transfer to the
    *  machine its first command reached. The record stays private: it is never listed, readable, cancellable or released
    *  by ID, takes no result slot, and is reclaimed once its cleanup settles. */
-  async runPinned(command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope): Promise<PinnedRun> {
+  async runPinned(command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope, lease?: object): Promise<PinnedRun> {
     const commandId = `internal-${randomUUID()}`;
     // Admission waits for the fingerprint verdict; running it inside the transfer's scope bounds that wait by what the
     // transfer has left instead of its own 30 s.
     const started = await withWaitScope(scope, () => this.dispatch({ operation: 'execute', sessionId: this.sessionId, commandId, command, timeoutMs,
-      ...(expectedFingerprint ? { expectedMachineFingerprint: expectedFingerprint } : {}) }, scope.signal, true));
+      ...(expectedFingerprint ? { expectedMachineFingerprint: expectedFingerprint } : {}) }, scope.signal, true, lease));
     const op = this.internals.get(commandId);
     if (!op) return { admitted: false, refusal: String(started.status) };
     while (op.state !== 'finished' && !scope.stopReason()) { try { await sleep(scope, 20); } catch { break; } }
@@ -371,6 +375,18 @@ export class TerminalService {
     return { admitted: true, finished: true, settled, machineFingerprint: op.machineId === undefined ? undefined : machineFingerprint(op.machineId),
       commandOutcome: op.commandOutcome, exitCode: op.exitCode, reason: op.reason, cleanup: op.cleanup, outputComplete: op.outputComplete,
       outputTruncated: op.output.gap > 0, outputReadFailed: op.outputReadFailed, text: op.output.page(0, op.output.length).text.replaceAll('\r', '') };
+  }
+
+  /** A runner for one transfer. Its first admitted command takes the target, so the pause between its commands cannot
+   *  admit an execute or another transfer; `release` must run on every exit. Taking it lazily keeps a transfer that cannot
+   *  start refused as before. A transfer stuck past its budget (a stalled local write, say) must not keep the VM busy,
+   *  so the lease also ends when `budget` stops. */
+  transferRunner(budget: WaitScope) {
+    const lease = {};
+    const release = () => { budget.signal.removeEventListener('abort', release); if (this.lease === lease) this.lease = undefined; };
+    budget.signal.addEventListener('abort', release, { once: true });
+    return { runPinned: (command: string, timeoutMs: number, expectedFingerprint: string | undefined, scope: WaitScope) =>
+        this.runPinned(command, timeoutMs, expectedFingerprint, scope, lease), release };
   }
 
   /** Record a page delivered after response fitting. Only contiguous pages from offset zero count, so a skipped or

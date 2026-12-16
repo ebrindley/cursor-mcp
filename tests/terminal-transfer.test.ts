@@ -683,6 +683,40 @@ test('a transfer whose spawn receipt was lost on a VM with a live shell is relea
   expect(await f.service.handle({ operation: 'reset', sessionId: f.service.sessionId })).not.toHaveProperty('transferReleased');
 });
 
+test('a transfer keeps its VM between commands: execute and a second transfer are refused until it releases', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES + 5), input = localFile('data.bin', bytes);
+  const runner = f.service.transferRunner(f.env().scope), env = { ...f.env(), runner };
+  const execute = (commandId: string) => f.service.handle({ operation: 'execute', sessionId: f.service.sessionId, commandId, command: 'true', timeoutMs: 5000 });
+  const refused: unknown[] = [];
+  let steps = 0, second: Record<string, unknown> | undefined;
+  // Each step after the first starts in the pause the previous command's end opens, where nothing else is running.
+  env.runner = { release: runner.release, async runPinned(command, timeoutMs, machine, scope) {
+    if (steps++ > 0) {
+      refused.push(await execute(`gap-${steps}`));
+      second ??= await putFile(f.env(), { settings: S(), localPath: join(input, 'data.bin'), remotePath: f.remote('other.bin'), overwrite: false });
+    }
+    return runner.runPinned(command, timeoutMs, machine, scope);
+  } };
+  try {
+    expect(await putFile(env, { settings: S(), localPath: join(input, 'data.bin'), remotePath: f.remote('data.bin'), overwrite: false })).toMatchObject({ status: 'transferred' });
+  } finally { runner.release(); }
+  expect(steps).toBeGreaterThan(2);
+  expect(refused).toHaveLength(steps - 1);
+  for (const result of refused) expect(result).toMatchObject({ status: 'busy', commandOutcome: 'not_submitted', activeCommandId: null, reason: 'file_transfer_in_progress' });
+  expect(second).toMatchObject({ status: 'refused', reason: 'terminal_busy' });
+  expect(readdirSync(join(f.root, 'dst'))).toEqual(['data.bin']);
+  expect(await execute('after')).toMatchObject({ status: 'command' });
+});
+
+test('a transfer whose time budget stops frees its VM without releasing', { timeout: 60000 }, async () => {
+  const f = vm(), budget = createWaitScope({ timeoutMs: 60000 }), runner = f.service.transferRunner(budget);
+  const execute = (commandId: string) => f.service.handle({ operation: 'execute', sessionId: f.service.sessionId, commandId, command: 'true', timeoutMs: 5000 });
+  expect(await runner.runPinned('true', 5000, undefined, budget)).toMatchObject({ admitted: true });
+  expect(await execute('held')).toMatchObject({ status: 'busy', reason: 'file_transfer_in_progress' });
+  budget.stop('deadline');
+  expect(await execute('freed')).toMatchObject({ status: 'command' });
+});
+
 test('a long destination path never pushes the recovery fields out of a small response budget', { timeout: 60000 }, async () => {
   const f = vm(), input = localFile('data.bin', randomBytes(300));
   const nested = join(f.root, 'dst', 'a'.repeat(200), 'b'.repeat(200), 'c'.repeat(200), 'd'.repeat(200));
