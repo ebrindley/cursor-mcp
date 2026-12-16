@@ -32,6 +32,8 @@ function fixture(maxBytes = 65536, maxResults = 32) {
   let releaseConnect: (() => void) | undefined;
   let holdSpawn = false;
   let releaseSpawn: (() => void) | undefined;
+  let holdTerminate = false;
+  let releaseTerminate: (() => void) | undefined;
   // Each connect returns its own peer, as the real connector does, so a superseded one is visible.
   const newPeer = () => {
     const state = { closed: false };
@@ -54,7 +56,10 @@ function fixture(maxBytes = 65536, maxResults = 32) {
           return { ptyId: 'owned' };
         }
         if (cleanupFails) throw new TerminalFailure('gateway_disconnected');
-        if (method === 'TerminatePty') { present = false; return { success: true }; }
+        if (method === 'TerminatePty') {
+          if (holdTerminate) { holdTerminate = false; await new Promise<void>(resolve => { releaseTerminate = resolve; }); }
+          present = false; return { success: true };
+        }
         const ptys = present ? [{ ptyId: 'owned' }] : [];
         const onInventory = onNextInventory; onNextInventory = undefined; onInventory?.();
         return { ptys };
@@ -82,6 +87,7 @@ function fixture(maxBytes = 65536, maxResults = 32) {
     breakStream: (code = 'gateway_disconnected', httpStatus?: number) =>
       rejectStream!(new TerminalFailure(code, true, httpStatus ? { operation: 'AttachPty', httpStatus } : {})),
     holdSpawn: () => { holdSpawn = true; }, spawnHeld: () => releaseSpawn !== undefined, releaseSpawn: () => releaseSpawn!(),
+    holdTerminate: () => { holdTerminate = true; }, terminateHeld: () => releaseTerminate !== undefined, releaseTerminate: () => releaseTerminate!(),
     endStream: () => endStream!(),
     failConnect: (...codes: (string | TerminalFailure)[]) => connectFailures.push(...codes),
     holdConnect: () => { holdNext = true; }, connectHeld: () => releaseConnect !== undefined, releaseConnect: () => releaseConnect!(),
@@ -1276,16 +1282,63 @@ test('an expired or cancelled read wait leaves the command running', async () =>
   } finally { f.service.close(); }
 });
 
+test('untilExit ignores output and waits for the exit, and does not change the command identity', async () => {
+  const f = fixture();
+  try {
+    const waiting = f.service.handle({ ...f.request('execute'), waitMs: 5000, untilExit: true });
+    await f.started(); f.data(Buffer.from('hi'));
+    const early = await Promise.race([waiting.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('pending'), 50))]);
+    expect(early).toBe('pending');
+    f.exit(0);
+    expect(await waiting).toMatchObject({ executionEnded: true, exitCode: 0, output: 'hi' });
+    // Replays and reads with or without untilExit deduplicate and answer from the settled command.
+    expect(await f.service.handle({ ...f.request('execute'), waitMs: 5000, untilExit: false })).toMatchObject({ executionEnded: true, exitCode: 0 });
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 5000, untilExit: true })).toMatchObject({ executionEnded: true, exitCode: 0, output: 'hi' });
+  } finally { f.service.close(); }
+});
+
+test('read untilExit skips output past the offset and ends the wait on exit', async () => {
+  const f = fixture();
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    const waiting = f.service.handle({ ...f.request('read'), waitMs: 5000, untilExit: true });
+    await new Promise(resolve => setTimeout(resolve, 20)); f.data(Buffer.from('hi'));
+    const early = await Promise.race([waiting.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('pending'), 50))]);
+    expect(early).toBe('pending');
+    f.exit(0);
+    expect(await waiting).toMatchObject({ executionEnded: true, exitCode: 0, output: 'hi' });
+  } finally { f.service.close(); }
+});
+
+test('read untilExit keeps waiting through cleanup after a cancel and returns once termination finishes', async () => {
+  const f = fixture();
+  try {
+    await f.service.handle(f.request('execute')); await f.started();
+    f.holdTerminate();
+    await f.service.handle(f.request('cancel'));
+    await vi.waitFor(() => expect(f.terminateHeld()).toBe(true));
+    // A plain wait returns once the command is cleaning up; untilExit stays pending until termination ends.
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 5000 })).toMatchObject({ state: 'cleaning' });
+    const waiting = f.service.handle({ ...f.request('read'), waitMs: 5000, untilExit: true });
+    const early = await Promise.race([waiting.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('pending'), 50))]);
+    expect(early).toBe('pending');
+    f.releaseTerminate();
+    expect(await waiting).toMatchObject({ state: 'finished', reason: 'cancel_requested' });
+  } finally { f.service.close(); }
+});
+
 test('execute waitMs returns on first output, and bad waits submit nothing', async () => {
   const f = fixture();
   try {
     for (const waitMs of [-1, 10001, 1.5])
       expect(await f.service.handle({ ...f.request('execute'), waitMs })).toMatchObject({ status: 'invalid_request', commandOutcome: 'not_submitted' });
-    expect(await f.service.handle({ ...f.request('read'), waitMs: 10001 })).toMatchObject({ status: 'not_retained' });
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 40001 })).toMatchObject({ status: 'not_retained' });
     const waiting = f.service.handle({ ...f.request('execute'), waitMs: 5000 });
     await f.started(); f.data(Buffer.from('first'));
     expect(await waiting).toMatchObject({ state: 'running', commandOutcome: 'unknown', output: 'first' });
-    expect(await f.service.handle({ ...f.request('read'), waitMs: 10001 })).toMatchObject({ status: 'invalid_request' });
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 40001 })).toMatchObject({ status: 'invalid_request' });
+    // Read's longer cap does not widen execute's.
+    expect(await f.service.handle({ ...f.request('read'), waitMs: 10001 })).toMatchObject({ status: 'command' });
     f.exit(0); await f.finished();
   } finally { f.service.close(); }
 });
@@ -1343,7 +1396,9 @@ test('wait, offset and fingerprint arguments reach the tools with their document
     const { tools } = await client.listTools();
     const props = (name: string) => (tools.find(tool => tool.name === name)?.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
     expect(props('cursor_terminal_execute').waitMs).toMatchObject({ maximum: 10000, default: 0 });
-    expect(props('cursor_terminal_read').waitMs).toMatchObject({ maximum: 10000, default: 0 });
+    expect(props('cursor_terminal_read').waitMs).toMatchObject({ maximum: 40000, default: 0 });
+    expect(props('cursor_terminal_execute').untilExit).toMatchObject({ type: 'boolean', default: false });
+    expect(props('cursor_terminal_read').untilExit).toMatchObject({ type: 'boolean', default: false });
     expect(props('cursor_terminal_execute').expectedMachineFingerprint).toMatchObject({ type: 'string' });
     expect(props('cursor_terminal_read').outputOffset?.maximum).toBeGreaterThan(65536);
   } finally { await client.close(); await server.close(); }

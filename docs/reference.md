@@ -1043,6 +1043,14 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.28.0
+
+`cursor_terminal_execute` and `cursor_terminal_read` accept `untilExit`. When true, the wait
+ignores new output and returns once the command has exited or finished stopping after a
+timeout or cancel, or when `waitMs` runs out, so a command that takes half a minute no longer
+needs a read every 10 seconds. Read's `waitMs` maximum rises from 10,000 to 40,000;
+execute's stays at 10,000. Nothing else changes.
+
 ### Changes in 0.27.1
 
 A bulk delete whose answer was lost now reads the agent up to three times over about a

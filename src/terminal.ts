@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { HeadTailOutput, machineFingerprint, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_WAIT_MS } from './terminal-output.js';
+import { HeadTailOutput, machineFingerprint, MAX_OUTPUT_CODE_POINTS, MAX_TERMINAL_READ_WAIT_MS, MAX_TERMINAL_WAIT_MS } from './terminal-output.js';
 import { createWaitScope, within, sleep, WaitStoppedError, type WaitScope } from './wait.js';
 import { independently, requestScope, withWaitScope } from './request-context.js';
 import { object, TerminalFailure, type TerminalConnector, type TerminalPeer, failureFields } from './terminal-gateway.js';
 
 export type TerminalRequest = { operation: string; sessionId?: string; commandId?: string; command?: string;
-  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number; forget?: boolean;
+  timeoutMs?: number; outputOffset?: number; outputLimit?: number; waitMs?: number; untilExit?: boolean; forget?: boolean;
   expectedMachineFingerprint?: string };
 type Command = {
   commandId: string; digest: string; state: string; commandOutcome: 'not_submitted' | 'unknown' | 'ended';
@@ -275,19 +275,19 @@ export class TerminalService {
       if (request.operation === 'cancel' && request.forget === true) return this.forget(op);
       const offset = request.outputOffset ?? 0, limit = request.outputLimit ?? 2000, wait = request.waitMs ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_CODE_POINTS ||
-        !Number.isInteger(wait) || wait < 0 || wait > MAX_TERMINAL_WAIT_MS) return { status: 'invalid_request' };
+        !Number.isInteger(wait) || wait < 0 || wait > MAX_TERMINAL_READ_WAIT_MS) return { status: 'invalid_request' };
       if (request.operation === 'cancel' && op.state === 'finished' &&
         (op.cleanup === 'termination_unconfirmed' || op.cleanup === 'identity_unknown') && !this.closed) {
         await independently(() => this.retryCleanup(op));
       } else if (request.operation === 'cancel' && op.state !== 'finished' && op.state !== 'cleaning') {
         op.cancelRequested = true; op.wake?.('cancel_requested');
       }
-      // Early return on output past the requested offset or once the command has stopped running.
-      if (request.operation === 'read') await this.waitFor(op, () => this.settledForWait(op) || op.output.length > offset, wait);
+      // Early return on output past the requested offset or once the command has stopped running; untilExit ignores output.
+      if (request.operation === 'read') await this.waitFor(op, () => this.waitDone(op, request.untilExit === true) || (request.untilExit !== true && op.output.length > offset), wait);
       return this.snapshot(op, offset, limit);
     }
     const { command, commandId, timeoutMs, expectedMachineFingerprint: expected } = request;
-    const wait = request.waitMs ?? 0;
+    const wait = request.waitMs ?? 0, until = request.untilExit === true;
     // Reject oversized source before recording or submitting a command.
     const commandBytes = typeof command === 'string' ? Buffer.byteLength(command) : 0;
     if (commandBytes > MAX_COMMAND_BYTES) return { status: 'invalid_request', commandOutcome: 'not_submitted',
@@ -297,10 +297,10 @@ export class TerminalService {
       !Number.isInteger(timeoutMs) || timeoutMs! < 1 || timeoutMs! > 300000 ||
       !Number.isInteger(wait) || wait < 0 || wait > MAX_TERMINAL_WAIT_MS ||
       (expected !== undefined && (typeof expected !== 'string' || !/^[0-9a-f]{16}$/.test(expected)))) return { status: 'invalid_request', commandOutcome: 'not_submitted' };
-    // The expectation is part of the request's identity; waitMs only shapes this response.
+    // The expectation is part of the request's identity; waitMs and untilExit only shape this response.
     const digest = createHash('sha256').update(JSON.stringify(expected === undefined ? [command, timeoutMs] : [command, timeoutMs, expected])).digest('hex');
     const previous = this.results.get(commandId);
-    if (previous) return previous.digest === digest ? this.observeStart(previous, wait, false) : { status: 'command_id_conflict' };
+    if (previous) return previous.digest === digest ? this.observeStart(previous, wait, false, until) : { status: 'command_id_conflict' };
     const gone = this.released.get(commandId);
     if (gone) return gone.digest === digest ? this.releasedResult(commandId, gone) : { status: 'command_id_conflict' };
     if (this.closed) return { status: 'closed', commandOutcome: 'not_submitted' };
@@ -318,12 +318,13 @@ export class TerminalService {
     if (lease) this.lease = lease;
     // An MCP request's signal is intentionally not the lifetime of the accepted command.
     void independently(() => this.run(op, command, timeoutMs!));
-    return this.observeStart(op, wait, true);
+    return this.observeStart(op, wait, true, until);
   }
 
   /** The execute response for a new or replayed request: an expected machine is checked before submission, so wait for
-   *  that verdict rather than report a bare `starting`, then for first output or the end, up to `wait`. */
-  private async observeStart(op: Command, wait: number, creator: boolean) {
+   *  that verdict rather than report a bare `starting`, then for first output or the end, up to `wait`; `untilExit`
+   *  waits for the end alone. */
+  private async observeStart(op: Command, wait: number, creator: boolean, untilExit: boolean) {
     if (op.expectedFingerprint) {
       try { await this.waitFor(op, () => op.machineId !== undefined || op.state === 'finished', 30000); }
       finally {
@@ -331,7 +332,7 @@ export class TerminalService {
         if (creator && op.machineId === undefined && op.state !== 'finished' && !op.cancelRequested) { op.cancelRequested = true; op.wake?.('cancel_requested'); }
       }
     }
-    await this.waitFor(op, () => this.settledForWait(op) || op.output.length > 0, wait);
+    await this.waitFor(op, () => this.waitDone(op, untilExit) || (!untilExit && op.output.length > 0), wait);
     return this.snapshot(op);
   }
 
@@ -355,6 +356,9 @@ export class TerminalService {
 
   /** No more output will arrive: the process ended or the command left running. */
   private settledForWait(op: Command) { return op.executionEnded || (op.state !== 'starting' && op.state !== 'running'); }
+
+  /** `untilExit` also waits out `cleaning`, so a timed-out or cancelled command is reported only after its termination ends. */
+  private waitDone(op: Command, untilExit: boolean) { return untilExit ? op.executionEnded || op.state === 'finished' : this.settledForWait(op); }
 
   /** Run one server-owned command and return its whole retained output. `expectedFingerprint` is a `machineFingerprint`:
    *  the command is refused before submission unless the connected machine matches it, which pins a transfer to the
@@ -608,7 +612,7 @@ export class TerminalService {
     } else {
       op.cleanup = cleanup === 'empty_inventory' ? 'process_not_listed' : cleanup;
     }
-    op.state = 'finished';
+    op.state = 'finished'; this.notify(op);
   }
 
   private async terminate(op: Command): Promise<string> {

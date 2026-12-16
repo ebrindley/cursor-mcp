@@ -5,8 +5,12 @@ import { sanitizeDeep, structuredCost } from './tools/result.js';
 /** Requested Unicode code points; retained output and response budgets stay byte-based. */
 export const MAX_OUTPUT_CODE_POINTS = 16384;
 
-/** Longest wait a terminal read or execute may request. Each layer's 45 s request budget covers it. */
+/** Longest wait a terminal execute may request. Execute may first spend up to 30 s on the machine check, so this stays
+ *  within each layer's 45 s request budget. */
 export const MAX_TERMINAL_WAIT_MS = 10000;
+
+/** Longest wait a terminal read may request. Read does no work before its wait, so it can use most of the 45 s budget. */
+export const MAX_TERMINAL_READ_WAIT_MS = 40000;
 
 /** Share of a command's retained bytes kept from the start; the rest is the most recent output. */
 const HEAD_SHARE = 0.25;
