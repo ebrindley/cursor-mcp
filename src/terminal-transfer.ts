@@ -223,7 +223,7 @@ export async function downloadRemote(env: TransferEnv, pinned: Pinned, report: R
     const command = [
       `F=${file}`,
       `printf 'XFER data ${index} '`,
-      `dd if="$F" bs=${DOWNLOAD_CHUNK_BYTES} skip=${index} count=1 2>/dev/null | base64 | tr -d '\\n\\r'`,
+      `dd if="$F" bs=${DOWNLOAD_CHUNK_BYTES} skip=${index} count=1 2>/dev/null | head -c ${expected} | base64 | tr -d '\\n\\r'`,
       `printf '\\n'`,
       // Best effort: a sleep that takes only whole seconds falls back to one, and the pause never sets the exit status.
       `sleep ${TRANSFER_TUNING.flushSeconds} 2>/dev/null || sleep 1 2>/dev/null || :`,
@@ -452,7 +452,7 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
     `[ -r "$F" ] || { echo "XFER pre remote_not_readable"; exit 0; }`,
     `n=$(wc -c < "$F" | tr -d ' ')`,
     `[ "$n" -le ${settings.maxFileBytes} ] || { echo "XFER pre remote_file_too_large $n"; exit 0; }`,
-    `h=$(sha256sum < "$F" | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
+    `h=$(head -c "$n" < "$F" | sha256sum | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (!pre.ok) return new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).unfinished(pre.reason);
   if (pre.fields[1] === 'directory') return await getFolder(env, pinned, { settings, remote, localPath: args.localPath });

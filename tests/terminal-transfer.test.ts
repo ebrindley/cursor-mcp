@@ -481,6 +481,17 @@ test('a download whose content changes mid-transfer fails the digest and writes 
   expect(readdirSync(downloads())).toEqual([]);
 });
 
+test('a download of a file that only grows copies the bytes the preflight measured', { timeout: 60000 }, async () => {
+  const f = vm(), bytes = randomBytes(DOWNLOAD_CHUNK_BYTES + 100);
+  writeFileSync(f.remote('log.bin'), bytes);
+  f.hooks.beforeRun = command => {
+    if (command.includes('XFER data 1')) appendFileSync(f.remote('log.bin'), randomBytes(500));
+  };
+  const got = await getFile(f.env(), { settings: S(), remotePath: f.remote('log.bin') });
+  expect(got).toMatchObject({ status: 'transferred', bytes: bytes.length });
+  expect(readFileSync((got as { localPath: string }).localPath).equals(bytes)).toBe(true);
+});
+
 test('tools register only with the grants execute needs, and put and get run through the MCP surface', { timeout: 60000 }, async () => {
   const f = vm(), bytes = randomBytes(UPLOAD_CHUNK_BYTES + 7), input = localFile('data.bin', bytes);
   const names = (policy: Record<string, unknown>) =>

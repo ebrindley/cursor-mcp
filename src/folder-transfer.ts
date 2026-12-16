@@ -120,7 +120,7 @@ function listCommand(remote: string, listing: string, settings: FileSettings): s
     `    n=$(wc -c < "$p" | tr -d ' ')`,
     `    [ "$n" -le "$MS" ] || drop "file_too_large $e"`,
     `    nb=$((nb+n)); [ "$nb" -le "$MB" ] || drop too_large`,
-    `    h=$(sha256sum < "$p" | cut -d' ' -f1)`,
+    `    h=$(head -c "$n" < "$p" | sha256sum | cut -d' ' -f1)`,
     `    echo "f $n $h $e" >&3`,
     `  else ns=$((ns+1)); [ "$ns" -le 20 ] && echo "s $e" >&3`,
     `  fi`,
