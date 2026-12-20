@@ -14,12 +14,8 @@
  *     keep the `artifacts/` prefix and are what `cursor_get_artifact_url` wants
  *     back, unchanged.
  *
- * Download is deliberately two steps, matching the API: this server hands back the
- * presigned URL and stops. It does not fetch the bytes. Fetching them would mean a
- * second transport path to a different origin, with a content type we do not know
- * and a size the API does not tell us in advance -- and the existing client
- * refuses any off-origin request precisely so the Authorization header cannot
- * follow an API-supplied URL somewhere else. The caller downloads it.
+ * Only the URL tool returns the presigned credential. Inline reads use a
+ * separate storage request and never send the Cursor key to the storage host.
  */
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -134,6 +130,25 @@ export function registerArtifactTools(
         },
         policy,
       });
+    },
+  });
+
+  define({
+    name: "cursor_read_artifact",
+    config: {
+      title: "Cursor Cloud: read text artifact",
+      description: "Read a small UTF-8 report or log by exact path from cursor_list_artifacts. Files belong to the agent and can predate the run.",
+      inputSchema: { agentId: AgentId, path: z.string().min(1) },
+      outputSchema: { text: z.string().optional() },
+      annotations: READ,
+    },
+    handler: async (args: { agentId: string; path: string }) => {
+      await scope.assert(args.agentId);
+      const route = `/v1/agents/${seg(args.agentId)}/artifacts/download`;
+      const { url } = await client.get(route, ArtifactUrlSchema, { query: { path: args.path } });
+      const text = await client.readArtifactText(url, Math.min(policy.maxResponseBytes, 256 * 1024));
+      const source = "agent artifact";
+      return ok({ source, text, structured: {}, fenced: { text: { source, text } }, policy });
     },
   });
 

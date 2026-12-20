@@ -140,6 +140,35 @@ export class CursorClient {
     return this.#send("GET", path, schema, options, true);
   }
 
+  /** A presigned URL is the only credential for the separate storage request. */
+  async readArtifactText(signedUrl: string, maxBytes: number): Promise<string> {
+    let url: URL;
+    try { url = new URL(signedUrl); } catch { throw new CursorContractError("Invalid artifact URL"); }
+    if (url.protocol !== "https:" || url.username || url.password || url.port ||
+        !/^(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/.test(url.hostname)) {
+      throw new CursorContractError("Expected an HTTPS S3 artifact URL");
+    }
+    const scope = createWaitScope({ timeoutMs: this.#timeoutMs, parent: currentRequestScope(), signal: currentRequestSignal() });
+    let response: Response | undefined;
+    try {
+      response = await within(scope, () => this.#fetch(url, {
+        method: "GET", credentials: "omit", redirect: "error", signal: scope.signal,
+        headers: { "Accept-Encoding": "identity" },
+      }));
+      if (response.status !== 200) throw new CursorContractError(`Artifact download returned HTTP ${response.status}`);
+      const body = response;
+      return await within(scope, () => this.#readBody(body, "GET", "artifact", scope.signal, maxBytes, true));
+    } catch (error) {
+      if (scope.stopReason() !== undefined) throw new CursorTransportError("Artifact read cancelled or timed out");
+      if (error instanceof CursorContractError) throw error;
+      // Fetch errors may include the signed query string.
+      throw new CursorTransportError("Artifact download failed. Check the artifact path and availability.");
+    } finally {
+      scope.dispose();
+      void response?.body?.cancel().catch(() => {});
+    }
+  }
+
   /** One bounded stream read. Never reconnect or retry internally. */
   async tailRun(path: string, options: {
     durationMs: number; maxBytes: number; lastEventId?: string; signal?: AbortSignal; deadlineSignal?: AbortSignal;
@@ -566,7 +595,7 @@ export class CursorClient {
    * Describe a failure without echoing it. A fetch error can carry the full
    * request, headers included, in its message or cause.
    */
-  async #readBody(response: Response, method: Method, path: string, signal?: AbortSignal, limit: number = MAX_BODY_BYTES): Promise<string> {
+  async #readBody(response: Response, method: Method, path: string, signal?: AbortSignal, limit: number = MAX_BODY_BYTES, requireText = false): Promise<string> {
     const declared = Number(response.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > limit) {
       // Release the connection rather than leaving an unread body pinning a
@@ -597,7 +626,13 @@ export class CursorClient {
       }
       chunks.push(value);
     }
-    return Buffer.concat(chunks).toString("utf8");
+    const bytesRead = Buffer.concat(chunks);
+    if (!requireText) return bytesRead.toString("utf8");
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytesRead);
+      if (!text.includes("\0")) return text;
+    } catch { /* Invalid UTF-8. */ }
+    throw new CursorContractError("Expected a UTF-8 text artifact. Use cursor_get_artifact_url for binary files.");
     } finally { signal?.removeEventListener("abort", cancel); reader.releaseLock(); }
   }
 

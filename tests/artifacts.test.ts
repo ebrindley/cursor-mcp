@@ -10,7 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CursorClient } from "../src/client.js";
+import { CursorClient, withRequestSignal } from "../src/client.js";
 import { AgentScope } from "../src/agent-scope.js";
 import { activeProfile } from "../src/config.js";
 import type { Policy } from "../src/config.js";
@@ -108,7 +108,7 @@ describe("cursor_list_artifacts", () => {
 });
 
 describe("cursor_get_artifact_url", () => {
-  it("refuses artifacts for an agent outside the active profile", async () => {
+  it.each(["cursor_get_artifact_url", "cursor_read_artifact"])("refuses %s outside the active profile", async name => {
     fetchImpl.mockResolvedValue(
       json({
         id: "bc-1",
@@ -124,7 +124,7 @@ describe("cursor_get_artifact_url", () => {
       profiles: { p: { repos: ["ExampleOrg/ExampleRepo"], tools: ["read:*"] } },
     }, true);
     const result = await client.callTool({
-      name: "cursor_get_artifact_url",
+      name,
       arguments: { agentId: "bc-1", path: "artifacts/shot.png" },
     });
     expect(result.isError).toBe(true);
@@ -181,5 +181,59 @@ describe("cursor_get_artifact_url", () => {
     expect(String(fetchImpl.mock.calls[0]![0])).toContain(
       "/v1/agents/bc-1/artifacts/download?path=..%2F..%2Fetc%2Fpasswd",
     );
+  });
+});
+
+describe("cursor_read_artifact", () => {
+  const url = "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/report?sig=private";
+  const request = { name: "cursor_read_artifact", arguments: { agentId: "bc-1", path: "artifacts/report.txt" } };
+
+  it("returns fenced text without credentials or redirect following", async () => {
+    fetchImpl.mockResolvedValueOnce(json({ url })).mockResolvedValueOnce(new Response("test report"));
+    const client = await connect(fetchImpl, policy(["read:*"]));
+    const result = await client.callTool(request);
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain("test report");
+    expect(result.structuredContent).toMatchObject({ text: expect.stringContaining("test report") });
+    expect(JSON.stringify(result)).not.toContain("sig=private");
+    const init = fetchImpl.mock.calls[1]![1]!;
+    expect(init).toMatchObject({ redirect: "error", credentials: "omit" });
+    expect(new Headers(init.headers).has("authorization")).toBe(false);
+  });
+
+  it("refuses an unexpected storage host before fetching", async () => {
+    fetchImpl.mockResolvedValueOnce(json({ url: url.replace(".com/", ".com.example/") }));
+    const client = await connect(fetchImpl, policy(["read:*"]));
+    expect((await client.callTool(request)).isError).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    new Response("x", { headers: { "content-length": "32769" } }),
+    new Response("x".repeat(32769)),
+    new Response(new Uint8Array([255])),
+    new Response("redirect", { status: 302 }),
+  ])("refuses oversized, binary and redirected bodies %#", async response => {
+    fetchImpl.mockResolvedValueOnce(json({ url })).mockResolvedValueOnce(response);
+    const client = await connect(fetchImpl, policy(["read:*"]));
+    const result = await client.callTool(request);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("sig=private");
+  });
+
+  it("cancels a pending storage read with the request", async () => {
+    const abort = new AbortController();
+    const stream = new ReadableStream<Uint8Array>({ pull() { abort.abort(); } }, { highWaterMark: 0 });
+    fetchImpl.mockResolvedValueOnce(new Response(stream));
+    const cursor = new CursorClient({ apiKey: "dummy", fetchImpl });
+    await expect(withRequestSignal(abort.signal, () => cursor.readArtifactText(url, 1024))).rejects.toThrow(/cancelled/);
+  });
+
+  it("conceals the signed URL on transport failure", async () => {
+    fetchImpl.mockResolvedValueOnce(json({ url })).mockRejectedValueOnce(new Error(url));
+    const client = await connect(fetchImpl, policy(["read:*"]));
+    const result = await client.callTool(request);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("sig=private");
   });
 });

@@ -96,6 +96,7 @@ const EXPECTED_READ_ONLY_TOOLS = [
   "cursor_list_runs",
   "cursor_list_workspace_controls",
   "cursor_plan_agent_cleanup",
+  "cursor_read_artifact",
   "cursor_tail_run",
   "cursor_validate_environment_definition",
   "cursor_wait_run",
