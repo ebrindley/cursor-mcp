@@ -293,7 +293,7 @@ export function registerEnvironmentDefinitionTools(
     config: {
       title: "Cursor Cloud: inspect environment definition",
       description:
-        "Locally inspect a Cloud Agent environment definition; launches nothing. Covers install and start, terminals, " +
+        "Locally inspect a Cloud Agent environment definition; launches nothing. Covers platform, virtualization, baseInstall, install and start, terminals, " +
         "ports, MCP policy, container build paths, and snapshot input. Scripts are digests.",
       inputSchema: { definition: DefinitionInput },
       outputSchema: {
@@ -311,7 +311,9 @@ export function registerEnvironmentDefinitionTools(
         const normalized = normalizeDefinition(result.definition);
         structured.normalized = normalized;
         lines.push(
-          `install=${normalized.install === null ? "none" : normalized.install.digest}  ` +
+          `platform=${normalized.platform}  virtualization=${normalized.virtualization}  ` +
+            `baseInstall=${normalized.baseInstall?.digest ?? "none"}  ` +
+            `install=${normalized.install === null ? "none" : normalized.install.digest}  ` +
             `start=${normalized.start === null ? "none" : normalized.start.digest}  ` +
             `terminals=${normalized.terminals.length}  ports=${normalized.ports.length}  ` +
             `mcp=${normalized.mcp.policy}  ` +

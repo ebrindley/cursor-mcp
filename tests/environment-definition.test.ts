@@ -831,3 +831,17 @@ describe("synchronization request", () => {
     expect(JSON.stringify(request)).not.toContain("npm ci");
   });
 });
+
+it("inspects build setup without exposing its script in summaries or diffs", () => {
+  const baseInstall = "echo private-bootstrap";
+  const result = validateDefinition({ text: JSON.stringify({ platform: "windows", virtualization: "nested", baseInstall }),
+    source: "local-file", origin: "test" });
+  expect(result.definition).toBeDefined();
+  const normalized = normalizeDefinition(result.definition!);
+  expect(normalized).toMatchObject({ platform: "windows", virtualization: "nested", baseInstall: { digest: expect.stringMatching(/^sha256:/) } });
+  const diff = diffDefinitions({}, result.definition!);
+  expect(diff.changes).toContainEqual(expect.objectContaining({ path: "baseInstall", redacted: true }));
+  expect(JSON.stringify([normalized, diff])).not.toContain(baseInstall);
+  expect(EnvironmentDefinitionSchema.safeParse({ platform: "macos" }).success).toBe(true);
+  expect(EnvironmentDefinitionSchema.safeParse({ virtualization: "invalid" }).success).toBe(false);
+});

@@ -5,7 +5,7 @@
  * This module is local and generic. It never calls Cursor, never writes a
  * caller's repository, and holds no customer, repository, or runtime list. Its
  * authority is `repo-commit` plus the documented environment contract reviewed
- * at https://cursor.com/schemas/environment.schema.json on 2026-09-07, and
+ * at https://cursor.com/schemas/environment.schema.json on 2026-12-20, and
  * nothing here persists a definition -- see `docs/environment-save-persistence.md`.
  *
  * Three result classes stay separate, because a caller acts on each differently:
@@ -115,6 +115,9 @@ export const ContainerBuildSchema = z.strictObject({
 export const EnvironmentDefinitionSchema = z.strictObject({
   name: z.string().optional(),
   user: z.string().optional(),
+  platform: z.enum(["ubuntu", "windows", "macos"]).optional(),
+  virtualization: z.enum(["default", "nested"]).optional(),
+  baseInstall: z.string().optional(),
   install: z.string().optional(),
   start: z.string().optional(),
   repositoryDependencies: z.array(z.string()).optional(),
@@ -145,6 +148,9 @@ export type Terminal = z.infer<typeof TerminalSchema>;
 export const DEFINITION_PROPERTIES = [
   "name",
   "user",
+  "platform",
+  "virtualization",
+  "baseInstall",
   "install",
   "start",
   "repositoryDependencies",
@@ -310,6 +316,9 @@ export interface NormalizedTerminal {
 export interface NormalizedDefinition {
   name?: TextSummary;
   user?: TextSummary;
+  platform: NonNullable<EnvironmentDefinition["platform"]>;
+  virtualization: NonNullable<EnvironmentDefinition["virtualization"]>;
+  baseInstall: ScriptSummary | null;
   install: ScriptSummary | null;
   start: ScriptSummary | null;
   terminals: NormalizedTerminal[];
@@ -520,6 +529,9 @@ export function normalizeDefinition(
       ...(bundleUri === undefined ? {} : { bundleUri: bundleUri === true ? true : summarizeText(bundleUri) }),
       ...(extraArgs === undefined ? {} : { extraArgs: extraArgs.map(summarizeText) }),
     },
+    platform: definition.platform ?? "ubuntu",
+    virtualization: definition.virtualization ?? "default",
+    baseInstall: definition.baseInstall === undefined ? null : summarizeScript(definition.baseInstall),
     install: definition.install === undefined ? null : summarizeScript(definition.install),
     start: definition.start === undefined ? null : summarizeScript(definition.start),
     terminals: normalizeTerminals(definition),
@@ -774,6 +786,9 @@ export function analyzeSafety(
   const findings: SafetyFinding[] = [];
 
   const targets: ScriptTarget[] = [];
+  if (definition.baseInstall !== undefined) {
+    targets.push({ path: "baseInstall", script: definition.baseInstall, buildPhase: true });
+  }
   if (definition.install !== undefined) {
     targets.push({ path: "install", script: definition.install, buildPhase: true });
   }
@@ -794,11 +809,11 @@ export function analyzeSafety(
   for (const target of targets) findings.push(...scanScript(target));
 
   // Advisory, not an error: the published schema types these fields as plain
-  // strings and documents no shell mode. Only the two multi-command scripts are
+  // strings and documents no shell mode. Only the multi-command scripts are
   // judged -- a terminal command is one command, and asking it to set shell
   // options would be noise.
   for (const target of targets) {
-    if (target.path !== "install" && target.path !== "start") continue;
+    if (target.path !== "baseInstall" && target.path !== "install" && target.path !== "start") continue;
     if (!summarizeScript(target.script).strictShellMode) {
       findings.push({
         code: "STRICT_SHELL_MODE_ABSENT",
@@ -1342,6 +1357,7 @@ export interface SynchronizationRequest {
   requiresOwnerSave: boolean;
   requiresRepositoryCommit: boolean;
   definitionDigest: string;
+  baseInstallDigest?: string;
   installDigest: string | null;
   startDigest: string | null;
   safetyWarningCount: number;
@@ -1377,6 +1393,7 @@ export function buildSynchronizationRequest(args: {
     requiresOwnerSave: managedAs === "database",
     requiresRepositoryCommit: managedAs === "repository-file",
     definitionDigest: normalized.digest,
+    ...(normalized.baseInstall ? { baseInstallDigest: normalized.baseInstall.digest } : {}),
     installDigest: normalized.install?.digest ?? null,
     startDigest: normalized.start?.digest ?? null,
     safetyWarningCount: warnings,
