@@ -4332,3 +4332,49 @@ describe("cursor_vm_keep_awake", () => {
     expect(posts()).toHaveLength(0);
   });
 });
+
+describe("cursor_steer_run", () => {
+  const name = "cursor_steer_run";
+  const request = { name, arguments: { agentId: "bc-1", prompt: "redirect" } };
+  it.each([{ delivery: "queued" }, { delivery: "steered" }, { delivery: "steered", runId: "run-1" }])(
+    "reports the actual acknowledgement %j", async ack => {
+      fetchImpl.mockResolvedValueOnce(json(ack, 202));
+      const client = await connect(fetchImpl, policy([name]));
+      const result = await client.callTool(request);
+      expect(result.structuredContent).toEqual(ack);
+      const [url, init] = fetchImpl.mock.calls[0]!;
+      expect(String(url)).toMatch(/\/v1\/agents\/bc-1\/runs$/);
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ delivery: "steer", prompt: { text: "redirect" } });
+    });
+
+  it("does not bypass a model pin", async () => {
+    const p = policy(["*"]);
+    p.profiles.p!.model = "pinned";
+    const client = await connect(fetchImpl, p);
+    expect(text(await client.callTool(request))).toContain("model pin");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("accepts additional acknowledgement fields without echoing them", async () => {
+    fetchImpl.mockResolvedValueOnce(json({ delivery: "queued", queuedAt: "timestamp" }, 202));
+    const client = await connect(fetchImpl, policy([name]));
+    expect((await client.callTool(request)).structuredContent).toEqual({ delivery: "queued" });
+  });
+
+  it("reports feature unavailability without falling back", async () => {
+    fetchImpl.mockResolvedValueOnce(json({ error: { code: "feature_unavailable", message: "Steering unavailable" } }, 403));
+    const client = await connect(fetchImpl, policy([name]));
+    const result = await client.callTool(request);
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("403");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("never retries an ambiguous submission or starts a fallback run", async () => {
+    fetchImpl.mockResolvedValueOnce(json({}, 503));
+    const client = await connect(fetchImpl, policy([name]));
+    expect(text(await client.callTool(request))).toContain("Do not resend");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});

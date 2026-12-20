@@ -86,6 +86,11 @@ import { defineTool } from "./register.js";
 import { fitsStructuredResponse, ok, structuredCost, type FencedField } from "./result.js";
 import type { TerminalStatusProbe } from "./terminal.js";
 
+const SteerResponse = z.discriminatedUnion("delivery", [
+  z.object({ delivery: z.literal("steered"), runId: z.string().min(1).optional() }),
+  z.object({ delivery: z.literal("queued") }),
+]);
+
 const FollowUpSchema = z.enum(["accepted", "refused", "unknown"]);
 
 const PrUrlArg = z
@@ -1467,6 +1472,31 @@ export function registerAgentTools(
         },
         policy,
       });
+    },
+  });
+
+  define({
+    name: "cursor_steer_run",
+    config: {
+      title: "Cursor Cloud: steer an agent",
+      description: "Redirect an agent's running turn. May queue a new paid run instead. Never retry an uncertain submission automatically.",
+      inputSchema: { agentId: AgentId, prompt: z.string().trim().min(1) },
+      outputSchema: { delivery: z.enum(["steered", "queued"]), runId: z.string().optional() },
+      annotations: CREATE,
+    },
+    handler: async (args: { agentId: string; prompt: string }) => {
+      if (profile?.model !== undefined) {
+        throw new PolicyError("Steering cannot enforce the profile's model pin. Use cursor_create_run when idle.");
+      }
+      await scope.assert(args.agentId);
+      const path = `/v1/agents/${seg(args.agentId)}/runs`;
+      const result = await withUsageGuidance(() => withFollowupRecovery(args.agentId, () =>
+        client.post(path, SteerResponse, { body: { prompt: { text: args.prompt }, delivery: "steer" } }),
+        "steer"));
+      const text = result.delivery === "queued"
+        ? "Queued for the next run. Check cursor_list_runs. Do not resend."
+        : `Steered${result.runId ? " run " + result.runId : ""}. The prompt may start the next run if the turn ends first.`;
+      return ok({ source: `POST ${path}`, text, structured: result, policy });
     },
   });
 

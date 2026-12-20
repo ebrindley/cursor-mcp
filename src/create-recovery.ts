@@ -32,19 +32,21 @@ export async function withCreateRecovery<T>(agentId: string, create: () => Promi
 }
 
 /** A follow-up has a known agent, but its new run ID may be lost with the acknowledgement. */
-export async function withFollowupRecovery<T>(agentId: string, send: () => Promise<T>): Promise<T> {
+export async function withFollowupRecovery<T>(agentId: string, send: () => Promise<T>, kind: "follow-up" | "steer" = "follow-up"): Promise<T> {
   try {
     return await send();
   } catch (error) {
-    const guidance = `Agent ${agentId}. Inspect cursor_list_runs, then cursor_get_run for a candidate before resending. ` +
+    const guidance = kind === "steer"
+      ? `Agent ${agentId}. Steering delivery is uncertain. Do not resend automatically. Inspect cursor_list_runs and run activity. `
+      : `Agent ${agentId}. Inspect cursor_list_runs, then cursor_get_run for a candidate before resending. ` +
       "Concurrent runs can make attribution uncertain. ";
     if (error instanceof CursorCancelledError) throw new CursorCancelledError(guidance + error.message);
     if (error instanceof CursorTransportError) throw new CursorTransportError(guidance + error.message);
     if (error instanceof CursorContractError) {
-      throw new CursorContractError(guidance + "The follow-up outcome is unknown. " + error.message);
+      throw new CursorContractError(guidance + `The ${kind} outcome is unknown. ` + error.message);
     }
     if (error instanceof CursorApiError && error.status >= 500 && error.classification !== USAGE_LIMITED_CLASS) {
-      throw new CursorApiError(error.status, guidance + "The follow-up outcome is unknown. " + error.message,
+      throw new CursorApiError(error.status, guidance + `The ${kind} outcome is unknown. ` + error.message,
         error.code, error.retryAfterMs, error.classification);
     }
     throw error;
