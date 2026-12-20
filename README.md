@@ -62,7 +62,7 @@ it. See [installation and updates][setup] for client selection and local pinning
 
 ### 2. Provide your API key
 
-Create a [Cursor API key](https://cursor.com/dashboard/api) and export it as
+Create a [Cursor API key](https://grok.com/dashboard/api-keys) and export it as
 `CURSOR_API_KEY` in the terminal where you will run doctor and start your CLI
 client. Keep the key out of this checkout and shared configuration. The server
 does not load `.env` files itself. Desktop clients may need their own

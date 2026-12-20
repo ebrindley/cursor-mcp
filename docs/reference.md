@@ -336,8 +336,10 @@ which this server does not do.
 | `cursor_export_run` | `GET /v1/agents/{id}/runs/{runId}` then `.../stream`, whole replay to disk | yes, writes local files; needs a configured export root |
 | `cursor_get_usage` | `GET /v1/agents/{id}/usage` | |
 | `cursor_list_artifacts` | `GET /v1/agents/{id}/artifacts` | |
+| `cursor_read_artifact` | `GET /v1/agents/{id}/artifacts/download` then a bounded HTTPS S3 read | |
 | `cursor_get_artifact_url` | `GET /v1/agents/{id}/artifacts/download` | |
 | `cursor_create_agent` | `POST /v1/agents` | yes |
+| `cursor_steer_run` | `POST /v1/agents/{id}/runs` with `delivery: "steer"` | yes, may queue a paid follow-up |
 | `cursor_create_run` | `POST /v1/agents/{id}/runs` | yes |
 | `cursor_vm_keep_awake` | one `cursor_vm_status` read (`terminalBefore`), one `POST /v1/agents/{id}/runs` with a fixed minimal prompt and no `mode`, a poll of that run, a second terminal status read (`terminal`), and a usage read for a finished run; `terminalBefore`, `terminal` and `usage` are `null` when unavailable | yes, starts paid agent work |
 | `cursor_cancel_run` | `POST /v1/agents/{id}/runs/{runId}/cancel` | yes |
@@ -847,13 +849,21 @@ field list, though current SDK documentation models it. `rawCostCents` and
 `chargedCents` are surfaced per run and in total. `detail: true` includes token components. It is reported when present and omitted when absent — never defaulted to zero,
 because "this cost nothing" is the one wrong answer about money.
 
+**Steering.** Grant `cursor_steer_run` explicitly or through `*`. Send only
+`agentId` and `prompt`. Cursor targets the agent's current turn, so a late
+message can start another paid run. `steered` may include a run ID and
+`queued` never does. After an uncertain response, check activity and
+`cursor_list_runs` before considering another submission. Model-pinned
+profiles cannot steer because the API rejects model selection. Ordinary
+follow-ups never switch to steering automatically.
+
 **Artifacts are not your code changes.** Code lands on the run's branch or PR.
 `artifacts/` holds what the agent deliberately wrote there — a saved diff, a log, a
-screenshot. Download is two steps, matching the API: `cursor_get_artifact_url` returns a
-15-minute presigned URL and stops. This server does not fetch the bytes, because that would
-mean a second transport path to a different origin, and the client refuses off-origin
-requests precisely so the `Authorization` header cannot follow an API-supplied URL
-elsewhere. **That URL is itself a bearer credential for the object** — do not pass it to a
+screenshot. Pass an exact listed path to `cursor_read_artifact` for a UTF-8 report
+up to the smaller of `maxResponseBytes` and 256 KiB. The tool rejects oversized
+downloads, fences the text and labels output clipping. It writes no files and
+sends no Cursor credentials to S3. Explicit tool lists need the new name.
+For binary or larger files, `cursor_get_artifact_url` returns a 15-minute presigned URL. **That URL is itself a bearer credential for the object** — do not pass it to a
 third-party fetcher and do not paste it anywhere durable.
 
 To collect a job's deliverables with no terminal access: ask the job, in its prompt, to
@@ -902,6 +912,13 @@ export queues behind the one that is streaming to bound API pressure, and a fift
 waiter is refused. See
 [the export contract](run-export.md) for the byte boundary, the collision rules, and
 what "complete" does and does not claim.
+
+### Environment platform and build setup
+
+The [environment schema](https://cursor.com/schemas/environment.schema.json) defaults to Ubuntu and default virtualization.
+Windows and macOS require preview access. Linux and Windows can request nested virtualization.
+`baseInstall` runs after checkout and before `install` during a Build and must terminate.
+Inspection summarizes it by digest. Local validation cannot confirm account eligibility.
 
 ### Recovering evidence from a stopped run
 

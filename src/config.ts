@@ -580,7 +580,7 @@ export function readApiKey(env = process.env): string {
   const key = env.CURSOR_API_KEY?.trim();
   if (!key) {
     throw new ConfigError(
-      "CURSOR_API_KEY is not set. Create a key at https://cursor.com/dashboard/api " +
+      "CURSOR_API_KEY is not set. Create a key at https://grok.com/dashboard/api-keys " +
         "and export it in the environment that launches this server.",
     );
   }

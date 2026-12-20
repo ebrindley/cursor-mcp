@@ -5,7 +5,10 @@ Baseline checked on 2026-08-28; environment and Build REST coverage updated on
 and rate limits rechecked on 2026-10-14. OpenAPI paths and fields, steering, Build
 and secret writes, SDK pin, local CLI command table, and the docs-site redirect
 rechecked on 2026-12-05 (the Cloud MCP census and rate-limit measurements were not
-repeated). This document is organized by Cursor capability,
+repeated). On 2026-12-20 we compared the [current OpenAPI](https://docs.grok.com/build/agents-window/cloud-agents-openapi.yaml)
+(41 paths, 56 operations) with the [older mirror](https://cursor.com/docs-static/cloud-agents-openapi.yaml)
+(34 paths, 46 operations). All seven additional paths cover Project membership,
+access, invites or chats. This document is organized by Cursor capability,
 not by transport. It records what implementers can rely on now and which lifecycle
 questions still require bounded discovery. The caller-facing architecture that
 consumes these labels is [lifecycle-architecture.md](./lifecycle-architecture.md).
@@ -46,7 +49,7 @@ readback.
 |---|---|
 | Cloud Agents overview | <https://cursor.com/docs/cloud-agent> |
 | API endpoints | <https://cursor.com/docs/cloud-agent/api/endpoints> |
-| OpenAPI | <https://cursor.com/docs-static/cloud-agents-openapi.yaml> |
+| OpenAPI | <https://docs.grok.com/build/agents-window/cloud-agents-openapi.yaml> |
 | Environment setup | <https://cursor.com/docs/cloud-agent/setup> |
 | Environment schema | <https://cursor.com/schemas/environment.schema.json> |
 | Builds | <https://cursor.com/docs/cloud-agent/builds> |
@@ -104,7 +107,7 @@ Authority for this section is `api-key` unless stated otherwise.
 |---|---|---|
 | Create agent and first run | `documented`, `observed` | `POST /v1/agents` returns both `{ agent, run }`. |
 | Follow up | `documented`, `observed` | `POST /v1/agents/{id}/runs`; one active run per agent. |
-| Steer a running cloud run | `documented` | `POST /v1/agents/{id}/runs` with `delivery: "steer"` returns `202` and no run object; `delivery` reports `steered` (may include `runId`) or `queued`. `model` and `mode` are rejected with a steer (`validation_error`). `403 feature_unavailable` when steering is unavailable for the account. Not implemented by this MCP. |
+| Steer a running cloud run | `documented` | `POST /v1/agents/{id}/runs` with `delivery: "steer"` returns `202` and no run object; `delivery` reports `steered` (may include `runId`) or `queued`. `model` and `mode` are rejected with a steer (`validation_error`). `403 feature_unavailable` when steering is unavailable for the account. Use `cursor_steer_run` without a model pin. Delivery can queue another run. |
 | Cancel run | `documented`, `observed` | A request, not a guaranteed stop. A second cancel may return `409`; re-read the run. |
 | Archive and unarchive | `documented`, `observed` | Idempotent list hygiene. Immediate readback reflects the state. Do not use archive as a capacity-control operation. |
 | Delete agent | `documented` | Irreversible. Deletes the agent, transcript, and artifacts, not environment snapshots. |
@@ -118,10 +121,10 @@ Authority for this section is `api-key` unless stated otherwise.
 | Artifacts | `documented`, `observed` | Agent-scoped files written under the VM artifact directory. The REST API returns a short-lived download URL. |
 | Run stream | `documented`, `observed` | Full-history replay plus tail. REST remains the terminal-state authority; see `streaming.md`. After the retention window the endpoint may return `410 stream_expired` (`documented`); resume a dropped stream with `Last-Event-ID`. |
 | Agent-wide stream | `documented` | `GET /v1/agents/{id}/stream` streams across the agent's runs. Not implemented by this MCP. |
-| Projects | `documented` | `GET`/`POST /v1/projects`, `GET`/`PATCH /v1/projects/{id}`, `GET /v1/projects/{id}/agents`, and `archive`/`unarchive`. Create requires a user API key (a service account key gets `403 user_required`, and its list is empty) and immediately enqueues the Project's initial coordinator run. `PATCH`, archive and unarchive are owner-only (`403 owner_required`). Project `files` on create are beta. Not implemented by this MCP. |
+| Projects | `documented` | People and service accounts may create Projects, starting a coordinator run. Joining and managing invites require a user key. Chat endpoints require a service account and expose its own chats. [Project API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#projects). Outside current tools. |
 | Webhooks on v1 | `documented` | Still "coming soon" on 2026-10-14; no webhook contract to implement. |
-| Steering via the SDK | `uncertain` | On 2026-10-14 SDK `run.steer()` steered only local foreground runs. Release aggregators say `@cursor/sdk` 1.4.0 (2026-11-17) added cloud-run steering; not confirmed against the SDK source. |
-| Automatic PR creation | `observed` | On 2026-10-14, three `autoCreatePR: true` runs on one repository pushed branches but opened no PR, with or without `skipReviewerRequest`. Agent reads carried an undocumented `openAsCursorGithubApp: false`. Cause unconfirmed; `skipReviewerRequest` is verified only through readback. |
+| Steering via the SDK | `contradicted` | The [SDK changelog](https://docs.grok.com/build/agents-window/sdk/changelog) confirms cloud steering since 1.4.0 and 1.6.1 includes cloud steering types. The TypeScript guide still describes local-only steering. |
+| Automatic PR creation | `contradicted`, `observed` | The [November 9 product changelog](https://grok.com/product/build/changelog#web) describes default PR creation. OpenAPI defaults `autoCreatePR` to false. This server explicitly sends its resolved value.  On 2026-10-14, three `autoCreatePR: true` runs on one repository pushed branches but opened no PR, with or without `skipReviewerRequest`. Agent reads carried an undocumented `openAsCursorGithubApp: false`. Cause unconfirmed; `skipReviewerRequest` is verified only through readback. |
 | Non-GitHub repository hosts | `contradicted` | The endpoint page documents GitHub (Cloud and Enterprise Server), GitLab (Cloud and self-hosted), Bitbucket Cloud, and Azure DevOps; OpenAPI `RepoConfig.url` describes GitHub. Separately, this MCP's repository policy accepts only `github.com`, so a local rejection says nothing about upstream support. |
 | Replay retention | `uncertain` | Capture replay early with `cursor_export_run`. A retention duration without an established epoch is not an expiration deadline; upstream retention is not guaranteed by this server. |
 
@@ -133,8 +136,8 @@ Authority for this section is `api-key` unless stated otherwise.
 | `prompt.images` | At most 5, 15 MB each | Implemented, including local `path` files from the server's working directory |
 | `skipReviewerRequest` | Only with `autoCreatePR` | Implemented |
 | `customSubagents` | At most 20; create-only | Implemented. OpenAPI lists `Agent.customSubagents` on reads, but a live `GET /v1/agents/{id}` on 2026-10-14 omitted it; only the create response echoes it (`contradicted`). |
-| `mcpServers` | At most 50; a follow-up replaces the create-time set | Deferred: definitions can carry credentials into host transcripts, and command allowlists cannot constrain arbitrary `npx` arguments. Needs a policy design. |
-| `envVars` | At most 50; beta; silently ignored when not enabled; cannot combine with a client `agentId` | Deferred: conflicts with the always-sent client `agentId` used for create recovery. |
+| `mcpServers` | At most 50; a follow-up override applies only to that run | Deferred: definitions can carry credentials into host transcripts, and command allowlists cannot constrain arbitrary `npx` arguments. Needs a policy design. |
+| `envVars` | At most 50. Beta create-time variables can be silently ignored. Follow-up variables apply for one run. | Deferred. The SDK restricts client IDs, while REST describes ignoring variables on an ID conflict. |
 | `env.type` | `cloud`, `pool`, or `machine` | Only `cloud` is used; `pool` and `machine` are self-hosted and out of scope. |
 
 Only `envVars` is labelled beta in the OpenAPI schema on 2026-12-05
@@ -241,8 +244,7 @@ list/create, environment get/update/delete, history, Build list/start,
 top-level `/v1/builds`. The catalog and configuration tools use the environment
 and Build reads with the configured API key. Configuration bodies are summarized
 as digests. The Build start endpoint accepts `draft` and `refs`; a non-default
-branch in `refs` requires `draft: true`. The adapter uses it only for confirmed
-drafts. No Build activation, cancellation, rollback, or restore endpoint is
+branch in `refs` requires `draft: true`. The adapter supports confirmed drafts and gated non-draft rebuilds. No Build activation, cancellation, rollback, or restore endpoint is
 published (`unavailable` for the `api-key` authority).
 
 | Capability | Documented surface | Evidence |
@@ -250,7 +252,7 @@ published (`unavailable` for the `api-key` authority).
 | Prepare a Build | Cursor service | `documented` |
 | Recurring Build | Dashboard/environment schedule | `documented` |
 | Configuration-change Build | Save environment or change relevant configuration | `documented` |
-| Non-draft manual Build | Public API or dashboard | `documented`; `POST /v1/environments/{id}/builds` with no body or `{}` builds every default branch. The MCP still returns `TRIGGER_BUILD` owner guidance for this operation. |
+| Non-draft manual Build | Public API or dashboard | `documented`; `POST /v1/environments/{id}/builds` with no body or `{}` builds every default branch. `cursor_trigger_build` with `kind: rebuild` requires activation permission and explicit non-draft confirmation. `manual` returns owner guidance. |
 | Draft Build | Public API | `documented`. The MCP sends `{"draft":true}` once to `POST /v1/environments/{id}/builds`. The receipt names the Build and its environment. Read the exact Build for status, source, and draft flag. |
 | Historical delegated draft trigger | Cloud MCP | `observed` in August 2026. `trigger-environment-build` operated inside the run's own environment. |
 | List / get Builds | Public API | `documented`, `observed`; implemented by `cursor_list_builds` and `cursor_get_build` |
@@ -350,14 +352,14 @@ stable if an internal integration changes. Only the four API-key reads below are
 | Connected repositories | `api-key` | `GET /v1/repositories`, `documented`, `observed` |
 | Default model/repository/base branch | `browser-session` | Dashboard-documented; programmatic contract `uncertain` |
 | Network mode and allowlist | `browser-session`, `admin` | Dashboard-documented; programmatic contract `uncertain` |
-| Secret names and classes | `api-key` (REST), `browser-session`, `admin` | `documented`: `GET /v1/secrets`, `GET /v1/environments/{id}/secrets`, `GET /v1/team/secrets`, plus `PUT`/`DELETE` on `/v1/environments/{id}/secrets/{name}`, `/v1/team/secrets/{name}`, and personal `/v1/me/secrets/{name}`. Lists never include values; Build Secrets cannot be set through the API. Secret 403 codes include `feature_unavailable` and `key_not_supported` (`grok_` API keys). Workspace Controls reads the name inventory; the writes are not implemented. Values are never an MCP read surface. |
+| Secret names and classes | `api-key` (REST), `browser-session`, `admin` | `documented`: `GET /v1/secrets`, `GET /v1/environments/{id}/secrets`, `GET /v1/team/secrets`, plus `PUT`/`DELETE` on `/v1/environments/{id}/secrets/{name}`, `/v1/team/secrets/{name}`, and personal `/v1/me/secrets/{name}`. Lists omit values. Team secrets and team environments accept Build Secrets. Personal scopes reject setting them. HTTP secrets support a host-bound bearer, basic or custom header. For writes, select a version with `?id=` or use `If-None-Match: *` to create only (412 on conflict). Secret 403 codes include `feature_unavailable` and `key_not_supported` (`grok_` API keys). Workspace Controls reads the name inventory; the writes are not implemented. Values are never an MCP read surface. |
 | Sub-tokens | `api-key` | `POST /v1/sub-tokens` (`documented`) issues a one-hour user-scoped token for My Machines workers. Self-hosted, so out of scope. |
 | MCP policy | `browser-session`, `admin` | Dashboard-documented; programmatic contract `uncertain` |
 | Team follow-up policy | `admin` | Separate team/admin surface |
 | Slack integration and notifications | `browser-session`, `admin` | Out of the initial lifecycle implementation scope |
 
-Cursor CLI command table (2026-12-05, `observed`). Installed CLI
-2026.11.22-e9042b2 (Cursor.app 3.31.15). `agent env` offers `list`, `get <repoUrl>`,
+Cursor CLI bundle (2026-12-20, `observed`). Installed CLI
+2026.12.15-99da7c2 (Cursor.app 3.35.11). Registration is feature-gated. `agent env` offers `list`, `get <repoUrl>`,
 `deploy <file>`, and `delete <publicId>`; there is no `save` or `publish`
 subcommand. `env` is hidden from root help, as are the `cloud` (list, get,
 transcript) and `automations` commands. The adapter's `save` and `publish`
@@ -379,29 +381,14 @@ outside the current project scope.
 
 ## `@cursor/sdk` coverage
 
-Registry pin on 2026-12-05 (`npm view`):
-
-- `latest`: `1.5.5`, published 2026-12-05;
-- `1.4.0` (2026-11-17) added cloud-run steering per release aggregators
-  (`uncertain`);
-- the 2026-10-14 pin was `latest` `1.0.37` (2026-10-07), `next`
-  `1.0.27-beta.0`, Node `>=22.13`; the dist-tags and Node requirement were not
-  re-read on 2026-12-05.
-
-Coverage below was last compared at `1.0.30` on 2026-08-28 and has not been
-re-diffed against 1.5.5.
-
-At that comparison, SDK documentation covers agent creation, follow-up, waiting, cancellation,
-listing, retrieval, archive/unarchive/delete, named cloud environments, usage,
-artifact listing/downloading, and run streaming.
-
-Environment CRUD, version Save/Restore, Build listing/trigger/cancel/activate,
-snapshot lifecycle, and rollback were not documented SDK capabilities then. The
-REST API now documents environment CRUD, Build list/start/logs, steering, projects,
-and an agent-wide stream; whether the SDK exposes them is unchecked.
+On 2026-12-20 both [npm](https://registry.npmjs.org/@cursor%2fsdk) and
+[PyPI](https://pypi.org/project/cursor-sdk/1.6.1/) listed 1.6.1, published
+December 18. The TypeScript package includes Projects, agent lifecycle,
+run streaming and steering, usage and artifact methods. SDK metadata support
+does not establish REST support. This server checks metadata readback.
 
 This MCP uses its HTTP client for authentication, retries, timeouts, origin
-checks, and schema validation. Artifact downloads are returned as presigned URLs.
+checks, and schema validation. Small text artifacts can be read directly or callers can request a presigned URL.
 The SDK is not a project dependency.
 
 ## Advisory refresh checklist
@@ -432,14 +419,13 @@ or inspecting secrets.
 
 ## Rate limits
 
-Measured 2026-09-25 with one API key (`observed`). Cursor publishes no figure for these
-endpoints; its documented 20 requests/minute default did not apply. OpenAPI
-(`documented`, rechecked 2026-12-15) gives repository listing (`GET /v1/repositories`) 5
-requests per minute and 30 per hour for each caller (service account keys count against
-the service account) and warns it can take tens of seconds; the 2026-10-14 reading said 1
-request per minute; Cursor's
-[rate-limit page](https://cursor.com/docs/api#rate-limits) gives a generic default of
-20/minute unless overridden. These are not re-measured here.
+[Published limits](https://docs.grok.com/build/agents-window/api#rate-limits)
+checked 2026-12-20 apply across keys for the same user or service account.
+Teams can have overrides. The minute/hour defaults include agent reads
+300/6,000, archive and unarchive each 100/1,000, follow-ups and steering
+30/300, run streams 20/600, agent streams 60/600 and repositories 5/30.
+
+Historical measurements on 2026-09-25 used one API key.
 
 | Endpoint (as named in the 429 body) | Limit | Evidence |
 |---|---|---|
@@ -452,5 +438,5 @@ and `retry-after` (31-41 s observed) appeared only on a 429, never on success. O
 (`documented`, 2026-12-05) lists `Retry-After` and `X-RateLimit-Limit`, `-Remaining`,
 and `-Reset` on the 429 response. Sequential
 calls stayed latency-bound (about 60 reads or 42 writes per minute) and were never limited.
-For the measured endpoints, whether a limit is per key, user, or team is unknown. The bulk job defaults in
+The bulk job defaults in
 [reference.md](reference.md) derive from these figures.
