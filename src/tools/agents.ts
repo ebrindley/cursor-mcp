@@ -2018,7 +2018,12 @@ function batchFooter(args: {
 }
 
 function runText(run: Run): string {
-  return [runLine(run), run.result ?? "(no result yet)"].join("\n");
+  const lines = [runLine(run)];
+  if (isTerminal(run.status)) {
+    lines.push("Replay may expire. Capture promptly with cursor_export_run if enabled. Check cursor_list_artifacts for saved files.");
+  }
+  lines.push(run.result ?? (isTerminal(run.status) ? "(no result returned)" : "(no result yet)"));
+  return lines.join("\n");
 }
 
 function inspectAgent(agent: Agent): {

@@ -26,6 +26,7 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
       },
       outputSchema: {
         excerpt: z.string().optional(), pagingBlocked: z.literal(true).optional(), nextStep: z.string().optional(),
+        retentionSeconds: z.number().optional(),
         eventsRead: z.number(), bytesRead: z.number(), done: z.boolean(), truncated: z.boolean(),
         stopReason: z.string(), lastEventId: z.string().optional(), replayRequired: z.boolean(),
         statusVerified: z.boolean(), status: z.string().optional(), terminal: z.boolean().optional(),
@@ -81,7 +82,11 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
           const cursor = blocked ? start : usable;
           const done = tail.done && !limited && !blocked;
           const truncated = limited || tail.truncated;
-          const nextStep = blocked ? "No complete event group fits this page. Repeating the same tail cannot advance its cursor. " +
+          const nextStep = stopReason === "expired"
+            ? "Replay expired. Check cursor_get_run and cursor_list_artifacts instead of retrying the stream."
+            : stopReason === "resume-rejected"
+            ? "Resume rejected. Omit lastEventId to replay from the beginning."
+            : blocked ? "No complete event group fits this page. Repeating the same tail cannot advance its cursor. " +
             (exportAvailable && status !== undefined && isTerminal(status)
               ? "Use cursor_export_run for the terminal run's full replay."
               : "Inspect the run in Cursor for more activity.") : undefined;
@@ -90,10 +95,11 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
             : "No resume cursor; another tail starts a replay.\n";
           const summary = (cursor ? "lastEventId=" + JSON.stringify(cursor) + "\n" : "") +
             (status === undefined ? "Run status unverified; use cursor_get_run.\n" : `REST run status: ${status}.\n`) +
+            (tail.retentionSeconds === undefined ? "" : `Stream header reports ${tail.retentionSeconds}s retention. Expiry time unknown.\n`) +
             `Activity: ${stopReason}; ${truncated ? "incomplete or clipped excerpt" : "stream done"}.\n` + note;
           const field = { source: "run activity excerpt", text: excerpt };
           const result = ok({ source, policy, text: summary + excerpt, fenced: { excerpt: field },
-            structured: { ...(cursor ? { lastEventId: cursor } : {}), ...(blocked ? { pagingBlocked: true, nextStep } : {}),
+            structured: { ...(cursor ? { lastEventId: cursor } : {}), ...(blocked ? { pagingBlocked: true } : {}), ...(nextStep ? { nextStep } : {}),
               ...counts, done, truncated, stopReason,
               replayRequired: !cursor, statusVerified: status !== undefined,
               ...(status === undefined ? {} : { status, terminal: isTerminal(status) }) } });

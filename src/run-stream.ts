@@ -11,6 +11,7 @@ export interface StreamTail {
   text: string;
   /** Completed event-ID groups usable when the final response envelope needs less text. */
   boundaries?: { id: string; end: number }[];
+  retentionSeconds?: number;
   eventsRead: number;
   bytesRead: number;
   lastEventId?: string;

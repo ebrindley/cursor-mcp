@@ -42,6 +42,11 @@ ID. Expect replayed events; IDs cannot deduplicate them. If no safe cursor exist
 `replayRequired` is true. A single event or ID group larger than the read budget
 can prevent cursor advancement; use `cursor_get_run` or Cursor's UI instead of
 repeating an unchanged call indefinitely. Clipped activity is not a lossless log.
+When present, `retentionSeconds` comes from the stream response's
+`X-Cursor-Stream-Retention-Seconds` header. An absent value means unknown.
+The duration alone cannot establish a deadline. On a 429, respect the
+reported retry delay before opening another stream.
+
 An expired stream (`410`) or rejected cursor (`400` with a supplied cursor) returns
 REST status when available and does not retry. Drop a rejected cursor only when
 you deliberately want to replay. An expired stream should be inspected via REST.

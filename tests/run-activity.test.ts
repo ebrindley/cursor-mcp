@@ -133,6 +133,18 @@ async function connect(fetchImpl: typeof fetch, p = policy, exportAvailable = fa
 }
 
 describe("cursor_tail_run", () => {
+  it("reports observed retention without inventing an expiration time", async () => {
+    const response = stream(frame("1", "done", "{}"));
+    response.headers.set("X-Cursor-Stream-Retention-Seconds", "86400");
+    const { client, server } = await connect(vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json(agent)).mockResolvedValueOnce(response).mockResolvedValueOnce(json(run)));
+    try {
+      const result = await client.callTool({ name: "cursor_tail_run", arguments: { agentId: "bc-1", runId: "run-1" } });
+      expect(result.structuredContent).toMatchObject({ retentionSeconds: 86400 });
+      expect(JSON.stringify(result.content)).toContain("Expiry time unknown");
+    } finally { await client.close(); await server.close(); }
+  });
+
   it("uses REST status, fences activity and obeys the small output budget", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent))
       .mockResolvedValueOnce(stream(frame("1", "status", "FINISHED") + frame("2", "done", "{}")))
@@ -252,11 +264,23 @@ describe("cursor_tail_run", () => {
     } finally { await client.close(); await server.close(); }
   });
 
+  it("surfaces the stream retry delay without reconnecting", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "17" } }));
+    const { client, server } = await connect(fetchImpl);
+    try {
+      const result = await client.callTool({ name: "cursor_tail_run", arguments: { agentId: "bc-1", runId: "run-1" } });
+      expect(JSON.stringify(result.content)).toContain("Retry after 17 seconds");
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally { await client.close(); await server.close(); }
+  });
+
   it.each([410, 400])("falls back to REST for stream HTTP %s without reconnecting", async (status) => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent)).mockResolvedValueOnce(json({}, status)).mockResolvedValueOnce(json(run));
     const { client, server } = await connect(fetchImpl);
     try {
       const result = await client.callTool({ name: "cursor_tail_run", arguments: { agentId: "bc-1", runId: "run-1", lastEventId: "1" } });
+      expect(result.structuredContent).toMatchObject({ nextStep: expect.stringContaining(status === 410 ? "Replay expired" : "Omit lastEventId") });
       expect(result.structuredContent).toMatchObject({ stopReason: status === 410 ? "expired" : "resume-rejected", replayRequired: true, status: "CANCELLED", truncated: true });
       expect(fetchImpl).toHaveBeenCalledTimes(3);
     } finally { await client.close(); await server.close(); }

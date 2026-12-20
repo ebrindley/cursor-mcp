@@ -163,12 +163,20 @@ export class CursorClient {
         return { text: "", eventsRead: 0, bytesRead: 0, done: false, truncated: true,
           stopReason: response.status === 410 ? "expired" : "resume-rejected" };
       }
-      if (!response.ok) throw new CursorApiError(response.status, "Cursor refused the run stream request");
+      if (!response.ok) {
+        const retry = retryAfterMs(response.headers.get("retry-after"));
+        const hint = response.status === 429 && retry !== undefined ? ` Retry after ${Math.ceil(retry / 1000)} seconds.` : "";
+        throw new CursorApiError(response.status, "Cursor refused the run stream request." + hint, undefined, retry);
+      }
       if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "text/event-stream") {
         throw new CursorContractError("Run stream did not return text/event-stream");
       }
       const result = await consumeRunStream(response, signal, options.maxBytes, options.lastEventId, options.onCounts);
       if (scope.stopReason() === "caller_cancelled") throw new CursorCancelledError("Run activity read cancelled; the cloud run was not cancelled");
+      const retention = response.headers.get("x-cursor-stream-retention-seconds");
+      if (retention && /^\d+$/.test(retention) && Number.isSafeInteger(Number(retention))) {
+        result.retentionSeconds = Number(retention);
+      }
       return result;
     } catch (error) {
       if (scope.stopReason() === "caller_cancelled") throw new CursorCancelledError("Run activity read cancelled; the cloud run was not cancelled");
