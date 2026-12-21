@@ -1050,14 +1050,14 @@ export function registerEnvironmentOperationTools(
     config: {
       title: "Cursor Cloud: save environment configuration",
       description:
-        "Preview or confirm an opt-in personal REST Save, use the configured CLI, or verify an owner Save. Saving can trigger a Build.",
+        "Preview or confirm a personal REST Save or Build settings edit, use the CLI, or verify an owner Save. Saving can trigger a Build.",
       inputSchema: {
         environment: EnvironmentArg.optional().describe(
           "Named structured policy binding for CLI or REST Save.",
         ),
         environmentPublicId: TargetIdArg,
         rest: RestChanges.optional().describe(
-          "Opt into REST. Set or remove top-level configuration fields. Each supplied field replaces its entire previous value. Omitted fields stay unchanged.",
+          "Set or remove top-level fields (each replaces its whole value), or supply buildSettings alone. Omitted fields stay unchanged.",
         ),
         document: Block.optional().describe(
           "Complete intended environment definition for a Cursor CLI Save. It is sent over stdin, never argv.",

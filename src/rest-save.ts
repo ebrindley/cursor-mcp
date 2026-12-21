@@ -3,15 +3,21 @@ import { z } from "zod";
 import { seg, type CursorClient } from "./client.js";
 import { activeProfile, isToolAllowed, type Policy } from "./config.js";
 import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
-import { assertEnvironmentRead, EnvironmentSchema } from "./environment-api.js";
+import { assertEnvironmentRead, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { DEFINITION_PROPERTIES, validateDefinition } from "./environment-definition.js";
 import { CursorApiError, PolicyError } from "./errors.js";
 import { ActiveBuildSchema } from "./public-build.js";
 
-export const RestChanges = z.strictObject({
+const SettingsChange = z.strictObject({
+  pullLatestCode: z.enum(["when_stale", "never"]).nullable().optional(),
+  stalenessThresholdHours: z.number().int().min(0).max(8760).nullable().optional(),
+  installTimeoutMinutes: z.number().int().min(5).max(300).nullable().optional(),
+}).refine(value => Object.keys(value).length > 0, "Specify at least one Build setting.");
+
+export const RestChanges = z.union([z.strictObject({ buildSettings: SettingsChange }), z.strictObject({
   set: z.partialRecord(z.enum(DEFINITION_PROPERTIES), z.unknown()).optional(),
   remove: z.array(z.enum(DEFINITION_PROPERTIES)).max(DEFINITION_PROPERTIES.length).optional(),
-});
+})]);
 
 interface SaveRequest {
   environmentPublicId: string;
@@ -39,10 +45,12 @@ const RECONCILE = "Check cursor_get_environment_configuration and version histor
 export async function saveEnvironmentRest(client: CursorClient, policy: Policy, call: SaveRequest, now: () => number) {
   const profile = activeProfile(policy);
   const id = call.environmentPublicId;
+  const settings = "buildSettings" in call.rest ? call.rest.buildSettings : undefined;
   const target = profile?.environments?.find(entry => typeof entry !== "string" && entry.publicId === id);
   if (!target || typeof target === "string" || target.name !== call.environment ||
-      target.scope !== "personal" || target.restSaveEnabled !== true) {
-    throw new PolicyError("REST Save requires restSaveEnabled on the matching personal name and publicId binding.");
+      target.scope !== "personal" || !(settings ? target.restBuildSettingsEnabled : target.restSaveEnabled)) {
+    const grant = settings ? "restBuildSettingsEnabled" : "restSaveEnabled";
+    throw new PolicyError(`REST Save requires ${grant} on the matching personal name and publicId binding.`);
   }
   const path = `/v1/environments/${seg(id)}`;
   const read = async () => {
@@ -63,9 +71,12 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
     try { document = JSON.parse(data.environmentJson); }
     catch { throw new PolicyError("The saved configuration is not a JSON document. Use the dashboard."); }
     definition(data.environmentJson);
-    return { document, etag, versionId: data.versionId, repos: data.repos };
+    return { document, etag, versionId: data.versionId, repos: data.repos, buildSettings: data.buildSettings };
   };
 
+  if ("buildSettings" in call.rest) {
+    return saveSettings(client, path, call, call.rest.buildSettings, read, now);
+  }
   const { set = {}, remove = [] } = call.rest;
   if (remove.some(key => Object.hasOwn(set, key))) throw new PolicyError("Cannot both set and remove the same field.");
   const current = await read();
@@ -137,4 +148,63 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
     : "Ask an authorized operator to check Build history before requesting a rebuild.";
   return { ...base, status: "SAVED", versionId: after.versionId, activeBuildRead, activeBuild,
     reason: `Saved and verified configuration version ${after.versionId}. ${selection} Build adoption unverified. ${next}` };
+}
+
+interface SettingsSnapshot {
+  versionId: string;
+  etag: string;
+  repos: { url: string }[];
+  buildSettings: Environment["buildSettings"];
+}
+
+async function saveSettings(client: CursorClient, path: string, call: SaveRequest,
+  change: z.infer<typeof SettingsChange>, read: () => Promise<SettingsSnapshot>, now: () => number) {
+  const current = await read();
+  const before = current.buildSettings;
+  if (!before) throw new PolicyError("Current Build settings are unavailable. No change requested.");
+  if (before.pullLatestCode === "always" && change.pullLatestCode !== undefined &&
+      (change.pullLatestCode !== "when_stale" || change.stalenessThresholdHours === undefined)) {
+    throw new PolicyError("To leave legacy always mode, set when_stale and supply stalenessThresholdHours.");
+  }
+  const base = { environmentPublicId: call.environmentPublicId, versionId: current.versionId };
+  const intended = { ...before };
+  if (change.pullLatestCode !== undefined) intended.pullLatestCode = change.pullLatestCode ?? "when_stale";
+  if (change.installTimeoutMinutes !== undefined) intended.installTimeoutMinutes = change.installTimeoutMinutes;
+  if (change.stalenessThresholdHours !== undefined) intended.stalenessThresholdHours = change.stalenessThresholdHours;
+  if (canonicalJson(intended) === canonicalJson(before)) {
+    return { ...base, status: "UNCHANGED", reason: "Build settings already match." };
+  }
+  // Settings do not advance the configuration ETag. Bind the whole observed
+  // settings record at preview, but write only the fields the caller selected.
+  const identity = { operation: "save" as const, environmentPublicId: call.environmentPublicId, nowMs: now() };
+  const targetDigest = digest(["rest-build-settings", change]);
+  const observedDigest = digest([current.etag, before, current.repos]);
+  if (!call.confirm) {
+    return { ...base, status: "CONFIRMATION_REQUIRED", before, intended,
+      preview: issueWritePreview({ ...identity, targetDigest, observedDigest }),
+      reason: "Review current and proposed Build settings. Concurrent settings edits can race this update. Repeat with confirm, preview and previewToken." };
+  }
+  const confirmed = verifyWriteConfirmation({ ...identity, confirm: true, preview: call.preview, previewToken: call.previewToken });
+  if (!confirmed.ok) return confirmed;
+  if (call.preview?.targetDigest !== targetDigest || call.preview.observedDigest !== observedDigest) {
+    return { ...base, status: "PREVIEW_MISMATCH", reason: "Build settings or target changed. Preview again." };
+  }
+  try {
+    await client.patchIfMatch(path, { buildSettings: change }, current.etag);
+  } catch (error) {
+    if (error instanceof CursorApiError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+      return { ...base, status: error.status === 412 ? "VERSION_CONFLICT" : "REFUSED",
+        httpStatus: error.status, reason: "Cursor refused the settings change. Check the current state before previewing again." };
+    }
+    return { ...base, status: "OUTCOME_UNKNOWN", reason: "Check the current Build settings. Do not automatically resubmit." };
+  }
+  const after = await read().catch(() => undefined);
+  const effective = (s: NonNullable<SettingsSnapshot["buildSettings"]>) =>
+    [s.pullLatestCode, s.stalenessThresholdHours ?? 24, s.installTimeoutMinutes ?? 90];
+  if (!after?.buildSettings || after.etag !== current.etag ||
+      canonicalJson(effective(after.buildSettings)) !== canonicalJson(effective(intended))) {
+    return { ...base, status: "SETTINGS_UNVERIFIED", reason: "Update acknowledged. Recheck Build settings before any further action." };
+  }
+  return { ...base, status: "SETTINGS_UPDATED", buildSettings: after.buildSettings,
+    reason: "Build settings verified. The saved configuration version is unchanged." };
 }

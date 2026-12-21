@@ -571,6 +571,27 @@ visible personal catalog. On an uncertain result, inspect the ID and catalog
 before any further action. Retire the binding yourself after confirmed deletion.
 Without REST arguments the original CLI workflow applies.
 
+### Edit Build settings
+
+For a versioned personal database environment, enable `restBuildSettingsEnabled`
+on its binding and grant `cursor_save_environment`. This is independent of
+`restSaveEnabled`. Use the same preview and confirmation flow as for configuration
+but supply only the settings to change, for example
+
+```json
+{"environment":"scratch","environmentPublicId":"REPLACE-WITH-ID","rest":{"buildSettings":{"pullLatestCode":"when_stale","stalenessThresholdHours":12,"installTimeoutMinutes":null}}}
+```
+
+Choose `when_stale` or `never`, 0–8760 hours (0 always pulls), and 5–300
+minutes. Omit a setting to preserve it or send null to reset to its default
+(`when_stale`, 24 hours, 90 minutes). To leave legacy `always`, explicitly
+send `when_stale` and the threshold together. The preview includes the old
+and intended settings. The server checks for drift again before the PATCH.
+Settings edits do not change the configuration ETag, so another settings
+edit can still race the request. `SETTINGS_UPDATED` means the effective
+values matched on readback. Check `cursor_get_environment_configuration`
+after an uncertain result. No automatic retry or rebuild is requested.
+
 ### Conditional REST Save
 
 `cursor_save_environment` can update an existing personal environment using the

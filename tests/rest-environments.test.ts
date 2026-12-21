@@ -15,9 +15,9 @@ const row = { id, name: environment, owner: "personal", repos: [{ url: "https://
 const list = (items: unknown[] = [], nextCursor?: string) => Response.json({ items, nextCursor });
 const create = { environment, document, repos: [repo] };
 
-async function fixture(responses: Response[], grants = true, deletion = false) {
+async function fixture(responses: Response[], grants = true, deletion = false, settings = false) {
   const policy = PolicySchema.parse({ deleteEnabled: deletion, defaultProfile: "test", profiles: { test: {
-    restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: deletion ? [{ name: environment, publicId: id, scope: "personal", restDeleteEnabled: grants }] : [environment],
+    restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: deletion || settings ? [{ name: environment, publicId: id, scope: "personal", restDeleteEnabled: deletion && grants, restBuildSettingsEnabled: settings && grants }] : [environment],
   } } });
   const calls: Request[] = [];
   const api = new CursorClient({ apiKey: "offline", fetchImpl: async (url, init) => {
@@ -125,5 +125,47 @@ describe("personal REST deletion", () => {
       new Response(null, { status: 404 }), list([row])], true, true);
     expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status });
     expect(calls.filter(r => r.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("standalone REST Build settings", () => {
+  const name = "cursor_save_environment";
+  const args = { environment, environmentPublicId: id, rest: { buildSettings: { installTimeoutMinutes: null } } };
+  const before = { pullLatestCode: "never", stalenessThresholdHours: 0, installTimeoutMinutes: 45 };
+  const snapshot = (settings = before) =>
+    Response.json({ ...row, buildSettings: settings }, { headers: { etag: '"v1"' } });
+  const ack = () => new Response(null, { status: 204, headers: { etag: '"v1"' } });
+
+  it("resets one setting without sending configuration or requiring a version bump", async () => {
+    const { call, calls, confirmation } = await fixture([snapshot(), snapshot(), ack(),
+      snapshot({ ...before, installTimeoutMinutes: 90 })], true, false, true);
+    const result = await call(await confirmation(args, name), name);
+    expect(result.structuredContent).toMatchObject({ status: "SETTINGS_UPDATED", result: { versionId: "v1" } });
+    expect(calls.map(c => c.method)).toEqual(["GET", "GET", "PATCH", "GET"]);
+    expect(calls[2]!.headers.get("if-match")).toBe('"v1"');
+    expect(await calls[2]!.json()).toEqual(args.rest);
+  });
+
+  it("detects concurrent edits despite an identical ETag", async () => {
+    const { call, calls, confirmation } = await fixture([snapshot(), snapshot({ ...before, stalenessThresholdHours: 2 })], true, false, true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status: "PREVIEW_MISMATCH" });
+    expect(calls.every(c => c.method === "GET")).toBe(true);
+  });
+
+  it("does not assert success after a mismatched readback", async () => {
+    const { call, confirmation } = await fixture([snapshot(), snapshot(), ack(), snapshot()], true, false, true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status: "SETTINGS_UNVERIFIED" });
+  });
+
+  it("keeps settings and configuration permissions separate and refuses mixed or invalid fields", async () => {
+    const denied = await fixture([], false, false, true);
+    expect((await denied.call(args, name)).isError).toBe(true);
+    const { call, calls } = await fixture([], true, false, true);
+    for (const rest of [{ set: {} }, { ...args.rest, remove: ["start"] }, { buildSettings: {} },
+      { buildSettings: { pullLatestCode: "always" } }, { buildSettings: { installTimeoutMinutes: 4 } },
+      { buildSettings: { stalenessThresholdHours: 8761 } }]) {
+      expect((await call({ ...args, rest }, name)).isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
   });
 });
