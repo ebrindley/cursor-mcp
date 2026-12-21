@@ -801,8 +801,8 @@ describe("cursor_save_environment REST", () => {
       environmentJson: JSON.stringify(document), ...overrides }, { headers: { etag } });
   const ack = () => new Response(null, { status: 204, headers: { etag: '"v2"' } });
 
-  async function fixture(responses: Response[], enabled = true) {
-    const p = policy([name, "cursor_get_active_build"]);
+  async function fixture(responses: Response[], enabled = true, reads = ["cursor_get_active_build"]) {
+    const p = policy([name, ...reads]);
     p.profiles.p!.environments = [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal", restSaveEnabled: enabled }];
     const calls: Request[] = [];
     const rest = new CursorClient({ apiKey: "test", fetchImpl: async (url, init) => {
@@ -833,14 +833,44 @@ describe("cursor_save_environment REST", () => {
       Response.json({ type: "build", buildId: "prior-build" })]);
     const confirmation = await preview();
     expect(calls.map(r => r.method)).toEqual(["GET"]);
-    expect((await call(confirmation)).structuredContent).toMatchObject({ status: "SAVED",
-      result: { previousVersionId: "v1", versionId: "v2", activeBuild: { buildId: "prior-build" } } });
+    const response = await call(confirmation);
+    expect(response.structuredContent).toMatchObject({ status: "SAVED",
+      result: { previousVersionId: "v1", versionId: "v2", activeBuildRead: "observed", activeBuild: { buildId: "prior-build" } } });
+    expect(JSON.stringify(response.content)).toContain("Active Build prior-build may predate this Save");
     expect(calls.map(r => r.method)).toEqual(["GET", "GET", "PATCH", "GET", "GET"]);
     const patch = calls[2]!;
     expect(new URL(patch.url).pathname).toBe("/v1/environments/env-public");
     expect(patch.headers.get("if-match")).toBe('"v1"');
     expect(await patch.json()).toEqual({ environmentJson: JSON.stringify(saved) });
     expect(new URL(calls[4]!.url).pathname).toBe("/v1/environments/env-public/builds/active");
+  });
+
+  it("distinguishes a verified Save from a Build when the universal image is active", async () => {
+    const { call, calls, preview } = await fixture([env(), env(), ack(), env("v2", saved),
+      Response.json({ type: "universal_image" })], true, ["cursor_get_active_build", "cursor_list_builds", "cursor_get_build"]);
+    const response = await call(await preview());
+    expect(response.structuredContent).toMatchObject({ status: "SAVED", result: {
+      versionId: "v2", activeBuildRead: "observed", activeBuild: { type: "universal_image" },
+    } });
+    const text = JSON.stringify(response.content);
+    expect(text).toContain("verified configuration version v2");
+    expect(text).toContain("default (universal) image");
+    expect(text).toContain("cursor_get_build, then confirm its ID with cursor_get_active_build");
+    expect(text).toContain("cursor_list_builds");
+    expect(text).toContain("before requesting a rebuild");
+    expect(calls.map(r => r.method)).toEqual(["GET", "GET", "PATCH", "GET", "GET"]);
+  });
+
+  it.each([true, false])("keeps SAVED when active selection is unknown (granted: %s)", async granted => {
+    const { call, calls, preview } = await fixture([env(), env(), ack(), env("v2", saved),
+      new Response("reflected input", { status: 503 })], true, granted ? ["cursor_get_active_build"] : []);
+    const response = await call(await preview());
+    expect(response.structuredContent).toMatchObject({ status: "SAVED", result: {
+      activeBuildRead: granted ? "unavailable" : "not_granted", versionId: "v2",
+    } });
+    expect(JSON.stringify(response.content)).toContain("authorized operator");
+    expect(JSON.stringify(response.content)).not.toMatch(/cursor_list_builds|cursor_get_build|cursor_get_active_build/);
+    expect(calls).toHaveLength(granted ? 5 : 4);
   });
 
   it("requires a distinct REST grant before any request", async () => {

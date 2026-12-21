@@ -572,11 +572,20 @@ For `OUTCOME_UNKNOWN` or `SAVE_UNVERIFIED`, check the saved configuration and
 history before considering another Save. A fresh Save of a previous definition
 can create another version and Build. There is no automatic rollback.
 
-`SAVED` means the new version and content matched on readback. If granted,
-`cursor_get_active_build` access permits one best-effort active Build snapshot,
-which may still identify the previous Build. Use `cursor_list_builds` and
-`cursor_get_build` with the exact candidate ID to monitor progress, then check
-`cursor_get_active_build` separately. No agent run or additional Build is submitted.
+`SAVED` verifies the new configuration version and content. The result's
+`activeBuildRead` is `observed` when the server can report the current Build ID or
+universal image, `not_granted` without `cursor_get_active_build` access, or
+`unavailable` if the read failed. An active Build may predate the Save.
+The universal image means no Build is active. Neither observation tells you
+whether a new Build is queued.
+
+In a December 2026 trial the saved version changed, but no Build appeared in
+six minutes of checks. This tool never requests a rebuild automatically.
+Check `cursor_list_builds` before requesting a rebuild to avoid duplicating
+work. Monitor a candidate ID with `cursor_get_build` and confirm that exact ID
+with `cursor_get_active_build`. If no suitable Build appears, an authorized
+operator can explicitly request a non-draft rebuild as described below.
+
 Team and repository-file edits, missing versions, unreadable configurations,
 repository changes and secret management are outside this operation.
 
@@ -967,6 +976,12 @@ The [environment schema](https://cursor.com/schemas/environment.schema.json) def
 Windows and macOS require preview access. Linux and Windows can request nested virtualization.
 `baseInstall` runs after checkout and before `install` during a Build and must terminate.
 Inspection summarizes it by digest. Local validation cannot confirm account eligibility.
+
+Check executable selection in the actual task shell. In a December 2026 trial,
+the Build installed Node 24 under `$HOME/.local/bin`, but the default VM shell
+still selected Node 22. Check `command -v node` and `node --version` where the
+task runs. Use an absolute path or set `PATH` in that process when the version
+matters. An export during installation only affects that shell and its children.
 
 ### Recovering evidence from a stopped run
 

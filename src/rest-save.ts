@@ -117,9 +117,24 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
   }
 
   // The active Build may predate this Save. Never infer its provenance from timing.
-  const activeBuild = isToolAllowed(profile, "cursor_get_active_build", true)
+  const canReadActive = isToolAllowed(profile, "cursor_get_active_build", true);
+  const activeBuild = canReadActive
     ? await client.get(path + "/builds/active", ActiveBuildSchema, { retry: false }).catch(() => undefined)
     : undefined;
-  return { ...base, status: "SAVED", versionId: after.versionId, activeBuild,
-    reason: "Saved configuration verified. Build adoption unverified. Check cursor_list_builds, cursor_get_build and cursor_get_active_build." };
+  const activeBuildRead = activeBuild ? "observed" : canReadActive ? "unavailable" : "not_granted";
+  const selection = activeBuild?.type === "build"
+    ? `Active Build ${activeBuild.buildId} may predate this Save.`
+    : activeBuild?.type === "universal_image"
+      ? "New agents currently use the default (universal) image. No Build is active."
+      : canReadActive
+        ? "Could not read the current boot selection."
+        : "This profile cannot check the current boot selection.";
+  const verify = canReadActive && isToolAllowed(profile, "cursor_get_build", true)
+    ? " Monitor a candidate with cursor_get_build, then confirm its ID with cursor_get_active_build."
+    : "";
+  const next = isToolAllowed(profile, "cursor_list_builds", true)
+    ? "Check cursor_list_builds for pending or completed Builds before requesting a rebuild." + verify
+    : "Ask an authorized operator to check Build history before requesting a rebuild.";
+  return { ...base, status: "SAVED", versionId: after.versionId, activeBuildRead, activeBuild,
+    reason: `Saved and verified configuration version ${after.versionId}. ${selection} Build adoption unverified. ${next}` };
 }
