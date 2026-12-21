@@ -578,7 +578,7 @@ async function readSecretsControl(
       const result = { ...capabilityResult(read, {
         reason: `Runtime metadata only for ${readiness.repository}. ${readiness.complete ? "Checked" : "Incomplete"} scopes: ` +
           readiness.scopes.map(s => s.scope + (s.incomplete ? " (" + s.incomplete + ")" : "")).join(", ") +
-          ". Credential validity and delivery were not tested.",
+          ". Launch variables can override stored values. Running agents retain old values. Build-based agents may need a newer Build. Credential validity and delivery were not tested.",
         nextSteps: [],
       }), readiness };
       if (!fitsStructuredResponse(redactSecretFields(result), maxResponseBytes)) {
