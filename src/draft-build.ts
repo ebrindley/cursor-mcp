@@ -4,7 +4,7 @@ import { isToolAllowed, type Profile } from "./config.js";
 import { environmentRepositoryVisibility, readEnvironment, type Environment } from "./environment-api.js";
 import { isTerminalBuild } from "./environment-operations.js";
 import { CursorApiError, CursorResponseTooLargeError, PolicyError } from "./errors.js";
-import { assertEnvironmentIdentity, assertEnvironmentReposAllowed } from "./policy.js";
+import { assertEnvironmentIdentity, assertEnvironmentReposAllowed, repoKey } from "./policy.js";
 import { ActiveBuildSchema, BuildPageSchema, BuildSchema, publicBuildView } from "./public-build.js";
 import { independently, requestScope, withWaitScope } from "./request-context.js";
 import { AgentListSchema, AgentSchema, RunListSchema, RunSchema, isTerminal, type Agent } from "./schemas.js";
@@ -31,7 +31,13 @@ function recoveryReads(profile: Profile | undefined) {
   };
 }
 
+export const DraftRefs = z.array(z.strictObject({
+  repoUrl: z.string().min(1).max(2048),
+  ref: z.string().min(1).max(255).regex(/^\S+$/),
+})).min(1).max(500);
+
 export interface DraftBuildCall {
+  refs?: z.infer<typeof DraftRefs>;
   environment: string;
   environmentPublicId: string;
   confirm?: boolean;
@@ -195,6 +201,38 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
   };
 }
 
+function draftBranches(profile: Profile | undefined, environment: Environment, refs: z.infer<typeof DraftRefs>) {
+  const permitted = profile?.environments?.some(entry => typeof entry !== "string" &&
+    entry.publicId === environment.id && entry.name === environment.name &&
+    entry.scope === environment.owner && entry.draftRefsEnabled);
+  if (!permitted || environment.owner !== "personal") {
+    throw new PolicyError("Branch overrides require draftRefsEnabled on the bound personal environment.");
+  }
+  // The normal preflight authorizes every attached repository before this lookup.
+  const attached = new Map(environment.repos.map(({ url }) => [repoKey(url), url]));
+  return refs.map(({ repoUrl, ref }) => {
+    const key = repoKey(repoUrl);
+    const url = attached.get(key);
+    if (!url) throw new PolicyError("Branch overrides must identify distinct attached repositories.");
+    attached.delete(key);
+    return { repoUrl: url, ref };
+  });
+}
+
+function checkBranches(sent: z.infer<typeof DraftRefs>, observed?: z.infer<typeof DraftRefs>) {
+  // Cursor can omit entries that name a repository's default branch.
+  if (!observed) return "unverified";
+  const pending = new Map(sent.map(r => [repoKey(r.repoUrl), r.ref]));
+  try {
+    for (const row of observed) {
+      const key = repoKey(row.repoUrl);
+      if (pending.get(key) !== row.ref) return "mismatch";
+      pending.delete(key);
+    }
+  } catch { return "mismatch"; }
+  return pending.size ? "unverified" : "verified";
+}
+
 export async function startDraftBuild(client: CursorClient, profile: Profile | undefined, call: DraftBuildCall) {
   if (call.confirm !== true) throw new PolicyError("A draft Build requires confirm: true.");
   const scope = requestScope(45_000);
@@ -208,21 +246,22 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
       throw new PolicyError("The requested environment identity and ownership could not be verified.");
     }
     assertEnvironmentReposAllowed(profile, binding.name, environment.repos.map(repo => repo.url));
+    const refs = call.refs && draftBranches(profile, environment, call.refs);
     const ids = await baseline(client, path, environment.id, binding.name).catch(preflightFailure);
     if (scope.stopReason()) throw new PolicyError("Draft Build preflight stopped before dispatch. No Build was requested.");
     let receipt: z.infer<typeof Receipt> | undefined;
     try {
       // Admission above uses the caller's deadline and cancellation. Once
       // dispatched, give this single POST its own bounded HTTP receipt wait.
-      receipt = await independently(() => client.post(path, Receipt, { body: { draft: true }, retry: false }));
+      receipt = await independently(() => client.post(path, Receipt, { body: { draft: true, ...(refs ? { refs } : {}) }, retry: false }));
     } catch (error) {
       if (error instanceof CursorApiError && [400, 401, 403, 404, 429].includes(error.status)) throw namedRefusal(error);
       // A lost or malformed receipt cannot disprove acceptance.
     }
-    return { environment, ids, receipt };
+    return { environment, ids, receipt, refs };
   }).finally(() => scope.dispose());
 
-  const { environment, ids, receipt } = submitted;
+  const { environment, ids, receipt, refs } = submitted;
   const target = { environmentPublicId: environment.id,
     ...(environment.versionId ? { environmentVersionPublicId: environment.versionId } : {}) };
   const reads = recoveryReads(profile);
@@ -237,18 +276,21 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
   const { build, monitor } = await observe(client, profile, environment, receipt.id, call);
   const sourceVerification = build?.source === undefined ? "unverified" : build.source === "API" ? "verified" : "mismatch";
   const draftVerification = !build ? "unverified" : build.isDraft ? "verified" : "mismatch";
+  const refsVerification = refs && checkBranches(refs, build?.requestedRefs);
   const status = draftVerification === "mismatch" ? "DRAFT_STATUS_CONTRADICTED"
-    : sourceVerification === "mismatch" ? "READBACK_MISMATCH" : "ADOPTED";
+    : sourceVerification === "mismatch" || refsVerification === "mismatch" ? "READBACK_MISMATCH" : "ADOPTED";
   let reason = "Cursor accepted the draft request and returned this exact Build id.";
   if (sourceVerification === "mismatch") reason += " The exact row's source conflicts with the API submission.";
   if (sourceVerification === "unverified") reason += " The API source has not been independently observed.";
+  if (refsVerification === "mismatch") reason += " The reported branch choices conflict with the request.";
+  if (refsVerification === "unverified") reason += " Branch choices are unverified. Inspect requestedRefs and repoCommits on the exact Build.";
   const nextSteps = [reads.monitor];
   if (draftVerification === "mismatch") {
     reason += " The exact row reports draft:false. A successful non-draft Build can change what new agents boot from.";
     nextSteps.push(reads.active);
   }
   return { status, trigger: { buildId: receipt.id, ...base, status, dispatched: true,
-    source: "trigger-result", sourceVerification, draftVerification, ...(build ? { isDraft: build.isDraft } : {}), reason, nextSteps },
+    source: "trigger-result", sourceVerification, draftVerification, ...(refs ? { refsVerification, requestedRefs: refs } : {}), ...(build ? { isDraft: build.isDraft } : {}), reason, nextSteps },
     ...common, monitor, ...(build ? { build } : {}), text: `${status}  build=${receipt.id}\n${reason} ${monitor.reason} ${nextSteps.join(" ")}` };
 }
 

@@ -10,7 +10,7 @@ below record August 2026 observations and describe existing run handles.
 | List Builds | API-key `cursor_list_builds` | Paginated public read |
 | Monitor an exact Build | API-key `cursor_get_build` | Exact-id public read with bounded polling |
 | Build logs | API-key `cursor_get_build_logs` | Cursor-paged public read; no agent is launched |
-| Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft submission using saved configuration and default branches |
+| Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft using saved configuration and default branches unless authorized branch overrides are supplied |
 | Cancel an in-progress Build | none | `OWNER_ACTION_REQUIRED` / `CANCEL_BUILD` |
 | Activate / deactivate a Build | none | Owner action; not supported by this adapter |
 | Read the active Build | API-key `cursor_get_active_build` | Build id or default image; delegated inspection still lacks this read |

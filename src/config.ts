@@ -97,6 +97,7 @@ export const EnvironmentBindingSchema = z.strictObject({
   restSaveEnabled: z.boolean().optional(),
   restDeleteEnabled: z.boolean().optional(),
   restBuildSettingsEnabled: z.boolean().optional(),
+  draftRefsEnabled: z.boolean().optional(),
   repos: z.array(z.string().min(1)).min(1).optional(),
 });
 

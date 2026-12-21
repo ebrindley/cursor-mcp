@@ -34,7 +34,7 @@ import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
 import { createPersonal, deletePersonal, type CreateRequest } from "../rest-environments.js";
 import { RestChanges, saveEnvironmentRest } from "../rest-save.js";
-import { startDraftBuild, startRebuild } from "../draft-build.js";
+import { DraftRefs, startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
 import type { Policy } from "../config.js";
 import { activeProfile } from "../config.js";
@@ -846,7 +846,7 @@ export function registerEnvironmentOperationTools(
     config: {
       title: "Cursor Cloud: trigger Build",
       description:
-        "Request one draft Build through the public API using saved configuration and default branches. Requires confirmation. Read its exact id to monitor progress. kind rebuild instead requests one non-draft Build of the saved configuration, which new agents boot from once it succeeds. It needs activationEnabled and confirmNonDraft, and reports activation only when that exact Build is the active one.",
+        "Request one draft Build through the public API using saved configuration and optional branch overrides. Requires confirmation. Read its exact id to monitor progress. kind rebuild instead requests one non-draft Build of the saved configuration, which new agents boot from once it succeeds. It needs activationEnabled and confirmNonDraft, and reports activation only when that exact Build is the active one.",
       inputSchema: {
         environment: EnvironmentArg.describe("Named environment allowed by the active profile."),
         environmentPublicId: TargetIdArg,
@@ -856,6 +856,7 @@ export function registerEnvironmentOperationTools(
           .describe(
             "draft (default) submits a draft with the API key. rebuild submits a non-draft Build and needs activationEnabled plus confirmNonDraft. manual returns TRIGGER_BUILD owner guidance.",
           ),
+        refs: DraftRefs.optional().describe("Draft only. One branch per attached repository. Others use their default branch."),
         confirm: ConfirmArg,
         confirmNonDraft: z
           .boolean()
@@ -883,6 +884,7 @@ export function registerEnvironmentOperationTools(
       environment: string;
       environmentPublicId: string;
       kind?: "draft" | "rebuild" | "manual";
+      refs?: z.infer<typeof DraftRefs>;
       confirm?: boolean;
       confirmNonDraft?: boolean;
       monitorAttempts?: number;
@@ -891,6 +893,9 @@ export function registerEnvironmentOperationTools(
       resume?: { agentId: string; runId: string };
       waitMs?: number;
     }) => {
+      if (call.refs && (call.resume || (call.kind && call.kind !== "draft"))) {
+        throw new PolicyError("refs are only allowed on new draft Builds.");
+      }
       // Refused before anything is launched: a host-wide Build has no supported
       // authority, so spending a VM to discover that would be dishonest.
       if (call.kind === "manual") {

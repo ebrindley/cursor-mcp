@@ -509,6 +509,36 @@ describe("cursor_trigger_build", () => {
     return { result, api, text: JSON.stringify(result.content) };
   }
 
+  function branchPolicy() {
+    const p = policy(["cursor_trigger_build"]);
+    p.profiles.p!.environments = [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal", draftRefsEnabled: true }];
+    return p;
+  }
+  const refs = [{ repoUrl: "exampleorg/examplerepo", ref: "feature/demo" }];
+  it.each(["verified", "unverified", "mismatch"])("compares exact draft branch readback: %s", async state => {
+    const requestedRefs = state === "verified" ? refs : state === "mismatch" ? [{ ...refs[0], ref: "other" }] : [];
+    const { result, api } = await direct({
+      [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, requestedRefs, repoCommits: [{ repoUrl: refs[0]!.repoUrl, commitSha: "abc" }] },
+    }, { refs, monitorAttempts: 1 }, branchPolicy());
+    const sent = [{ repoUrl: draftEnvironment.repos[0]!.url, ref: refs[0]!.ref }];
+    expect(api.writes()).toEqual([{ route: `POST ${buildPath}`, body: { draft: true, refs: sent } }]);
+    expect(result.structuredContent).toMatchObject({ status: state === "mismatch" ? "READBACK_MISMATCH" : "ADOPTED",
+      trigger: { refsVerification: state, requestedRefs: sent }, build: { repoCommits: [{ commitSha: "abc" }] } });
+  });
+
+  it("never dispatches unauthorized, duplicate, unattached, resumed or non-draft branch requests", async () => {
+    const denied = await direct({}, { refs });
+    expect(denied.result.isError).toBe(true);
+    expect(denied.api.writes()).toEqual([]);
+    for (const input of [{ refs: [...refs, { repoUrl: "ExampleOrg/ExampleRepo.git", ref: "other" }] },
+      { refs: [{ repoUrl: "Other/Repo", ref: "other" }] }, { refs, kind: "rebuild", confirmNonDraft: true },
+      { refs, kind: "manual" }, { refs, resume: { agentId: "bc-1", runId: "r-1" } }]) {
+      const { result, api } = await direct({}, input, { ...branchPolicy(), activationEnabled: true });
+      expect(result.isError).toBe(true);
+      expect(api.writes()).toEqual([]);
+    }
+  });
+
   const write = [{ route: `POST ${buildPath}`, body: { draft: true } }];
   it.each([{}, { waitMs: 0, monitorAttempts: 5 }])("returns the accepted id without exact readback %j", async args => {
     const { result, api } = await direct({}, args);

@@ -656,6 +656,18 @@ current boot selection through the public API. Delegated inspection still report
 `userFacingSnapshotId` is set on failed Builds too, so neither proves anything about
 activation. `cursor_trigger_build` requests a draft by default. An owner can later activate it.
 
+**Draft branches.** To allow a draft to build code from another branch,
+set `draftRefsEnabled: true` on a structured personal environment binding.
+Review branch contents before confirming, since installation runs repository
+code. With `cursor_trigger_build`, pass `confirm: true` and optional
+`refs: [{"repoUrl":"ExampleOrg/ExampleRepo","ref":"feature/example"}]`.
+Use distinct attached repositories and branch names. Other repositories use
+their default branches. Rebuild, manual and resume requests reject overrides.
+A missing branch can fail after acceptance. The trigger reports requested
+branches and `refsVerification` when an ID was accepted. Omitted default
+branches can leave verification incomplete. Inspect `cursor_get_build` for
+reported `requestedRefs` and actual `repoCommits` when available.
+
 **A gated non-draft rebuild.** `kind: "rebuild"` submits `{"draft": false}` with no refs, so
 every repository builds its default branch from the saved configuration, and a successful
 Build is then what new agents boot from. It needs `activationEnabled` in the policy and
