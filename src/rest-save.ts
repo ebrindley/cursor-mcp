@@ -1,0 +1,125 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { seg, type CursorClient } from "./client.js";
+import { activeProfile, isToolAllowed, type Policy } from "./config.js";
+import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
+import { assertEnvironmentRead, EnvironmentSchema } from "./environment-api.js";
+import { DEFINITION_PROPERTIES, validateDefinition } from "./environment-definition.js";
+import { CursorApiError, PolicyError } from "./errors.js";
+import { ActiveBuildSchema } from "./public-build.js";
+
+export const RestChanges = z.strictObject({
+  set: z.partialRecord(z.enum(DEFINITION_PROPERTIES), z.unknown()).optional(),
+  remove: z.array(z.enum(DEFINITION_PROPERTIES)).max(DEFINITION_PROPERTIES.length).optional(),
+});
+
+interface SaveRequest {
+  environmentPublicId: string;
+  environment: string;
+  rest: z.infer<typeof RestChanges>;
+  confirm?: boolean | undefined;
+  preview?: CliWritePreview | undefined;
+  previewToken?: string | undefined;
+}
+
+function digest(value: unknown): string {
+  return "sha256:" + createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function definition(text: string) {
+  const checked = validateDefinition({ text, source: "proposed", origin: "REST Save" });
+  if (!checked.definition) throw new PolicyError("Invalid or unsupported configuration. Use cursor_validate_environment_definition before saving.");
+  return checked;
+}
+
+const BUILD_NOTICE = "Saving can start a Build that becomes active for future agents.";
+const RECONCILE = "Check cursor_get_environment_configuration and version history before considering another Save. Do not replay this request.";
+
+/** No CLI fallback. A CLI preview cannot authorize REST, even for identical content. */
+export async function saveEnvironmentRest(client: CursorClient, policy: Policy, call: SaveRequest, now: () => number) {
+  const profile = activeProfile(policy);
+  const id = call.environmentPublicId;
+  const target = profile?.environments?.find(entry => typeof entry !== "string" && entry.publicId === id);
+  if (!target || typeof target === "string" || target.name !== call.environment ||
+      target.scope !== "personal" || target.restSaveEnabled !== true) {
+    throw new PolicyError("REST Save requires restSaveEnabled on the matching personal name and publicId binding.");
+  }
+  const path = `/v1/environments/${seg(id)}`;
+  const read = async () => {
+    const { data, etag } = await client.getVersioned(path, EnvironmentSchema).catch(() => {
+      throw new PolicyError("Could not read the environment for REST Save. Check API access and the environment ID.");
+    });
+    if (data.id !== id || data.owner !== "personal" || data.repoFile ||
+        (data.name !== undefined && data.name !== target.name)) {
+      throw new PolicyError("REST Save requires the bound personal database environment. Edit repository files through Git.");
+    }
+    assertEnvironmentRead(profile, data);
+    if (!etag || !data.versionId || etag !== `"${data.versionId}"` || !/^"[!#-~]+"$/.test(etag) ||
+        data.environmentJson === undefined) {
+      throw new PolicyError("REST Save requires a readable saved document and matching strong ETag and versionId.");
+    }
+    // Reject non-JSON sources instead of silently dropping comments on replacement.
+    let document: Record<string, unknown>;
+    try { document = JSON.parse(data.environmentJson); }
+    catch { throw new PolicyError("The saved configuration is not a JSON document. Use the dashboard."); }
+    definition(data.environmentJson);
+    return { document, etag, versionId: data.versionId, repos: data.repos };
+  };
+
+  const { set = {}, remove = [] } = call.rest;
+  if (remove.some(key => Object.hasOwn(set, key))) throw new PolicyError("Cannot both set and remove the same field.");
+  const current = await read();
+  const candidate = { ...current.document, ...set };
+  for (const key of remove) delete candidate[key];
+  const environmentJson = JSON.stringify(candidate);
+  const checked = definition(environmentJson);
+  const changed = DEFINITION_PROPERTIES.filter(key => Object.hasOwn(candidate, key) &&
+    (!Object.hasOwn(current.document, key) || canonicalJson(current.document[key]) !== canonicalJson(candidate[key])));
+  const removed = DEFINITION_PROPERTIES.filter(key => Object.hasOwn(current.document, key) && !Object.hasOwn(candidate, key));
+  const previousVersionId = current.versionId;
+  const base = { environmentPublicId: id, previousVersionId };
+  if (!changed.length && !removed.length) {
+    return { ...base, status: "UNCHANGED", reason: "Configuration already matches. No request sent to update it." };
+  }
+
+  const targetDigest = digest(["rest-save", candidate]);
+  const observedDigest = digest([current.etag, current.document, current.repos]);
+  const identity = { operation: "save" as const, environmentPublicId: id, nowMs: now() };
+  if (!call.confirm) {
+    const preview = issueWritePreview({ ...identity, targetDigest, observedDigest });
+    return {
+      ...base, status: "CONFIRMATION_REQUIRED", preview, changed, removed,
+      warnings: [...new Set(checked.safety.map(f => f.code))], warningsTruncated: checked.safetyTruncated,
+      reason: `Set: ${changed.join(", ") || "none"}. Remove: ${removed.join(", ") || "none"}. ${BUILD_NOTICE} Review the complete replacement fields, then repeat with confirm, preview and previewToken.`,
+    };
+  }
+  const confirmation = verifyWriteConfirmation({ ...identity, confirm: true, preview: call.preview, previewToken: call.previewToken });
+  if (!confirmation.ok) return { ...base, status: confirmation.status, reason: confirmation.reason };
+  if (call.preview?.targetDigest !== targetDigest || call.preview.observedDigest !== observedDigest) {
+    return { ...base, status: "PREVIEW_MISMATCH", reason: "The target, configuration or version changed. Preview again." };
+  }
+
+  let savedTag: string | null;
+  try {
+    savedTag = await client.patchIfMatch(path, { environmentJson }, current.etag);
+  } catch (error) {
+    if (error instanceof CursorApiError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+      return { ...base, status: error.status === 412 ? "VERSION_CONFLICT" : "REFUSED", httpStatus: error.status,
+        reason: error.status === 412 ? "Saved version changed. Preview again before confirming." : "Cursor refused the configuration update." };
+    }
+    return { ...base, status: "OUTCOME_UNKNOWN", reason: RECONCILE };
+  }
+
+  const after = await read().catch(() => undefined);
+  if (!after || savedTag !== after.etag || savedTag === current.etag ||
+      canonicalJson(after.document) !== canonicalJson(candidate)) {
+    return { ...base, status: "SAVE_UNVERIFIED", reason: "Cursor acknowledged the write. " + RECONCILE };
+  }
+
+  // The active Build may predate this Save. Never infer its provenance from timing.
+  const activeBuild = isToolAllowed(profile, "cursor_get_active_build", true)
+    ? await client.get(path + "/builds/active", ActiveBuildSchema, { retry: false }).catch(() => undefined)
+    : undefined;
+  return { ...base, status: "SAVED", versionId: after.versionId, activeBuild,
+    reason: "Saved configuration verified. Build adoption unverified. Check cursor_list_builds, cursor_get_build and cursor_get_active_build." };
+}

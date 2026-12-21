@@ -9,7 +9,7 @@
  * a second run.
  */
 
-import type { z } from "zod";
+import { z } from "zod";
 import { createWaitScope, within, sleep as scopedSleep, delay, WaitStoppedError, type WaitScope } from "./wait.js";
 import { currentRequestScope, currentRequestSignal } from "./request-context.js";
 export { currentRequestScope, currentRequestSignal, currentRequestProgress, withRequestSignal, withRequestProgress } from "./request-context.js";
@@ -75,7 +75,12 @@ export interface ClientOptions {
   sleepImpl?: (ms: number) => Promise<void>;
 }
 
-type Method = "GET" | "POST" | "DELETE";
+type Method = "GET" | "POST" | "DELETE" | "PATCH";
+
+interface VersionedOptions extends RequestOptions {
+  ifMatch?: string;
+  onSuccess?: (status: number, etag: string | null) => void;
+}
 
 export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
@@ -292,6 +297,27 @@ export class CursorClient {
     } finally { scope.dispose(); }
   }
 
+  /** Keep the version header paired with the validated body of this request. */
+  async getVersioned<S extends z.ZodType>(path: string, schema: S) {
+    let etag: string | null = null;
+    const data = await this.#send("GET", path, schema, {
+      onSuccess: (_, value) => { etag = value; },
+    }, false);
+    return { data, etag: etag as string | null };
+  }
+
+  async patchIfMatch(path: string, body: unknown, ifMatch: string): Promise<string | null> {
+    let etag: string | null = null;
+    await this.#send("PATCH", path, z.object({}), {
+      body, ifMatch,
+      onSuccess: (status, value) => {
+        if (status !== 204) throw new CursorContractError("Unexpected PATCH acknowledgement");
+        etag = value;
+      },
+    }, false);
+    return etag;
+  }
+
   /** POST is never retried: the server may already have acted on it. */
   post<S extends z.ZodType>(
     path: string,
@@ -360,7 +386,7 @@ export class CursorClient {
     method: Method,
     path: string,
     schema: S,
-    options: RequestOptions,
+    options: VersionedOptions,
     retryable: boolean,
   ): Promise<z.infer<S>> {
     let attempt = 0;
@@ -452,7 +478,7 @@ export class CursorClient {
     path: string,
     url: URL,
     schema: S,
-    options: RequestOptions,
+    options: VersionedOptions,
     parent: WaitScope,
   ): Promise<z.infer<S>> {
     const scope = parent.child(this.#timeoutMs);
@@ -472,6 +498,7 @@ export class CursorClient {
             // Bearer, per the v1 authentication docs.
             Authorization: `Bearer ${this.#apiKey}`,
             Accept: "application/json",
+            ...(method === "PATCH" ? { "If-Match": options.ifMatch! } : {}),
             ...(options.body === undefined
               ? {}
               : { "Content-Type": "application/json" }),
@@ -579,6 +606,7 @@ export class CursorClient {
           `${method} ${path} response did not match the expected contract -- ${issues}`,
         );
       }
+      options.onSuccess?.(response.status, response.headers.get("etag"));
       return parsed.data;
       });
     } catch (error) {

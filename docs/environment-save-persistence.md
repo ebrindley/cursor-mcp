@@ -8,16 +8,16 @@ in the decision below. Examples use placeholders.
 
 The public API supports creating saved environments and replacing their
 configuration through `POST /v1/environments` and `PATCH /v1/environments/{id}`.
-This MCP implements REST environment reads; its Save tool uses the configured
-environment adapter or verifies a dashboard Save. It does not perform REST
-configuration writes. The August delegated census had no Save operation;
+This MCP implements REST environment reads and [conditional REST Save](reference.md#conditional-rest-save)
+for explicitly authorized personal database environments. The configured CLI
+and dashboard verification paths remain separate. The August delegated census had no Save operation;
 `propose-environment-json` remains a proposal, not persistence.
 
 The MCP's persistence path depends on managed type:
 
 | Managed type | Discriminator | Persisting operation | Authority |
 |---|---|---|---|
-| Database-managed | `environmentJsonPath` is null | Configured adapter Save, or dashboard Save with readback | `cursor-cli` or `browser-session` |
+| Database-managed | REST has saved JSON and no `repoFile`, or delegated `environmentJsonPath` is null | Conditional personal REST Save, configured adapter Save, or dashboard Save with readback | `api-key`, `cursor-cli` or `browser-session` |
 | Repository-file managed | `environmentJsonPath` present, defaulting to `.cursor/environment.json` | Commit that file to the **default** branch | `repo-commit` |
 
 On the delegated path, classify from `environment-info.environmentJsonPath`. Never probe
@@ -42,6 +42,7 @@ trap most likely to produce a false "saved" claim.
 | Thing | Authority | Mints a version? | Build effect | Returned id |
 |---|---|---|---|---|
 | **Proposal** | `propose-environment-json` | No | None | **None** |
+| **REST Save** | Personal database, explicit binding | Verify response ETag against new version and content | May trigger Build | REST `versionId` |
 | **Save** | Configured adapter or `browser-session`, database-managed | Expected new `environmentVersionPublicId` on delegated readback | Documented `triggerType=CONFIG_CHANGE` for dashboard Save | REST get separately reports the latest `versionId` when available |
 | **Repository synchronization** | `repo-commit` to the default branch | **Unknown** | Unproven | Commit SHA, absent from delegated Build objects |
 | **Version creation** | Consequence of Save | — | — | `environmentVersionPublicId`, plus a new numeric `builds[].environmentVersionId` |
@@ -284,7 +285,7 @@ Do not add speculative receipt or version fields.
 
 | Path | Verdict |
 |---|---|
-| REST environment configuration writes | Public create/update routes exist; not implemented by this MCP |
+| REST environment configuration writes | Conditional personal PATCH only. Creation remains outside the tool. |
 | Save through delegated Cloud MCP | **NO-GO** — proposal is not persistence |
 | Save through the configured environment adapter | **GO** with its existing grants, preview, confirmation, and readback |
 | Proposal as persistence | **NO-GO** — it is not Save |
@@ -293,9 +294,9 @@ Do not add speculative receipt or version fields.
 | Commit `.cursor/environment.json` to a shared or production repository | **NO-GO** |
 | Commit to a pre-declared throwaway repository-file environment | **GO** only with explicit owner authorization, as `repo-commit`, never labelled Save |
 | Writing when the target id is not pre-declared out of band | **NO-GO** |
-| Missing or unknown `environmentJsonPath` | **STOP**, do not write |
+| Missing or unknown delegated `environmentJsonPath` on owner path | **STOP**, do not write |
 
-Checked 2026-12-15: `PATCH /v1/environments/{id}` is documented and not implemented by this MCP. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so the configured-adapter row cannot apply on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+An example of dashboard fallback from 2026-12-15 follows. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so the configured-adapter row cannot apply on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
 
 Implementations must not create `.cursor/environment.json` in a caller's
 workspace. Because repository configuration takes precedence, introducing that
@@ -311,6 +312,5 @@ that repository.
 | Does Save mint a version and emit `CONFIG_CHANGE` in practice? | One owner Save, then the second-run readback and the Build candidate rule above |
 | Does this surface ever expose the resolved commit SHA? | Absent so far; do not treat absence as contradicting dashboard documentation |
 
-The downstream Save task must **not** implement Save. It should implement the
-typed proposal result, the two residual bodies, and a fixture of the proposal
-result's key set so that "no durable identifier" is testable offline.
+A delegated proposal still has no durable identifier. Only an authorized
+persistence operation can establish a saved version.

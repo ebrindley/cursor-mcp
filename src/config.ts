@@ -93,6 +93,8 @@ export const EnvironmentBindingSchema = z.strictObject({
       "publicId must be one opaque identifier token with no whitespace",
     ),
   scope: z.enum(ENVIRONMENT_SCOPES),
+  /** Independent of CLI grants. Only personal bindings can use this. */
+  restSaveEnabled: z.boolean().optional(),
   repos: z.array(z.string().min(1)).min(1).optional(),
 });
 

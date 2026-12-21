@@ -789,6 +789,104 @@ describe("cursor_trigger_build", () => {
   });
 });
 
+describe("cursor_save_environment REST", () => {
+  const name = "cursor_save_environment";
+  const args = { environment: ENV_NAME, environmentPublicId: ENV_ID,
+    rest: { set: { install: "new script" }, remove: ["start"] } };
+  const original = { baseInstall: "private script", install: "original", start: "delete me" };
+  const saved = { baseInstall: original.baseInstall, install: "new script" };
+  const env = (version = "v1", document: unknown = original, overrides = {}, etag = `"${version}"`) =>
+    Response.json({ id: ENV_ID, name: ENV_NAME, owner: "personal", versionId: version,
+      repos: [{ url: "https://github.com/ExampleOrg/ExampleRepo" }], createdAt: "t", updatedAt: "t",
+      environmentJson: JSON.stringify(document), ...overrides }, { headers: { etag } });
+  const ack = () => new Response(null, { status: 204, headers: { etag: '"v2"' } });
+
+  async function fixture(responses: Response[], enabled = true) {
+    const p = policy([name, "cursor_get_active_build"]);
+    p.profiles.p!.environments = [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal", restSaveEnabled: enabled }];
+    const calls: Request[] = [];
+    const rest = new CursorClient({ apiKey: "test", fetchImpl: async (url, init) => {
+      calls.push(new Request(url, init));
+      const next = responses.shift();
+      if (!next) throw new Error("connection lost");
+      return next;
+    } });
+    const { runner } = reporting({ mission: "inspect" });
+    const client = await connect(p, runner, undefined, rest);
+    const call = async (extra = {}) => {
+      const response = await client.callTool({ name, arguments: { ...args, ...extra } });
+      expect(JSON.stringify(response)).not.toMatch(/private script|new script|delete me|reflected input/);
+      return response;
+    };
+    const preview = async () => {
+      const response = await call();
+      expect(response.structuredContent).toMatchObject({ status: "CONFIRMATION_REQUIRED",
+        result: { changed: ["install"], removed: ["start"] } });
+      const { result } = response.structuredContent as { result: { preview: { previewToken: string } } };
+      return { confirm: true, preview: result.preview, previewToken: result.preview.previewToken };
+    };
+    return { call, calls, preview };
+  }
+
+  it("binds a preview, preserves omitted fields and observes the active Build separately", async () => {
+    const { calls, call, preview } = await fixture([env(), env(), ack(), env("v2", saved),
+      Response.json({ type: "build", buildId: "prior-build" })]);
+    const confirmation = await preview();
+    expect(calls.map(r => r.method)).toEqual(["GET"]);
+    expect((await call(confirmation)).structuredContent).toMatchObject({ status: "SAVED",
+      result: { previousVersionId: "v1", versionId: "v2", activeBuild: { buildId: "prior-build" } } });
+    expect(calls.map(r => r.method)).toEqual(["GET", "GET", "PATCH", "GET", "GET"]);
+    const patch = calls[2]!;
+    expect(new URL(patch.url).pathname).toBe("/v1/environments/env-public");
+    expect(patch.headers.get("if-match")).toBe('"v1"');
+    expect(await patch.json()).toEqual({ environmentJson: JSON.stringify(saved) });
+    expect(new URL(calls[4]!.url).pathname).toBe("/v1/environments/env-public/builds/active");
+  });
+
+  it("requires a distinct REST grant before any request", async () => {
+    const { call, calls } = await fixture([], false);
+    expect((await call()).isError).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([{ owner: "team" }, { id: "other" }, { repos: [{ url: "other/repo" }] },
+    { repoFile: { url: "o/r", path: ".cursor/environment.json" } }, { environmentJson: undefined },
+    { environmentJson: "invalid" }, { versionId: "other" }])("refuses unsafe target %#", async overrides => {
+    const { call, calls } = await fixture([env("v1", original, overrides)]);
+    expect((await call()).isError).toBe(true);
+    expect(calls.map(r => r.method)).toEqual(["GET"]);
+  });
+
+  it("refuses missing or weak ETags, invalid definitions, and mixed authorities", async () => {
+    const { call, calls } = await fixture([env("v1", original, {}, ""), env("v1", original, {}, 'W/"v1"'), env()]);
+    expect((await call()).isError).toBe(true);
+    expect((await call()).isError).toBe(true);
+    expect((await call({ rest: { set: { install: 7 } } })).isError).toBe(true);
+    expect((await call({ document: {} })).isError).toBe(true);
+    expect(calls.map(r => r.method)).toEqual(["GET", "GET", "GET"]);
+  });
+
+  it("skips no-ops and refuses changed versions, content and tokens", async () => {
+    const { call, calls, preview } = await fixture([env("v1", saved), env(), env("v2"), env(), env()]);
+    expect((await call()).structuredContent).toMatchObject({ status: "UNCHANGED" });
+    const confirmation = await preview();
+    for (const extra of [{}, { rest: { set: { install: "different" } } }, { previewToken: "incorrect" }]) {
+      expect((await call({ ...confirmation, ...extra })).structuredContent).toMatchObject({ status: "PREVIEW_MISMATCH" });
+    }
+    expect(calls.every(r => r.method === "GET")).toBe(true);
+  });
+
+  it.each([[412, "VERSION_CONFLICT"], [403, "REFUSED"], [503, "OUTCOME_UNKNOWN"], [0, "OUTCOME_UNKNOWN"],
+    [204, "SAVE_UNVERIFIED"]] as const)("does not retry or assume success after %s", async (status, expected) => {
+    const responses = [env(), env()];
+    if (status === 204) responses.push(ack(), env("v2", original));
+    else if (status) responses.push(new Response("reflected input", { status }));
+    const { call, calls, preview } = await fixture(responses);
+    expect((await call(await preview())).structuredContent).toMatchObject({ status: expected });
+    expect(calls.filter(r => r.method === "PATCH")).toHaveLength(1);
+  });
+});
+
 describe("cursor_save_environment", () => {
   it("stops the CLI Save path at feature-gated root help without dispatch", async () => {
     const calls: string[] = [];

@@ -32,6 +32,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
+import { RestChanges, saveEnvironmentRest } from "../rest-save.js";
 import { startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
 import type { Policy } from "../config.js";
@@ -95,7 +96,7 @@ import {
 import type { GateableConfig, ToolSpec } from "./register.js";
 import { defineTool } from "./register.js";
 import { buildReadbackMetadata, registerBuildReadTools } from "./builds.js";
-import { ok } from "./result.js";
+import { fitsStructuredResponse, ok } from "./result.js";
 
 /** The catalog that replaced the residual-only verbs. */
 export const OWNER_ACTIONS_TOOL = "cursor_list_owner_actions";
@@ -1011,16 +1012,19 @@ export function registerEnvironmentOperationTools(
 
   define({
     name: "cursor_save_environment",
-    waitBudgetMs: null,
+    waitBudgetMs: call => call.rest ? 45_000 : null,
     config: {
       title: "Cursor Cloud: save environment configuration",
       description:
-        "Save a validated Cloud Agent database-managed definition to the account through the configured local Cursor CLI, or verify a Save performed through another authority.",
+        "Preview or confirm an opt-in personal REST Save, use the configured CLI, or verify an owner Save. Saving can trigger a Build.",
       inputSchema: {
         environment: EnvironmentArg.optional().describe(
-          "Named structured policy binding. Required with document for a Cursor CLI Save.",
+          "Named structured policy binding for CLI or REST Save.",
         ),
         environmentPublicId: TargetIdArg,
+        rest: RestChanges.optional().describe(
+          "Opt into REST. Set or remove top-level configuration fields. Each supplied field replaces its entire previous value. Omitted fields stay unchanged.",
+        ),
         document: Block.optional().describe(
           "Complete intended environment definition for a Cursor CLI Save. It is sent over stdin, never argv.",
         ),
@@ -1099,6 +1103,7 @@ export function registerEnvironmentOperationTools(
       environment?: string;
       environmentPublicId: string;
       document?: Record<string, unknown>;
+      rest?: z.infer<typeof RestChanges>;
       confirm?: boolean;
       preview?: CliWriteRequest["preview"];
       previewToken?: string;
@@ -1116,6 +1121,18 @@ export function registerEnvironmentOperationTools(
         builds?: SaveCandidateRow[];
       };
     }) => {
+      if (call.rest !== undefined) {
+        if (!call.environment || call.document !== undefined || call.verify !== undefined ||
+            call.environmentJsonPath !== undefined || call.environmentVersionPublicId !== undefined) {
+          throw new PolicyError("REST Save requires environment and cannot be combined with CLI or owner Save inputs.");
+        }
+        const result = await saveEnvironmentRest(client, policy, { ...call, environment: call.environment, rest: call.rest }, now);
+        const structured = { status: result.status, result };
+        if (result.status === "CONFIRMATION_REQUIRED" && !fitsStructuredResponse(structured, policy.maxResponseBytes)) {
+          throw new PolicyError("REST Save preview exceeds maxResponseBytes. Increase the budget to review the full preview.");
+        }
+        return ok({ source: "Cursor REST environment Save", text: result.reason, structured, policy });
+      }
       if (call.environment !== undefined || call.document !== undefined) {
         if (call.environment === undefined || call.document === undefined) {
           throw new PolicyError(

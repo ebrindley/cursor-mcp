@@ -365,7 +365,7 @@ which this server does not do.
 | `cursor_trigger_build` | `POST /v1/environments/{id}/builds` | yes, one draft Build, needs `confirm: true`; `kind: "rebuild"` submits one non-draft Build and needs `activationEnabled` and `confirmNonDraft: true` |
 | `cursor_list_owner_actions` | local catalog | no; the exact owner action for Build cancel, activate, deactivate, rollback, Restore, and host-wide trigger |
 | `cursor_qualify_environment` | delegated run in the named environment | yes, it launches one |
-| `cursor_save_environment` | configured Cursor CLI, owner action, or `repo-commit` | yes for a confirmed CLI database Save; otherwise returns or verifies `SAVE_ENVIRONMENT` |
+| `cursor_save_environment` | opt-in REST PATCH, configured Cursor CLI, owner action, or `repo-commit` | yes for a confirmed REST or CLI database Save. See [REST Save](#conditional-rest-save) |
 | `cursor_delete_environment` | configured Cursor CLI | yes, permanently deletes after dry-run, confirmation, and fresh internal-id resolution; needs both delete gates |
 | `cursor_run_environment_lifecycle` | local plan and owner-action judgments | no; the full lifecycle is planning-only, and cancel / rollback return guidance rather than performing the operation |
 | `cursor_assess_environment_health` | readback you already hold | no, it launches nothing |
@@ -509,8 +509,8 @@ you pass filled in, and launches nothing. Everything a delegate says is labeled
 `delegated-untrusted` and leaves through the same fence as any other Cursor text.
 
 **Save is a tool; Restore, activate, deactivate, and roll back are catalog rows.**
-The public API supports saved-environment create/update, but this MCP does not implement
-those REST writes. `cursor_save_environment` uses a configured Cursor CLI for a
+Use [conditional REST Save](#conditional-rest-save) for a separately authorized personal environment.
+Without `rest`, `cursor_save_environment` uses a configured Cursor CLI for a
 database-managed Save, and for a repository-file managed environment it
 reports the default-branch commit of that file to make (this server does not write your
 repository), stopping rather than guessing when `environmentJsonPath` is unknown. The
@@ -530,7 +530,55 @@ counts only from a freshly booted run. That delegated readback may withhold the 
 document, so it cannot establish a content match. The separate configuration read
 returns digests when REST supplies content.
 
-As of 2026-12-15, `PATCH /v1/environments/{id}` is documented in the OpenAPI spec and is not implemented here. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+
+### Conditional REST Save
+
+`cursor_save_environment` can update an existing personal environment using the
+[public update API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#update-an-environment).
+Saving can run installation scripts in a Build that becomes active for future agents.
+Only grant it to a trusted profile. The profile needs the tool and an explicit
+`restSaveEnabled` grant on the matching binding, even with account access or `*`.
+An example entry in the profile's `environments` array is
+
+```json
+{"name":"example-environment","scope":"personal","publicId":"REPLACE-WITH-ID","restSaveEnabled":true}
+```
+
+Check the ID, owner and repositories using the catalog. Keep the previous definition
+available for recovery. For a preview, call the tool with the same name and ID.
+
+```json
+{
+  "environment": "example-environment",
+  "environmentPublicId": "REPLACE-WITH-ID",
+  "rest": {"set": {"install": "npm ci"}, "remove": ["start"]}
+}
+```
+
+The server reads and validates the current JSON, preserves omitted top-level fields
+and replaces every supplied field in full, including arrays and objects. Use
+`remove` only for intentional deletions. Review the values you supplied, the
+changed and removed keys and any safety warnings. Use secret references, never
+literal credentials. The preview does not return existing scripts.
+For `CONFIRMATION_REQUIRED`, repeat the same request within two minutes on the same
+server with `confirm: true`, `preview` equal to `result.preview` and
+`previewToken` equal to `result.preview.previewToken`. This checks intent and
+freshness. A client capable of calling the tool can also supply confirmation.
+
+The server rechecks the target and version and sends one conditional PATCH.
+A no-op returns `UNCHANGED`. Preview drift or a 412 conflict requires fresh review.
+For `OUTCOME_UNKNOWN` or `SAVE_UNVERIFIED`, check the saved configuration and
+history before considering another Save. A fresh Save of a previous definition
+can create another version and Build. There is no automatic rollback.
+
+`SAVED` means the new version and content matched on readback. If granted,
+`cursor_get_active_build` access permits one best-effort active Build snapshot,
+which may still identify the previous Build. Use `cursor_list_builds` and
+`cursor_get_build` with the exact candidate ID to monitor progress, then check
+`cursor_get_active_build` separately. No agent run or additional Build is submitted.
+Team and repository-file edits, missing versions, unreadable configurations,
+repository changes and secret management are outside this operation.
 
 **A successful Build is not the active Build.** `cursor_get_active_build` reads the
 current boot selection through the public API. Delegated inspection still reports

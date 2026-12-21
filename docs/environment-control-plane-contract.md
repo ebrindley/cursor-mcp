@@ -46,7 +46,7 @@ Do not add speculative optional receipt or version fields.
 
 | Action | Supported authority | Contract |
 |---|---|---|
-| Save database-managed environment configuration/version | Configured environment adapter or dashboard Save (`environmentJsonPath` null) | `cursor_save_environment` supports a configured Save or verifies a dashboard Save. Public environment create/update routes are not implemented by this tool. Cloud MCP proposal is not persistence. See [environment-save-persistence.md](./environment-save-persistence.md). |
+| Save database-managed environment configuration/version | API key for conditional personal updates, configured environment adapter or dashboard Save | `cursor_save_environment` supports an explicitly granted personal REST Save, a configured CLI Save or dashboard verification. It cannot create environments. Cloud MCP proposal is not persistence. See [environment-save-persistence.md](./environment-save-persistence.md). |
 | Save repository-file managed environment configuration | `repo-commit` (`environmentJsonPath` present) | The configuration of record is the file at that path on the default branch. A commit is not a dashboard Save, and dashboard Save is shadowed by the committed file. |
 | Commit repository environment definition | `repo-commit` | `.cursor/environment.json`; distinct from dashboard Save and subject to documented resolution precedence. |
 | Trigger draft Build | Public API | The adapter submits `{"draft":true}` to `POST /v1/environments/{id}/builds`. The separate delegated contract was observed on 2026-08-29. See [environment-build-operations.md](./environment-build-operations.md). |
