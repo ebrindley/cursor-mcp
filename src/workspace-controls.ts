@@ -17,6 +17,7 @@ import type {
   CapabilityAuthority,
   CapabilityEvidence,
 } from "./lifecycle-model.js";
+import type { Readiness } from "./secret-readiness.js";
 import type { SecretInventory, SecretInventoryScope } from "./secret-inventory.js";
 import type { Me } from "./schemas.js";
 
@@ -106,6 +107,7 @@ export interface WorkspaceControlResult extends WorkspaceControlCapability {
   repos?: string[];
   /** Secret names and metadata for the `secrets` read. Never values. */
   inventory?: SecretInventory;
+  readiness?: Readiness;
   /** The documented Cursor error code a capability result was derived from. */
   apiErrorCode?: string;
 }
@@ -663,6 +665,15 @@ export function controlResultText(result: WorkspaceControlResult): string {
   }
   if (result.inventory !== undefined) {
     parts.push(secretInventoryLines(result.inventory).join("\n") || "(no secrets returned)");
+  }
+  if (result.readiness) {
+    parts.push(result.reason);
+    for (const item of result.readiness.items) {
+      const owner = item.effectiveScope ? " in " + item.effectiveScope : "";
+      const shadowed = item.shadowedScopes ? " overrides " + item.shadowedScopes.join(", ") : "";
+      parts.push(`${item.name}  ${item.state}${owner}${shadowed}`);
+    }
+    return parts.join("\n");
   }
   parts.push(result.reason);
   return parts.join("\n");

@@ -66,7 +66,8 @@ import {
 import { READ } from "./annotations.js";
 import type { GateableConfig, ToolSpec } from "./register.js";
 import { defineTool } from "./register.js";
-import { ok, structuredCost } from "./result.js";
+import { CheckInput, ReadinessSchema, checkReadiness } from "../secret-readiness.js";
+import { fitsStructuredResponse, ok, structuredCost } from "./result.js";
 
 /** Returns the tools actually registered, which the profile decides. */
 export function registerAccountTools(
@@ -201,6 +202,7 @@ export function registerAccountTools(
     details: z.array(ModelEntrySchema).optional(),
     repos: z.array(z.string()).optional(),
     apiErrorCode: z.string().optional(),
+    readiness: ReadinessSchema.optional(),
     inventory: z
       .object({
         scope: z.string(),
@@ -367,6 +369,7 @@ export function registerAccountTools(
       inputSchema: {
         control: ControlId.describe("Workspace or account control to read."),
         detail: z.boolean().optional().describe("For models, include supported parameters and variants."),
+        check: CheckInput.optional().describe("Check required runtime names for one repository. Metadata only, no authentication test."),
         scope: SecretScope.optional().describe(
           "For secrets: environment (needs environment or environmentPublicId), personal, team, or account. Required; there is no default.",
         ),
@@ -387,6 +390,7 @@ export function registerAccountTools(
       annotations: READ,
     },
     handler: async (call: SecretsCall & { control: WorkspaceControlId; detail?: boolean }) => {
+      if (call.check && call.control !== "secrets") throw new PolicyError("check requires control=secrets.");
       const result = await readWorkspaceControl(client, call.control, call.detail, {
         profile,
         maxResponseBytes: policy.maxResponseBytes,
@@ -398,7 +402,7 @@ export function registerAccountTools(
       return ok({
         source:
           result.status === "supported"
-            ? supportedSource(call.control, result.inventory?.scope)
+            ? result.readiness ? "Cursor secret metadata check" : supportedSource(call.control, result.inventory?.scope)
             : "workspace-controls catalog",
         text: controlResultText(structured),
         structured: { ...structured },
@@ -466,6 +470,7 @@ function secretsTooSmallResult(
 }
 
 interface SecretsCall {
+  check?: z.infer<typeof CheckInput>;
   scope?: SecretInventoryScope | undefined;
   environment?: string | undefined;
   environmentPublicId?: string | undefined;
@@ -543,6 +548,9 @@ async function readSecretsControl(
           (stop) => cost({ ...candidate, stoppedBecause: stop }) <= maxResponseBytes,
         );
   const scope = call.scope;
+  if (call.check && (!scope || scope === "account" || call.cursor !== undefined || call.allowAccountWide !== undefined)) {
+    throw new PolicyError("check requires environment, personal or team scope, without cursor or allowAccountWide.");
+  }
   if (scope === undefined) {
     return capabilityResult(read, {
       reason:
@@ -565,6 +573,19 @@ async function readSecretsControl(
     }
   }
   try {
+    if (call.check && scope !== "account") {
+      const readiness = await checkReadiness(client, profile, scope, call, call.check);
+      const result = { ...capabilityResult(read, {
+        reason: `Runtime metadata only for ${readiness.repository}. ${readiness.complete ? "Checked" : "Incomplete"} scopes: ` +
+          readiness.scopes.map(s => s.scope + (s.incomplete ? " (" + s.incomplete + ")" : "")).join(", ") +
+          ". Credential validity and delivery were not tested.",
+        nextSteps: [],
+      }), readiness };
+      if (!fitsStructuredResponse(redactSecretFields(result), maxResponseBytes)) {
+        throw new PolicyError("Readiness report exceeds maxResponseBytes. Request fewer names or raise the response budget.");
+      }
+      return result;
+    }
     const environmentPublicId =
       scope === "environment"
         ? (await resolveEnvironmentTarget(client, profile, call)).id
@@ -586,6 +607,7 @@ async function readSecretsControl(
     if (error instanceof CursorApiError) {
       const refusal = secretInventoryRefusal(read, scope, error.code);
       if (refusal !== undefined) return refusal;
+      throw new CursorApiError(error.status, "Cursor refused the secret metadata read.");
     }
     throw error;
   }

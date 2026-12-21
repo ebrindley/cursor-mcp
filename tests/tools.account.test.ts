@@ -576,6 +576,80 @@ describe("secrets inventory", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  const check = { repository: "acme/api", requiredNames: ["KEY"], includeInherited: true };
+  const target = { scope: "environment", environment: "dev", check };
+  it("checks only requested runtime names in environment, personal, team order", async () => {
+    const page = (...items: unknown[]) => json({ items, nextCursor: null });
+    fetchImpl.mockResolvedValueOnce(json(environment))
+      .mockResolvedValueOnce(page(version("KEY"), version("OTHER", { repos: ["acme/web"] })))
+      .mockResolvedValueOnce(page(version("KEY", { owner: { type: "user" }, repos: [] })))
+      .mockResolvedValueOnce(page(version("KEY"), version("UNREQUESTED"),
+        version("BUILD", { type: "build_secret" }), version("DUP"), version("DUP", { id: "another" })));
+    const result = await get(await connect(fetchImpl, profilePolicy()), { ...target,
+      check: { ...check, requiredNames: ["KEY", "BUILD", "OTHER", "DUP", "NONE"] } });
+    expect(result.structuredContent).toMatchObject({ readiness: { complete: true, items: [
+      { state: "configured", effectiveScope: "environment", shadowedScopes: ["personal", "team"] },
+      { state: "build_only" }, { state: "other_repositories" }, { state: "ambiguous" }, { state: "missing" },
+    ] } });
+    expect(JSON.stringify(result)).not.toMatch(/UNREQUESTED|secv_/);
+    expect(urls()).toHaveLength(4);
+  });
+
+  it("does not infer a winner or absence after a denied inherited read", async () => {
+    fetchImpl.mockResolvedValueOnce(json(environment))
+      .mockResolvedValueOnce(json({ items: [version("KEY")], nextCursor: null }))
+      .mockResolvedValueOnce(json({ error: { code: "forbidden", message: "private-error" } }, 403));
+    const result = await get(await connect(fetchImpl, profilePolicy()), target);
+    expect(result.structuredContent).toMatchObject({ readiness: { complete: false,
+      items: [{ state: "unknown" }], scopes: [{ scope: "environment" },
+        { incomplete: "unavailable" }, { incomplete: "not_checked" }] } });
+    expect(JSON.stringify(result)).not.toMatch(/private-error|effectiveScope/);
+    expect(urls()).toHaveLength(3);
+  });
+
+  it("refuses unrelated repositories, aggregate reads and resumed checks before listing", async () => {
+    const client = await connect(fetchImpl, profilePolicy({ repos: ["acme/web"] }));
+    for (const args of [target, { ...target, cursor: "next" }, { scope: "account", check },
+      { scope: "team", check }]) expect((await get(client, args)).isError).toBe(true);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes uncertain matches and keeps large inventories out of the output budget", async () => {
+    const items = Array.from({ length: 260 }, (_, i) => version("UNRELATED_" + i));
+    items.push(version("foo", { repos: ["acme/web"] }), version("bar"), version("UNKNOWN", { type: "future" }),
+      version("EXTERNAL", { repos: ["https://gitlab.com/acme/api"] }), version("KEY"));
+    fetchImpl.mockResolvedValue(json({ items, nextCursor: null }));
+    const result = await get(await connect(fetchImpl, profilePolicy()), { scope: "team",
+      check: { repository: "acme/api", requiredNames: ["FOO", "BAR", "UNKNOWN", "EXTERNAL", "KEY"] } });
+    expect(result.structuredContent).toMatchObject({ readiness: { complete: true, items: [
+      { state: "missing" }, { state: "unknown" }, { state: "unknown" }, { state: "unknown" }, { state: "configured" },
+    ] } });
+  });
+
+  it("preserves primary refusals and authentication failures", async () => {
+    const client = await connect(fetchImpl, profilePolicy());
+    const args = { scope: "team", check: { ...check, includeInherited: false } };
+    fetchImpl.mockResolvedValueOnce(json({ error: { code: "team_admin_required", message: "private" } }, 403))
+      .mockResolvedValueOnce(json({ error: { code: "unauthorized", message: "private" } }, 401));
+    expect((await get(client, args)).structuredContent).toMatchObject({ status: "unavailable-on-plan" });
+    expect((await get(client, args)).isError).toBe(true);
+  });
+
+  it("checks attachment before reading any names", async () => {
+    fetchImpl.mockResolvedValueOnce(json(environment));
+    const result = await get(await connect(fetchImpl, profilePolicy()), { ...target,
+      check: { ...check, repository: "acme/web" } });
+    expect(result.isError).toBe(true);
+    expect(urls()).toHaveLength(1);
+  });
+
+  it("reports unknown for a partial inventory", async () => {
+    fetchImpl.mockImplementation(async () => json({ items: [], nextCursor: "repeat" }));
+    const result = await get(await connect(fetchImpl, profilePolicy()), {
+      scope: "team", check: { ...check, includeInherited: false } });
+    expect(result.structuredContent).toMatchObject({ readiness: { complete: false, items: [{ state: "unknown" }] } });
+  });
+
   it("requests only personal versions and exposes only safe HTTP metadata", async () => {
     fetchImpl.mockResolvedValue(json({ items: [version("VENDOR_KEY", {
       owner: { type: "user", user: { email: "private@example.test" } }, type: "http_secret",

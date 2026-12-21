@@ -380,6 +380,37 @@ writes return `unsupported` after the existing tool allowlist and `confirm: true
 `plan_required` / `feature_unavailable` / `role_forbidden` is `unavailable-on-plan`. Slack,
 Origin, billing, and self-hosted fleets are not in the catalog.
 
+### Checking required secret names
+
+Use `cursor_get_workspace_control` before launching an agent to check runtime metadata.
+
+```json
+{
+  "control": "secrets",
+  "scope": "environment",
+  "environment": "dev",
+  "check": {
+    "repository": "acme/api",
+    "requiredNames": ["NPM_TOKEN", "SERVICE_URL"],
+    "includeInherited": true
+  }
+}
+```
+
+Supply 1 to 32 exact variable names and a repository permitted by the profile.
+Environment checks require an attached repository. By default only the selected
+environment, personal or team scope is checked. Only environment checks accept
+`includeInherited: true`, which adds personal then team metadata in precedence
+order. Checks cannot use account scope, account consent or a continuation cursor.
+
+`readiness.items` reports only requested names. A single applicable match in
+the highest matching scope is `configured`, with lower matches listed as
+`shadowedScopes`. Multiple matches there are `ambiguous`. Other outcomes are
+`build_only`, `other_repositories`, `missing` and `unknown`. Partial reads, denied inherited
+inventory reads, uncertain repository matches, unfamiliar types and case mismatches
+can yield `unknown`. Primary refusals and API failures retain normal error handling. Check `readiness.scopes` for coverage. A complete scan still
+cannot prove injection, HTTP routing, credential validity or access to the service.
+
 **Secret inventory.** `cursor_get_workspace_control({control: "secrets", scope})` lists
 secret versions: `name`, `type`, `versionId`, `repos` (empty means every repository),
 `createdAt`, and `owner` (`team`, `user`, or `environment` with `environmentPublicId`).
