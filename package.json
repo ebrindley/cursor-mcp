@@ -18,7 +18,8 @@
     "node": ">=20.3"
   },
   "bin": {
-    "cursor-mcp": "dist/bin.js"
+    "cursor-mcp": "dist/bin.js",
+    "cursor-mcp-secrets": "dist/secrets-bin.js"
   },
   "main": "dist/server.js",
   "types": "dist/server.d.ts",

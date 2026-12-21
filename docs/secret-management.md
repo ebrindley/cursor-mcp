@@ -1,82 +1,69 @@
-# Cloud Agent secret management
+# Personal runtime secrets
 
-The server lists metadata and [checks required names](reference.md#checking-required-secret-names).
-Creation, rotation and deletion below are a proposal. The MCP server has no secret write tool.
+The MCP server [checks required names](reference.md#checking-required-secret-names)
+and lists metadata. The separate `cursor-mcp-secrets` program lets a human operator
+create, replace or delete a personal runtime secret. No MCP tool performs these writes.
 
-## Trust boundary
+## Use a trusted terminal
 
-Keep credential entry with a human operator in a separate interactive program.
-The first version would accept a hidden entry from a private, trusted terminal after
-showing the authenticated account, operation and exact target. Never send the value
-through an MCP argument, model conversation, command line, environment variable,
-redirected standard input, editor, temporary file or diagnostic report. Do not persist
-a local copy. Keep request bodies, authorization, upstream error bodies, fingerprints
-and credential-derived data out of logs, telemetry and errors.
+Run the installed executable yourself outside the agent session. With the Git installer,
+use `node ~/.local/share/cursor-mcp/current/dist/secrets-bin.js` instead of the executable
+name. Use a private terminal without recording, debugging or agent access. The program
+requires a TTY and the active Cursor MCP policy profile's repository allowlist.
+The operator explicitly authorizes a separate REST action. MCP tool permissions
+and agent deletion settings do not grant or control this CLI action.
 
-A shell controlled by an agent under the same identity can defeat an interactive
-wrapper if it already has write credentials. Where this matters, isolate the
-operator and write credentials under a separate principal or independently
-authorized service. Authenticate the writer independently using an operator-only
-credential store. Never reuse the MCP process key. Verify whether the MCP identity
-can itself write before claiming isolation. A reference alone grants no authority. Any future broker must
-bind each approved source to one operation and destination (account, owner,
-environment ID if applicable, exact name, version for changes, type, repository
-set and any HTTP routing). Never let a model choose a resolver, path, URL,
-helper, environment variable or alternate endpoint. Use the published API at
-its fixed origin and refuse redirects. Keep personal vaults and provider login
-or refresh flows outside this product.
+```sh
+cursor-mcp-secrets create --name NPM_TOKEN --repo acme/api
+cursor-mcp-secrets rotate --name NPM_TOKEN --repo acme/api
+cursor-mcp-secrets delete --name NPM_TOKEN --repo acme/api
+```
 
-This protects provisioning. Code running in an authorized VM may still use
-or copy injected credentials. Even an HTTP placeholder can authorize requests
-to the allowed host. Treat broad repository access as a grant to those workloads.
+These are separate examples. Supply the full repository set each time, repeating
+`--repo` for each GitHub owner/name. The CLI refuses empty, duplicate or disallowed
+sets, more than 100 repositories, other hosts, all-repository versions and changes
+of scope or type. Use the dashboard to add another version of an existing name.
 
-## Proposed operations
+1. Enter a separate personal API key at the hidden prompt. The CLI never sources
+   authentication from environment variables. It rejects a key matching either
+   inherited API key variable when present. Keep the operator key out of the
+   MCP process and its shell.
+2. Check the numeric user ID, exact case, version, repositories, potential team
+   fallbacks and visible environment overrides. A denied inventory read stops
+   the operation. Unknown environments can still change the effective result.
+3. Type the exact name to confirm. For create or rotate, enter one hidden line
+   of 1 to 4,096 UTF-8 bytes. Press Ctrl-C to cancel before dispatch.
+4. Check the receipt. A successful write confirms metadata only. Test a fresh
+   authorized consumer before retiring a previous issuer credential.
 
-Start with personal runtime secrets for explicitly named repositories.
-Resolve the current principal and list all relevant metadata pages with
-`GET /v1/secrets?scope=user`. Stop on unknown ownership, truncation, denial,
-changed identity, ambiguous targets or unsupported scope. Show same-name
-overrides via GET /v1/team/secrets and GET /v1/environments/{id}/secrets
-for authorized known environments. Identify unverified environments explicitly.
-Block deletion if the team fallback cannot be checked. Never infer absence from a restricted view. Recheck
-the preview immediately before performing the confirmed operation.
+No credential file, command argument, redirected input or automatic resolver
+is supported. Values are transient in process memory. JavaScript cannot guarantee
+immediate erasure. A separate CLI limits accidental disclosure. Same-user shells
+with access to write-capable keys or a dashboard session may independently write.
+Use an isolated operator identity if you need a security boundary. A workload
+in an authorized VM can use or copy runtime credentials.
 
-- Create with `PUT /v1/me/secrets/{name}`, an explicit type and nonempty
-  repository list, and `If-None-Match: *`. An empty list means all repositories.
-  Treat 412 as a conflict and never convert it to an overwrite. Verify the new
-  ID, owner, type and repository set in a fresh complete listing.
-- Rotate the stored copy using PUT with the selected `?id=` and replacement
-  value only. Confirm the public contract still preserves omitted type and
-  repositories before enabling this flow. Stop if it does not. Verify the
-  exact nonempty repository set before and after replacement. Reject changes to the preview.
-  Rotation at the issuer is a separate action. Provision the replacement,
-  verify it with a fresh authorized consumer, then retire the old issuer key.
-- Delete with DELETE and the confirmed `?id=`. Show any lower-priority
-  entry that could take effect. Check the returned name and verify that the
-  exact ID disappeared in a complete follow-up listing. Deleting the stored
-  copy does not revoke a key at its issuer or erase it from running VMs.
+## Recovery and limits
 
-An ID selects a record and can survive an update. It provides no compare-and-swap
-guarantee. Coordinate writers externally. After timeouts or uncertain responses,
-stop and reconcile before another attempt. Metadata can confirm presence and
-scope but cannot verify the bytes stored. Never retry writes automatically,
-fall back to a different owner or use delete-and-recreate for rotation.
+The CLI checks the preview again before one request. Create uses
+`If-None-Match: *`. Rotate sends only the replacement value. Rotate and delete
+use the exact version ID. An ID can survive concurrent changes. Coordinate other
+writers externally. On a conflict, including `secret_changed`, inspect current
+state and confirm again. Disabled personal writes can still permit deletion.
 
-## Deferred work and release criteria
+A successful create may initially lack an ID. The CLI checks metadata up to
+four times with delays of 0.5, 1.5 and 3 seconds between reads. If a request
+is interrupted after dispatch or verification fails, reconcile in Cursor before
+trying again. No write is retried or automatically undone. Metadata cannot
+prove which value won a race. Deletion can uncover a team fallback. It cannot
+revoke a credential at its issuer or remove copies from running VMs. Use issuer
+revocation and the dashboard for emergency removal.
 
-Before enabling writes, independently review the implementation and verify
-private TTY enforcement (reject redirected input), create-only conflicts, preservation of scope on replacement, stale selections,
-partial reads, uncertain outcomes and redaction with synthetic fixtures. Test
-the real lifecycle only with separate approval and a disposable credential,
-repository and account scope.
-
-Defer team and environment writes, all-repository grants, batch changes,
-Build Secrets and HTTP writes. [HTTP secrets](https://docs.grok.com/build/agents-window/cloud-agent/http-secrets)
-cannot currently be restricted by repository. A later design must cover host
-and header restrictions and Basic username handling. Only the public bearer,
-basic and header schemes are candidates. Keep internal desktop RPCs, keyrings,
-app and bot secrets, worker forwarding, OAuth rotation and local auth stores
-outside the integration.
-
-See the [REST reference](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#set-a-personal-secret)
-and [OpenAPI contract](https://docs.grok.com/build/agents-window/cloud-agents-openapi.yaml).
+Team, environment, Build and HTTP writes remain outside this CLI. Team and
+team-environment scopes allow Build Secret writes. Personal scopes reject
+them. The [REST reference](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#set-a-personal-secret)
+and [OpenAPI contract](https://docs.grok.com/build/agents-window/cloud-agents-openapi.yaml)
+describe HTTP writes, while the [HTTP guide](https://docs.grok.com/build/agents-window/cloud-agent/http-secrets)
+says they are unavailable and cannot be narrowed by repository. Confirm with
+a separately authorized disposable test before enabling them. Keep private
+desktop APIs, brokers and local vault integrations separate.

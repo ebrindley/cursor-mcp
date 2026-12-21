@@ -7,6 +7,10 @@ Cloud Agents, use their VM terminals, and manage associated environments.
 It is not a general local coding or research runner. Choose which repositories
 cloud agents can access, launch a task, follow up, and inspect the reported branch or PR.
 
+To manage repository-scoped personal runtime secrets, use the separate
+[operator CLI](https://github.com/ebrindley/cursor-mcp/blob/main/docs/secret-management.md)
+in a private terminal. Never paste a credential into a chat or MCP tool call.
+
 This is an independent project, not an official Cursor product.
 
 ```text

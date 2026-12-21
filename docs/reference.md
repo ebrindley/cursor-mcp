@@ -411,6 +411,11 @@ inventory reads, uncertain repository matches, unfamiliar types and case mismatc
 can yield `unknown`. Primary refusals and API failures retain normal error handling. Check `readiness.scopes` for coverage. A complete scan still
 cannot prove injection, HTTP routing, credential validity or access to the service.
 
+Launch-time variables override environment, personal and team secrets. Running
+agents retain their values. Agents starting from a Build receive changes after
+a newer Build finishes. For personal runtime writes, see the separate
+[operator CLI](secret-management.md).
+
 **Secret inventory.** `cursor_get_workspace_control({control: "secrets", scope})` lists
 secret versions: `name`, `type`, `versionId`, `repos` (empty means every repository),
 `createdAt`, and `owner` (`team`, `user`, or `environment` with `environmentPublicId`).

@@ -1,5 +1,5 @@
 import { createWaitScope, within, sleep } from "../dist/wait.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +10,18 @@ const io = start => within(operationScope, start);
 const dir = await io(() => mkdtemp(join(tmpdir(), "cursor-mcp-bin-")));
 const policyPath = join(dir, "policy.json");
 const binPath = join(dir, "cursor-mcp");
+const operatorPath = join(dir, "cursor-mcp-secrets");
+const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+await io(() => symlink(resolve(manifest.bin["cursor-mcp-secrets"]), operatorPath));
+for (const help of [true, false]) {
+  const result = spawnSync(process.execPath, [operatorPath, help ? "--help" : "create"], {
+    encoding: "utf8", timeout: 5000, env: {},
+  });
+  if (result.status !== (help ? 0 : 1) ||
+      !result.stderr.includes(help ? "cursor-mcp-secrets create" : "interactive terminal")) {
+    throw new Error("Operator CLI help or noninteractive refusal failed");
+  }
+}
 
 await io(() => writeFile(
   policyPath,
