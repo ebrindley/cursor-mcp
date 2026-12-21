@@ -208,8 +208,8 @@ listing, artifact listing, bulk job and `cursor_delete_agent` tools, replaces an
 Without a policy file it creates the everyday policy as well.
 
 Run a process under it with `CURSOR_MCP_PROFILE=cleanup`. It is meant for a private
-helper process, such as the plugin's `cleanup` command, that owns the preview and the
-human confirmation before it starts a delete job. Do not register it as a server on a
+helper process that shows the preview and requires human confirmation before
+starting a delete job. Do not register it as a server on a
 model-facing client: the model could then pass `confirm: true` itself.
 
 `deleteEnabled` is one switch for every profile, so setup refuses to turn it on when that
@@ -1200,8 +1200,8 @@ Migration: a 0.20 policy still loads through 0.24.x. `terminal.agentId`, `target
 profile `tools` lists are mapped to the new ones, each with a logged warning; the file
 is never rewritten. A legacy-form policy keeps the 0.20 tool surface, with file
 transfer enabled only when both `terminal.executeEnabled` and `deleteEnabled` are true.
-A setting present in both forms is rejected. Update the plugin first so its prompts use
-the new names, then update the server and, when convenient, the policy file.
+A setting present in both forms is rejected. Update any clients or automation that reference the old tool names first,
+then update the server and, when convenient, the policy file.
 Running `setup --yes` under 0.21 writes the 0.21 form: the `vm` block, which 0.20
 rejects, and the `cursor_vm_*` tool names, which 0.20 does not register. Before rolling
 back to 0.20, restore the 0.20 policy. Without a copy, convert it by hand. Rename every
