@@ -260,7 +260,7 @@ function secretsRead(): WorkspaceControlCapability {
     requiredReadback:
       "items[] with name, type, repos, createdAt, and owner from the list endpoints; no value field",
     nextSteps: [
-      `Call ${WORKSPACE_GET_TOOL} with control=secrets and scope=environment (with environment or environmentPublicId) or scope=team.`,
+      `Call ${WORKSPACE_GET_TOOL} with control=secrets and scope=environment (with environment or environmentPublicId) or scope=personal or scope=team.`,
       "scope=account lists every secret the key can see, including other members' personal secret metadata for a team admin key; it also needs allowAccountWide=true and a profile with environmentAccess=account.",
       "Pass cursor from a returned nextCursor to continue a list that stopped early.",
     ],
@@ -414,7 +414,7 @@ export const WORKSPACE_CONTROLS: readonly WorkspaceControlSurface[] = [
     write: unsupportedWrite(
       "secrets",
       "api-key",
-      "The API publishes secret writes (PUT and DELETE on /v1/environments/{id}/secrets/{name} and /v1/team/secrets/{name}), but this server never performs them and never accepts a secret value.",
+      "The API publishes secret writes (PUT and DELETE on /v1/environments/{id}/secrets/{name} and /v1/team/secrets/{name}, plus /v1/me/secrets/{name}), but this server never performs them and never accepts a secret value.",
       "documented",
     ),
   },
@@ -589,7 +589,7 @@ export function secretInventoryRefusal(
     case "user_required":
       return refuse(
         "unavailable-on-plan",
-        scope === "account"
+        scope === "account" || scope === "personal"
           ? "Personal secrets need an API key that acts for a user; this key does not (user_required)."
           : "This API key does not act for a user (user_required).",
         ["Use a user API key, or read scope=team or scope=environment instead."],
@@ -620,10 +620,11 @@ export function secretInventoryLines(inventory: SecretInventory): string[] {
       entry.owner.kind === "environment"
         ? `environment ${entry.owner.environmentPublicId ?? "(unknown)"}`
         : entry.owner.kind === "user"
-          ? `user ${entry.owner.userEmail ?? "(no email)"}`
+          ? inventory.scope === "personal" ? "personal" : `user ${entry.owner.userEmail ?? "(no email)"}`
           : entry.owner.kind;
     const repos = entry.repos.length === 0 ? "all repos" : entry.repos.join(",");
-    return `${entry.name}  ${entry.type}  ${owner}  ${repos}`;
+    const route = entry.http ? `  ${entry.http.scheme} @ ${entry.http.host}${entry.http.headerName ? " " + entry.http.headerName : ""}` : "";
+    return `${entry.name}  ${entry.type}  ${owner}  ${repos}${route}`;
   });
 }
 

@@ -576,6 +576,21 @@ describe("secrets inventory", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("requests only personal versions and exposes only safe HTTP metadata", async () => {
+    fetchImpl.mockResolvedValue(json({ items: [version("VENDOR_KEY", {
+      owner: { type: "user", user: { email: "private@example.test" } }, type: "http_secret",
+      http: { scheme: "header", host: "vendor.example", headerName: "x-api-key",
+        username: "omit-user", valuePrefix: "omit-prefix", placeholder: "omit-placeholder" },
+      value: "omit-credential",
+    })], nextCursor: null }));
+    const result = await get(await connect(fetchImpl, profilePolicy()), { scope: "personal" });
+    expect(urls()).toEqual(["https://api.example.test/v1/secrets?limit=50&scope=user"]);
+    expect(inventoryOf(result).items[0]).toMatchObject({ owner: { kind: "user" },
+      http: { scheme: "header", host: "vendor.example", headerName: "x-api-key" } });
+    expect(JSON.stringify(result.content)).toContain("vendor.example");
+    expect(JSON.stringify(result)).not.toMatch(/omit-|private@example/);
+  });
+
   it("lists team secrets from /v1/team/secrets without values", async () => {
     fetchImpl.mockResolvedValue(
       json({

@@ -382,11 +382,13 @@ Origin, billing, and self-hosted fleets are not in the catalog.
 
 **Secret inventory.** `cursor_get_workspace_control({control: "secrets", scope})` lists
 secret versions: `name`, `type`, `versionId`, `repos` (empty means every repository),
-`createdAt`, and `owner` (`team`, `user` with `userEmail`, or `environment` with
-`environmentPublicId`). Values are never requested, projected, or returned, and the result
+`createdAt`, and `owner` (`team`, `user`, or `environment` with `environmentPublicId`).
+HTTP secrets can also include `http.scheme`, `http.host` and `http.headerName`.
+No username, value prefix, placeholder or header contents are returned.
+Values are never requested, projected, or returned, and the result
 also passes through `redactSecretFields`; the list sits under `inventory.items` because the
 redaction drops keys named `secrets`, `env`, or `value`. The API publishes secret writes
-(`PUT`/`DELETE` on `/v1/environments/{id}/secrets/{name}` and `/v1/team/secrets/{name}`);
+(`PUT`/`DELETE` on `/v1/environments/{id}/secrets/{name}`, `/v1/me/secrets/{name}` and `/v1/team/secrets/{name}`);
 this server never performs them and never accepts a value, so the write row stays
 `unsupported`.
 
@@ -395,6 +397,8 @@ this server never performs them and never accepts a value, so the write row stay
   `environmentPublicId` reads the environment through the same profile and repository checks
   as other environment reads, then `GET /v1/environments/{id}/secrets`. Read-only mode (no
   policy file) refuses it, as it does other environment reads.
+- `scope: "personal"` uses `GET /v1/secrets?scope=user` on every page. It returns only
+  the current user’s metadata, omits email and never falls back to account scope.
 - `scope: "team"` reads `GET /v1/team/secrets`.
 - `scope: "account"` reads `GET /v1/secrets` and needs `allowAccountWide: true` and a profile
   with `environmentAccess: "account"`, because a team admin's own user key also receives other

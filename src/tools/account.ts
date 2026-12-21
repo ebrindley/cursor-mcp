@@ -163,7 +163,7 @@ export function registerAccountTools(
     "unverified",
   ]);
   const KindFilter = z.enum(["read", "write"]);
-  const SecretScope = z.enum(["environment", "team", "account"]);
+  const SecretScope = z.enum(["environment", "personal", "team", "account"]);
   const EnvName = z.string().trim().min(1).max(200);
   const CapabilityBlock = z.object({
     id: z.string(),
@@ -210,6 +210,11 @@ export function registerAccountTools(
             name: z.string(),
             type: z.string(),
             versionId: z.string().optional(),
+            http: z.object({
+              scheme: z.string(),
+              host: z.string(),
+              headerName: z.string().optional(),
+            }).optional(),
             repos: z.array(z.string()),
             createdAt: z.string().optional(),
             owner: z.object({
@@ -358,12 +363,12 @@ export function registerAccountTools(
     config: {
       title: "Cursor Cloud: get workspace control",
       description:
-        "Read a Cloud Agent account/workspace control, not local CLI settings. Supported controls fetch live; others return a capability result. Secrets: names only.",
+        "Read a Cloud Agent account/workspace control, not local CLI settings. Supported controls fetch live; others return a capability result. Secrets: metadata only.",
       inputSchema: {
         control: ControlId.describe("Workspace or account control to read."),
         detail: z.boolean().optional().describe("For models, include supported parameters and variants."),
         scope: SecretScope.optional().describe(
-          "For secrets: environment (needs environment or environmentPublicId), team, or account. Required; there is no default.",
+          "For secrets: environment (needs environment or environmentPublicId), personal, team, or account. Required; there is no default.",
         ),
         environment: EnvName.optional().describe(
           "For secrets with scope=environment: an environment name the active profile allows.",
@@ -412,6 +417,7 @@ function supportedSource(
   switch (control) {
     case "secrets":
       if (secretScope === "environment") return "GET /v1/environments/{id}/secrets";
+      if (secretScope === "personal") return "GET /v1/secrets?scope=user";
       if (secretScope === "team") return "GET /v1/team/secrets";
       if (secretScope === "account") return "GET /v1/secrets";
       return "workspace-controls catalog";
@@ -505,7 +511,7 @@ async function readWorkspaceControl(
  * requested; the projection and the redaction pass both drop value-like fields.
  *
  * There is no default scope. A secret list is a security-relevant read, and the
- * three scopes expose different people's metadata, so the caller names one.
+ * scopes expose different people's metadata, so the caller names one.
  */
 async function readSecretsControl(
   client: CursorClient,
@@ -540,7 +546,7 @@ async function readSecretsControl(
   if (scope === undefined) {
     return capabilityResult(read, {
       reason:
-        "No secret was read: pass scope=environment (with environment or environmentPublicId), scope=team, or scope=account with allowAccountWide=true. There is no default scope.",
+        "No secret was read: pass scope=environment (with environment or environmentPublicId), scope=personal, scope=team, or scope=account with allowAccountWide=true. There is no default scope.",
     });
   }
   if (scope !== "environment" && (call.environment !== undefined || call.environmentPublicId !== undefined)) {

@@ -9,7 +9,7 @@
  * Output keys are chosen so that layer keeps the inventory itself:
  * `SECRET_VALUE_KEY` strips keys such as `secrets`, `env`, and `value`, so the
  * list is `inventory.items`, and each item uses `name`, `type`, `versionId`,
- * `repos`, `createdAt`, and `owner`.
+ * `repos`, `createdAt`, `owner`, and optional HTTP routing metadata.
  */
 
 import { z } from "zod";
@@ -18,7 +18,7 @@ import { CursorTransportError } from "./errors.js";
 import { structuredCost } from "./tools/result.js";
 import { redactSecretFields } from "./workspace-controls.js";
 
-export type SecretInventoryScope = "environment" | "team" | "account";
+export type SecretInventoryScope = "environment" | "team" | "personal" | "account";
 
 export interface SecretOwner {
   /** `team`, `user`, or `environment`; an unknown future kind passes through. */
@@ -35,6 +35,7 @@ export interface SecretEntry {
   repos: string[];
   createdAt?: string;
   owner: SecretOwner;
+  http?: { scheme: string; host: string; headerName?: string };
 }
 
 export type SecretInventoryStop =
@@ -64,6 +65,12 @@ export interface SecretInventory {
   omitted?: number;
 }
 
+const SecretHttpSchema = z.object({
+  scheme: z.string(),
+  host: z.string(),
+  headerName: z.string().nullish(),
+});
+
 /**
  * Loose on purpose: an unknown field is ignored by the projection, never
  * rejected, and never copied.
@@ -72,8 +79,9 @@ const SecretVersionSchema = z.looseObject({
   id: z.string().optional(),
   name: z.string(),
   type: z.string(),
-  repos: z.array(z.string()).default([]),
+  repos: z.array(z.string()),
   createdAt: z.string().optional(),
+  http: z.unknown().optional(),
 });
 
 const OwnerSchema = z.looseObject({
@@ -95,6 +103,10 @@ const ScopedListSchema = z.looseObject({
 const AccountListSchema = z.looseObject({
   items: z.array(InventoryVersionSchema),
   nextCursor: cursorField,
+});
+
+const PersonalListSchema = AccountListSchema.extend({
+  items: z.array(SecretVersionSchema.extend({ owner: z.object({ type: z.literal("user") }) })),
 });
 
 /** A hard ceiling on pages per call. A caller continues with `nextCursor`. */
@@ -132,6 +144,7 @@ function projectVersion(
   version: z.infer<typeof SecretVersionSchema>,
   owner: SecretOwner,
 ): SecretEntry {
+  const http = version.type === "http_secret" ? SecretHttpSchema.safeParse(version.http) : undefined;
   return {
     name: version.name,
     type: version.type,
@@ -139,6 +152,15 @@ function projectVersion(
     repos: [...version.repos],
     ...(version.createdAt === undefined ? {} : { createdAt: version.createdAt }),
     owner,
+    ...(http?.success
+      ? {
+          http: {
+            scheme: http.data.scheme,
+            host: http.data.host,
+            ...(http.data.headerName == null ? {} : { headerName: http.data.headerName }),
+          },
+        }
+      : {}),
   };
 }
 
@@ -193,10 +215,12 @@ export async function readSecretInventory(
   let stoppedBecause: SecretInventoryStop | undefined;
   if (cursor !== undefined) seen.add(cursor);
 
+  const personal = request.scope === "personal";
+  const usesOwnerInventory = personal || request.scope === "account";
   const path =
     request.scope === "team"
       ? "/v1/team/secrets"
-      : request.scope === "account"
+      : usesOwnerInventory
         ? "/v1/secrets"
         : `/v1/environments/${seg(request.environmentPublicId ?? "")}/secrets`;
   if (request.scope === "environment" && !request.environmentPublicId) {
@@ -236,15 +260,18 @@ export async function readSecretInventory(
     }
     const fetchedWith = cursor;
     const query = {
-      ...(request.scope === "account" ? { limit: PAGE_LIMIT } : {}),
+      ...(usesOwnerInventory ? { limit: PAGE_LIMIT } : {}),
+      ...(personal ? { scope: "user" } : {}),
       ...(fetchedWith === undefined ? {} : { cursor: fetchedWith }),
     };
     let next: string | null;
     let page: SecretEntry[];
     try {
-      if (request.scope === "account") {
-        const listed = await client.get(path, AccountListSchema, { query });
-        page = listed.items.map((version) => projectVersion(version, projectOwner(version.owner)));
+      if (usesOwnerInventory) {
+        const listed = await client.get(path, personal ? PersonalListSchema : AccountListSchema, { query });
+        page = listed.items.map((version) =>
+          projectVersion(version, personal ? { kind: "user" } : projectOwner(version.owner)),
+        );
         next = listed.nextCursor;
       } else {
         const owner: SecretOwner =
@@ -274,7 +301,7 @@ export async function readSecretInventory(
     });
     if (!limits.fits(wholePage)) {
       stoppedBecause = "size_budget";
-      if (items.length > 0) {
+      if (pages > 0) {
         // Leave this page out whole; the same cursor fetches it again.
         cursor = fetchedWith;
         break;
