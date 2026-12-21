@@ -29,8 +29,9 @@ of scope or type. Use the dashboard to add another version of an existing name.
    inherited API key variable when present. Keep the operator key out of the
    MCP process and its shell.
 2. Check the numeric user ID, exact case, version, repositories, potential team
-   fallbacks and visible environment overrides. A denied inventory read stops
-   the operation. Unknown environments can still change the effective result.
+   fallbacks and visible environment overrides. An initial team inventory refusal with `403 team_membership_required`
+   leaves team fallbacks unverified. A team value could take effect after deletion.
+   All other inventory denials and incomplete scans stop the operation. Unknown environments can still change the effective result.
 3. Type the exact name to confirm. For create or rotate, enter one hidden line
    of 1 to 4,096 UTF-8 bytes. Press Ctrl-C to cancel before dispatch.
 4. Check the receipt. A successful write confirms metadata only. Test a fresh

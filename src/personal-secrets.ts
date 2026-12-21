@@ -31,6 +31,7 @@ const codes = new Set([
 
 // Only fixed local messages and known API codes may reach the operator.
 export class OperatorError extends Error {}
+class TeamMembershipRequired extends OperatorError {}
 function stop(reason: string): never { throw new OperatorError(reason); }
 
 export function parseTarget(args: string[], profile: Profile | undefined) {
@@ -85,7 +86,9 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
       const code = fields.data?.error?.code ?? fields.data?.code ?? "";
       if (write) dispatched = false;
       const detail = codes.has(code) ? " " + code : "";
-      stop("Request refused (HTTP " + response.status + detail + "). Review current state before proceeding.");
+      const message = "Request refused (HTTP " + response.status + detail + "). Review current state before proceeding.";
+      if (response.status === 403 && code === "team_membership_required") throw new TeamMembershipRequired(message);
+      stop(message);
     }
     if (response.status !== (write && action === "create" ? 201 : 200)) stop("Unexpected API response.");
     return response.json() as Promise<unknown>;
@@ -96,7 +99,11 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
     const query = new URLSearchParams({ scope, name, limit: "100" });
     const seen = new Set<string>();
     for (let i = 0; i < 20; i++) {
-      const parsed = page.safeParse(await request("secrets?" + query));
+      const data = await request("secrets?" + query).catch(error => {
+        if (i > 0 && error instanceof TeamMembershipRequired) stop("Incomplete inventory.");
+        throw error;
+      });
+      const parsed = page.safeParse(data);
       if (!parsed.success) stop("Unrecognized inventory format. No write sent.");
       const result = parsed.data;
       for (const item of result.items) {
@@ -126,11 +133,14 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
     } else if (selected.length !== 1 || !sameScope(selected[0]!, target)) {
       stop("Expected one exact personal runtime version. Supply its complete repository set and exact name.");
     }
-    const team = (await list("team")).filter(overlaps);
+    const team = await list("team").catch(error => {
+      if (error instanceof TeamMembershipRequired) return undefined;
+      throw error;
+    });
     const environments = (await list("environment")).filter(overlaps);
     return {
       user: me.userId, action, name, repos, version: selected[0]?.id,
-      team: team.map(entry => ({ id: entry.id, repos: repos.filter(r => !entry.repos.length || entry.repos.includes(r)) })),
+      team: team?.filter(overlaps).map(entry => ({ id: entry.id, repos: repos.filter(r => !entry.repos.length || entry.repos.includes(r)) })),
       environments: environments.map(entry => ({ id: entry.id, environment: entry.owner.environmentId })),
     };
   }
@@ -141,7 +151,8 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
       "Personal runtime secret for Cursor user " + before.user,
       action + " " + name + " " + (before.version ?? "(new)"),
       "Repositories: " + repos.join(", "),
-      "Team fallbacks: " + (before.team.map(t => t.id + " for " + t.repos.join(", ")).join("; ") || "none visible"),
+      before.team === undefined ? "Team fallbacks: unverified (team membership required)" :
+        "Team fallbacks: " + (before.team.map(t => t.id + " for " + t.repos.join(", ")).join("; ") || "none visible"),
       "Visible environment overrides: " + (before.environments.map(e => e.environment ?? "unknown").join(", ") || "none"),
       "Other environments may be invisible. Launch variables take precedence. Running agents keep old values.",
       "Type " + name + " to confirm (hidden): ",

@@ -19,6 +19,7 @@ function fixture(action: string, response: () => Response, versions: unknown[] =
   const writes: { url: string; init: RequestInit }[] = [];
   const controller = new AbortController();
   const prompts: string[] = [];
+  let teamRead: (() => Response) | undefined;
   let readback = () => list(action === "delete" ? [] : [row]);
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
     const u = new URL(url);
@@ -31,12 +32,13 @@ function fixture(action: string, response: () => Response, versions: unknown[] =
     if (u.pathname === "/v1/me") return ok({ userId: 8, apiKeyName: "test", createdAt: "today" });
     if (u.pathname !== "/v1/secrets" || u.searchParams.get("name") !== row.name) throw Error("Wrong inventory");
     if (u.searchParams.get("scope") === "user") return writes.length ? readback() : list(versions);
+    if (teamRead && u.searchParams.get("scope") === "team") return teamRead();
     return list(inherited[u.searchParams.get("scope") ?? ""] ?? []);
   });
   vi.stubGlobal("fetch", fetch);
   const run = async (confirm = "TOKEN", input = value) => execute(parseTarget([action, ...args], profile), key,
     async label => { prompts.push(label); return prompts.length === 1 ? confirm : input; }, controller.signal);
-  return { run, writes, prompts, controller, fetch, verifyWith(fn: () => Response) { readback = fn; } };
+  return { run, writes, prompts, controller, fetch, team(fn: () => Response) { teamRead = fn; }, verifyWith(fn: () => Response) { readback = fn; } };
 }
 
 it("creates once and waits for visibility when 201 lacks an ID", async () => {
@@ -143,4 +145,25 @@ it("distinguishes unrecognized ID formats and failures after dispatch", async ()
   failedRead.verifyWith(() => ok({ error: { message: value } }, 403));
   await expect(failedRead.run()).rejects.toThrow("Outcome uncertain");
   expect(failedRead.writes).toHaveLength(1);
+});
+
+const noTeam = () => ok({ error: { code: "team_membership_required" } }, 403);
+
+it("reports unavailable team coverage and still checks environments twice", async () => {
+  const f = fixture("create", () => ok(row, 201), []);
+  f.team(noTeam);
+  await expect(f.run()).resolves.toContain(row.id);
+  expect(f.prompts[0]).toContain("Team fallbacks: unverified");
+  expect(f.fetch.mock.calls.filter(([url]) => url.includes("scope=environment"))).toHaveLength(2);
+});
+
+it("blocks other denials, partial team scans and changed team visibility", async () => {
+  for (const first of [() => ok({ error: { code: "repository_access" } }, 403),
+    () => ok({ items: [], nextCursor: "more" }), () => list([])]) {
+    const f = fixture("delete", () => ok({ name: row.name }));
+    let calls = 0;
+    f.team(() => calls++ === 0 ? first() : noTeam());
+    await expect(f.run()).rejects.toThrow();
+    expect(f.writes).toHaveLength(0);
+  }
 });
