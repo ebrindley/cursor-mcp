@@ -83,6 +83,7 @@ interface VersionedOptions extends RequestOptions {
 }
 
 export interface RequestOptions {
+  expectedStatus?: number;
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   signal?: AbortSignal;
@@ -605,6 +606,9 @@ export class CursorClient {
         throw new CursorContractError(
           `${method} ${path} response did not match the expected contract -- ${issues}`,
         );
+      }
+      if (options.expectedStatus !== undefined && response.status !== options.expectedStatus) {
+        throw new CursorContractError(`${method} ${path} returned unexpected status ${response.status}`);
       }
       options.onSuccess?.(response.status, response.headers.get("etag"));
       return parsed.data;

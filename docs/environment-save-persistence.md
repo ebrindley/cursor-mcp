@@ -285,7 +285,7 @@ Do not add speculative receipt or version fields.
 
 | Path | Verdict |
 |---|---|
-| REST environment configuration writes | Conditional personal PATCH only. Creation remains outside the tool. |
+| REST environment configuration writes | Conditional personal PATCH and separately granted personal creation through `cursor_create_environment`. |
 | Save through delegated Cloud MCP | **NO-GO** — proposal is not persistence |
 | Save through the configured environment adapter | **GO** with its existing grants, preview, confirmation, and readback |
 | Proposal as persistence | **NO-GO** — it is not Save |

@@ -145,6 +145,7 @@ export const ProfileSchema = z
     environments: z.array(EnvironmentEntrySchema).optional(),
     /** Account access waives environment-name membership, not operation permissions. */
     environmentAccess: z.enum(["named", "account"]).optional(),
+    restCreateEnabled: z.boolean().optional(),
     /** Override no-repository launch/lifecycle access; defaults to create-tool permission. */
     allowNoRepository: z.boolean().optional(),
     /**

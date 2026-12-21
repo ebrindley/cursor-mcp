@@ -266,7 +266,7 @@ published (`unavailable` for the `api-key` authority).
 | Delete environment | Public API | `documented`: `DELETE /v1/environments/{id}` permanently deletes the environment. It is deletion, not part of Save, and is not implemented by this MCP. |
 | Configure base snapshot | Environment schema and setup UI | `documented`; this is an environment-definition input |
 | Take/check snapshot operation | Cloud MCP | `documented`; check requires a snapshot-operation id, which a read-only inspection may not have |
-| Save proposed install/start | Public environment create/update; configured adapter or dashboard Save | The MCP supports [opt-in personal PATCH](reference.md#conditional-rest-save). Environment creation remains outside the tool. Its configured Save path retains its grants and readback. Cloud MCP proposal is not persistence; repository-file environments use `repo-commit`. See [the operation reference](./reference.md#tools). |
+| Save proposed install/start | Public environment create/update; configured adapter or dashboard Save | The MCP supports [opt-in personal PATCH](reference.md#conditional-rest-save). Use `cursor_create_environment` for separately authorized personal creation. Its configured Save path retains its grants and readback. Cloud MCP proposal is not persistence; repository-file environments use `repo-commit`. See [the operation reference](./reference.md#tools). |
 
 Builds preserve disk state, not running processes, shell exports, or in-memory
 caches. A failed Build does not displace the last successful active Build.

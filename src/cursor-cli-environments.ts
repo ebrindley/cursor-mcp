@@ -683,7 +683,7 @@ export const WRITE_PREVIEW_TTL_MS = 120_000;
 const WRITE_PREVIEW_KEY = randomBytes(32);
 
 export interface CliWritePreview {
-  operation: CliWriteOperation;
+  operation: CliWriteOperation | "create";
   environmentPublicId: string;
   /** Configuration digest, or the delete identity digest. Never a script. */
   targetDigest: string;
@@ -714,7 +714,7 @@ function sameToken(left: string, right: string): boolean {
 }
 
 export function issueWritePreview(args: {
-  operation: CliWriteOperation;
+  operation: CliWritePreview["operation"];
   environmentPublicId: string;
   targetDigest: string;
   observedDigest?: string;
@@ -743,7 +743,7 @@ export function verifyWriteConfirmation(args: {
   confirm?: boolean | undefined;
   preview?: CliWritePreview | undefined;
   previewToken?: string | undefined;
-  operation: CliWriteOperation;
+  operation: CliWritePreview["operation"];
   environmentPublicId: string;
   nowMs: number;
 }): ConfirmationCheck {

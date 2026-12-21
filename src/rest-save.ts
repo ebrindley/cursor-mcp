@@ -22,11 +22,11 @@ interface SaveRequest {
   previewToken?: string | undefined;
 }
 
-function digest(value: unknown): string {
+export function digest(value: unknown): string {
   return "sha256:" + createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-function definition(text: string) {
+export function definition(text: string) {
   const checked = validateDefinition({ text, source: "proposed", origin: "REST Save" });
   if (!checked.definition) throw new PolicyError("Invalid or unsupported configuration. Use cursor_validate_environment_definition before saving.");
   return checked;

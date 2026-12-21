@@ -353,6 +353,7 @@ which this server does not do.
 | `cursor_validate_environment_definition` | local `.cursor/environment.json` or supplied text | |
 | `cursor_inspect_environment_definition` | local `.cursor/environment.json` or supplied text | |
 | `cursor_diff_environment_definition` | local `.cursor/environment.json` or supplied text | |
+| `cursor_create_environment` | `POST /v1/environments` | yes, confirmed personal creation only |
 | `cursor_list_environments` | `GET /v1/environments` | |
 | `cursor_get_environment_configuration` | `GET /v1/environments/{id}` | |
 | `cursor_list_environment_history` | `GET /v1/environments/{id}/history` | |
@@ -531,6 +532,28 @@ document, so it cannot establish a content match. The separate configuration rea
 returns digests when REST supplies content.
 
 The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+
+### Create a personal environment
+
+Enable `restCreateEnabled: true` on a profile with `cursor_create_environment`,
+authorized repositories and either account access or the proposed bare name in
+`environments`. Existing ID bindings cannot be reused for creation. Preview with
+
+```json
+{"environment":"scratch","repos":["ExampleOrg/ExampleRepo"],"document":{"install":"npm ci"}}
+```
+
+Use one or more distinct GitHub repositories and a complete configuration without
+credentials. Review the target, scripts and warnings. Creation can start a Build.
+Repeat within two minutes on the same server with `confirm: true`, `preview` from
+`result.preview` and `previewToken` from that preview. The ID is empty in this
+preview because the service assigns it. A confirmed request needs a complete
+personal catalog baseline. A name conflict never authorizes managing that entry.
+
+`CREATED` requires a new ID and matching configuration readback. Review the returned
+`binding` before adding it to policy and restarting. No grants are added automatically.
+For `CREATE_UNVERIFIED` inspect the receipt ID. For `OUTCOME_UNKNOWN` check the catalog
+before any further action. A candidate ID is only a lead, never proof of ownership.
 
 ### Conditional REST Save
 

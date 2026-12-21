@@ -32,6 +32,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
+import { createPersonal, type CreateRequest } from "../rest-environments.js";
 import { RestChanges, saveEnvironmentRest } from "../rest-save.js";
 import { startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
@@ -611,6 +612,32 @@ export function registerEnvironmentOperationTools(
   ) => {
     if (defineTool(server, policy, profile, spec)) registered.push(spec.name);
   };
+
+  const restResult = (result: { status: string; reason: string }) => {
+    const structured = { status: result.status, result };
+    if (result.status === "CONFIRMATION_REQUIRED" && !fitsStructuredResponse(structured, policy.maxResponseBytes)) {
+      throw new PolicyError("Preview exceeds maxResponseBytes. Increase the budget to review it in full.");
+    }
+    return ok({ source: "Cursor REST environment", text: result.reason, structured, policy });
+  };
+
+  if (profile?.restCreateEnabled) define({
+    name: "cursor_create_environment",
+    config: {
+      title: "Cursor Cloud: create a personal environment",
+      description: "Preview or confirm a new personal environment with a saved definition. Requires restCreateEnabled. May start a Build.",
+      inputSchema: {
+        environment: z.string().trim().min(1).max(255),
+        repos: z.array(z.string().min(1)).min(1).max(500),
+        document: Block.describe("Complete environment definition. Never include credentials."),
+        ...CliConfirmationArgs,
+        preview: CliPreviewArg.extend({ operation: z.literal("create"), environmentPublicId: z.literal("") }).optional(),
+      },
+      outputSchema: { status: z.string(), result: Block.optional() },
+      annotations: CREATE,
+    },
+    handler: async (call: CreateRequest) => restResult(await createPersonal(client, profile, call, now)),
+  });
 
   const cliWriteRequest = (
     environment: string,
