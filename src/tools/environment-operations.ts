@@ -32,7 +32,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import { CursorCancelledError, type CursorClient } from "../client.js";
-import { createPersonal, type CreateRequest } from "../rest-environments.js";
+import { createPersonal, deletePersonal, type CreateRequest } from "../rest-environments.js";
 import { RestChanges, saveEnvironmentRest } from "../rest-save.js";
 import { startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
@@ -712,21 +712,28 @@ export function registerEnvironmentOperationTools(
 
   define({
     name: "cursor_delete_environment",
-    waitBudgetMs: null,
+    waitBudgetMs: call => call.rest ? 45_000 : null,
     config: {
       title: "Cursor Cloud: delete environment",
       description:
-        "Use the configured local Cursor CLI to dry-run, confirm, and permanently delete one bound Cloud Agent environment from the account, then prove absence from a complete list.",
-      inputSchema: { environment: EnvironmentArg, ...CliConfirmationArgs },
+        "Preview or confirm permanent deletion of a bound environment. Use rest: true and the exact ID for opt-in personal REST deletion.",
+      inputSchema: { environment: EnvironmentArg, rest: z.literal(true).optional(), environmentPublicId: TargetIdArg.optional(), ...CliConfirmationArgs },
       outputSchema: { status: z.string(), result: Block },
       annotations: DESTRUCTIVE,
     },
     handler: async (call: {
       environment: string;
+      rest?: true;
+      environmentPublicId?: string;
       confirm?: boolean;
       preview?: CliWriteRequest["preview"];
       previewToken?: string;
     }) => {
+      if (call.rest) {
+        if (!call.environmentPublicId) throw new PolicyError("REST deletion requires environmentPublicId.");
+        return restResult(await deletePersonal(client, profile, { ...call, environmentPublicId: call.environmentPublicId }, now));
+      }
+      if (call.environmentPublicId !== undefined) throw new PolicyError("environmentPublicId requires rest: true for deletion.");
       const result = await deleteEnvironmentWithCli(
         cliWriteRequest(call.environment, call),
       );

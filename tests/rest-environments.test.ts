@@ -15,9 +15,9 @@ const row = { id, name: environment, owner: "personal", repos: [{ url: "https://
 const list = (items: unknown[] = [], nextCursor?: string) => Response.json({ items, nextCursor });
 const create = { environment, document, repos: [repo] };
 
-async function fixture(responses: Response[], grants = true) {
-  const policy = PolicySchema.parse({ defaultProfile: "test", profiles: { test: {
-    restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: [environment],
+async function fixture(responses: Response[], grants = true, deletion = false) {
+  const policy = PolicySchema.parse({ deleteEnabled: deletion, defaultProfile: "test", profiles: { test: {
+    restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: deletion ? [{ name: environment, publicId: id, scope: "personal", restDeleteEnabled: grants }] : [environment],
   } } });
   const calls: Request[] = [];
   const api = new CursorClient({ apiKey: "offline", fetchImpl: async (url, init) => {
@@ -85,5 +85,45 @@ describe("personal environment creation", () => {
     const { call, calls, confirmation } = await fixture([list([], "next"), list([row])]);
     expect((await call(await confirmation(create))).structuredContent).toMatchObject({ status: "NAME_CONFLICT" });
     expect(calls.map(r => r.method)).toEqual(["GET", "GET"]);
+  });
+});
+
+describe("personal REST deletion", () => {
+  const name = "cursor_delete_environment";
+  const args = { environment, environmentPublicId: id, rest: true };
+  it("requires the global and per-binding grants", async () => {
+    const off = await fixture([]);
+    expect((await off.client.listTools()).tools.some(t => t.name === name)).toBe(false);
+    const denied = await fixture([], false, true);
+    expect((await denied.call(args, name)).isError).toBe(true);
+    expect(denied.calls).toHaveLength(0);
+  });
+
+  it("binds a fresh personal target and checks both ID and complete catalog", async () => {
+    const { call, calls, confirmation } = await fixture([Response.json(row), Response.json(row),
+      Response.json({ id }), new Response(null, { status: 404 }), list([], "second"), list()], true, true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status: "DELETED" });
+    expect(calls.map(r => r.method)).toEqual(["GET", "GET", "DELETE", "GET", "GET", "GET"]);
+    expect(new URL(calls[2]!.url).pathname).toBe("/v1/environments/" + id);
+  });
+
+  it("refuses changed targets, team scope and repository files", async () => {
+    const { call, calls, confirmation } = await fixture([Response.json(row), Response.json({ ...row, versionId: "v2" }),
+      Response.json({ ...row, owner: "team" }), Response.json({ ...row, repoFile: { url: repo, path: "file" } })], true, true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status: "PREVIEW_MISMATCH" });
+    expect((await call(args, name)).isError).toBe(true);
+    expect((await call(args, name)).isError).toBe(true);
+    expect(calls.every(r => r.method === "GET")).toBe(true);
+  });
+
+  it.each([
+    [Response.json({ id: "other" }), "OUTCOME_UNKNOWN"],
+    [new Response("reflected-value", { status: 503 }), "OUTCOME_UNKNOWN"],
+    [Response.json({ id }), "DELETE_UNVERIFIED"],
+  ] as const)("never retries or treats ambiguous evidence as deletion %#", async (receipt, status) => {
+    const { call, calls, confirmation } = await fixture([Response.json(row), Response.json(row), receipt,
+      new Response(null, { status: 404 }), list([row])], true, true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status });
+    expect(calls.filter(r => r.method === "DELETE")).toHaveLength(1);
   });
 });

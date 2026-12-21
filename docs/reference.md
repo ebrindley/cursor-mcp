@@ -367,7 +367,7 @@ which this server does not do.
 | `cursor_list_owner_actions` | local catalog | no; the exact owner action for Build cancel, activate, deactivate, rollback, Restore, and host-wide trigger |
 | `cursor_qualify_environment` | delegated run in the named environment | yes, it launches one |
 | `cursor_save_environment` | opt-in REST PATCH, configured Cursor CLI, owner action, or `repo-commit` | yes for a confirmed REST or CLI database Save. See [REST Save](#conditional-rest-save) |
-| `cursor_delete_environment` | configured Cursor CLI | yes, permanently deletes after dry-run, confirmation, and fresh internal-id resolution; needs both delete gates |
+| `cursor_delete_environment` | opt-in personal REST DELETE or configured Cursor CLI | yes, permanent deletion after preview and confirmation |
 | `cursor_run_environment_lifecycle` | local plan and owner-action judgments | no; the full lifecycle is planning-only, and cancel / rollback return guidance rather than performing the operation |
 | `cursor_assess_environment_health` | readback you already hold | no, it launches nothing |
 | `cursor_refresh_environment_toolchain` | `POST /v1/environments/{id}/builds` | yes, one confirmed draft Build on established toolchain drift |
@@ -554,6 +554,22 @@ personal catalog baseline. A name conflict never authorizes managing that entry.
 `binding` before adding it to policy and restarting. No grants are added automatically.
 For `CREATE_UNVERIFIED` inspect the receipt ID. For `OUTCOME_UNKNOWN` check the catalog
 before any further action. A candidate ID is only a lead, never proof of ownership.
+
+### Delete a personal environment
+
+For REST deletion, grant `cursor_delete_environment`, enable root `deleteEnabled`
+and set `restDeleteEnabled: true` on the personal environment binding. CLI deletion
+permissions and REST Save permissions are independent. Use a separate private
+profile with human confirmation for this irreversible action.
+
+Pass `rest: true`, `environment` and `environmentPublicId` to preview the target.
+Review its ID, version and repositories. Confirm as for creation, using the deletion
+preview only. The server checks the target again immediately before one DELETE.
+Cursor offers no conditional DELETE, so a concurrent change can still race that check.
+`DELETED` requires a matching acknowledgement, 404 and absence from the complete
+visible personal catalog. On an uncertain result, inspect the ID and catalog
+before any further action. Retire the binding yourself after confirmed deletion.
+Without REST arguments the original CLI workflow applies.
 
 ### Conditional REST Save
 

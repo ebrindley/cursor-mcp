@@ -95,6 +95,7 @@ export const EnvironmentBindingSchema = z.strictObject({
   scope: z.enum(ENVIRONMENT_SCOPES),
   /** Independent of CLI grants. Only personal bindings can use this. */
   restSaveEnabled: z.boolean().optional(),
+  restDeleteEnabled: z.boolean().optional(),
   repos: z.array(z.string().min(1)).min(1).optional(),
 });
 

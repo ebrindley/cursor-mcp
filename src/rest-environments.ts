@@ -2,7 +2,7 @@ import { z } from "zod";
 import { seg, type CursorClient } from "./client.js";
 import type { Profile } from "./config.js";
 import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
-import { EnvironmentListSchema, EnvironmentSchema, type Environment } from "./environment-api.js";
+import { assertEnvironmentRead, EnvironmentListSchema, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { CursorApiError, PolicyError } from "./errors.js";
 import { assertEnvironmentReposAllowed, canonicalRepo, repoKey, resolveEnvironmentBinding } from "./policy.js";
 import { definition, digest } from "./rest-save.js";
@@ -31,7 +31,7 @@ async function personalCatalog(client: CursorClient) {
 
 interface Confirmation {
   confirm?: boolean;
-  preview?: CliWritePreview;
+  preview?: CliWritePreview | undefined;
   previewToken?: string;
 }
 
@@ -110,4 +110,59 @@ export async function createPersonal(client: CursorClient, profile: Profile | un
 
 function refused(error: unknown): error is CursorApiError {
   return error instanceof CursorApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
+export interface DeleteRequest extends Confirmation {
+  environment: string;
+  environmentPublicId: string;
+}
+
+export async function deletePersonal(client: CursorClient, profile: Profile | undefined, call: DeleteRequest, now: () => number) {
+  const id = call.environmentPublicId;
+  const binding = profile?.environments?.find(entry => typeof entry !== "string" && entry.publicId === id);
+  if (!binding || typeof binding === "string" || binding.scope !== "personal" ||
+      binding.name !== call.environment || !binding.restDeleteEnabled) {
+    throw new PolicyError("REST deletion requires restDeleteEnabled on the matching personal name and publicId binding.");
+  }
+
+  const path = collection + "/" + seg(id);
+  const current = await client.get(path, EnvironmentSchema, { retry: false }).catch(() => undefined);
+  if (!current || current.id !== id || current.name !== binding.name || current.owner !== "personal" ||
+      current.repoFile || !current.versionId || current.environmentJson === undefined) {
+    throw new PolicyError("Could not verify the bound personal database environment. No deletion was requested.");
+  }
+  assertEnvironmentRead(profile, current);
+  const repos = current.repos.map(repo => repoKey(repo.url)).sort();
+  const targetDigest = digest(["rest-delete", current, repos]);
+  const identity = { operation: "delete" as const, environmentPublicId: id, nowMs: now() };
+  const base = { environmentPublicId: id, name: binding.name, owner: "personal" };
+  if (!call.confirm) {
+    return { ...base, status: "CONFIRMATION_REQUIRED", repos, versionId: current.versionId,
+      preview: issueWritePreview({ ...identity, targetDigest }),
+      reason: "Permanent deletion. Verify the personal environment, ID and repositories before confirming. There is no server-side version check." };
+  }
+  const check = verifyWriteConfirmation({ ...identity, confirm: true, preview: call.preview, previewToken: call.previewToken });
+  if (!check.ok) return check;
+  if (call.preview?.targetDigest !== targetDigest) {
+    return { ...base, status: "PREVIEW_MISMATCH", reason: "The deletion target changed. Preview again." };
+  }
+
+  const unknown = { ...base, status: "OUTCOME_UNKNOWN",
+    reason: "Deletion not confirmed. Inspect the ID and personal catalog. Do not automatically repeat deletion." };
+  try {
+    const receipt = await client.delete(path, z.object({ id: z.string() }), { expectedStatus: 200 });
+    if (receipt.id !== id) return unknown;
+  } catch (error) {
+    if (refused(error)) return { ...base, status: "REFUSED", httpStatus: error.status, reason: "Cursor refused deletion." };
+    return unknown;
+  }
+
+  // A 404 alone can also indicate lost access. Check the whole visible catalog.
+  const missing = await client.get(path, EnvironmentSchema, { retry: false }).then(
+    () => false, error => error instanceof CursorApiError && error.status === 404);
+  const catalog = missing ? await personalCatalog(client).catch(() => undefined) : undefined;
+  if (!catalog || catalog.has(id)) {
+    return { ...base, status: "DELETE_UNVERIFIED", reason: "Cursor acknowledged deletion but absence is unverified. Check the catalog before any further action." };
+  }
+  return { ...base, status: "DELETED", reason: "Cursor acknowledged this ID. It returned 404 and was absent from the personal catalog. Retire the local binding." };
 }
