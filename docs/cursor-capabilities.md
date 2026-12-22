@@ -191,8 +191,8 @@ separate conditions.
 
 Output retention is bounded. Interactive sessions can reconnect within the same
 MCP process, but restarting MCP discards its terminal handles and retained output.
-For jobs that must outlive that process, use a caller-owned detached tmux session
-and save output and exit status to VM files. Neither tmux nor VM-local files
+For jobs that must outlive that process, verify detached tmux support on the image first.
+Save output and exit status to VM files. Neither tmux nor VM-local files
 guarantee survival after machine loss. See [terminal behavior and limitations](terminal.md)
 for configuration, cleanup, output paging, and recovery details.
 

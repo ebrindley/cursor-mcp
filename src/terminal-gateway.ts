@@ -27,27 +27,33 @@ export interface TerminalPeer {
 }
 export type Pod = { podId: string; tenantId: string; cluster: string; ptyAuthToken: string;
   networkToken?: string; portTokens?: { port: number; token: string }[]; podProxyUrlTemplate?: string };
-export type SocketFactory = (url: string) => WebSocket;
+export type SocketFactory = (url: string, headers: Record<string, string>) => WebSocket;
+
+// Node's Undici accepts handshake headers in its second argument, unlike the DOM declaration.
+const openSocket: SocketFactory = (url, headers) =>
+  new WebSocket(url, { headers } as unknown as string[]);
 
 /** Routing and credentials come only from authenticated GetMachine responses. */
 function gatewayUrl(pod: Pod): string {
   const label = /^[a-zA-Z0-9-]+$/;
   if (![pod.tenantId, pod.podId, pod.cluster].every(value => label.test(value)))
     throw new TerminalFailure('invalid_machine_response');
+  if (!pod.ptyAuthToken) throw new TerminalFailure('terminal_unavailable');
+  if (pod.podProxyUrlTemplate !== undefined && (!pod.podProxyUrlTemplate || /[?#]/.test(pod.podProxyUrlTemplate)))
+    throw new TerminalFailure('invalid_machine_response');
   const id = `pod-${pod.podId.replace(/^pod-/, '')}`;
   const base = pod.podProxyUrlTemplate
-    ? pod.podProxyUrlTemplate.replaceAll('{tenantId}', pod.tenantId).replaceAll('{podId}', id)
+    ? pod.podProxyUrlTemplate.replaceAll('{tenantId}', pod.tenantId).replaceAll('{podId}', pod.podId)
       .replaceAll('{port}', '26054').replace(/\/+$/, '').replace(/^http/, 'ws')
     : `wss://${pod.tenantId}-${id}-26054.${pod.cluster}.cursorvm.com`;
   let url: URL;
   try { url = new URL(`${base}/`); } catch { throw new TerminalFailure('invalid_machine_response'); }
-  if (url.protocol !== 'wss:') throw new TerminalFailure('invalid_machine_response');
+  if (url.protocol !== 'wss:' || url.username || url.password) throw new TerminalFailure('invalid_machine_response');
   const portToken = pod.portTokens?.find(entry => entry.port === 26054);
   const token = portToken ? portToken.token : pod.networkToken;
   if (!token) throw new TerminalFailure('terminal_unavailable');
   url.searchParams.delete('network_token'); url.searchParams.delete('port_token');
   url.searchParams.set(portToken ? 'port_token' : 'network_token', token);
-  url.searchParams.set('token', pod.ptyAuthToken);
   return url.toString();
 }
 
@@ -61,9 +67,21 @@ export class TerminalGateway implements TerminalPeer {
   private readonly pending = new Map<string, { socket: WebSocket; streaming: boolean; frame: (value: Record<string, unknown>) => void; fail: (code: string) => void }>();
   private readonly idle = new Set<() => void>();
   private keepalive: DisposableTimer | undefined;
+  private heartbeat: DisposableTimer | undefined;
   private missedKeepalives = 0;
-  constructor(private readonly pod: Pod, private readonly socketFactory: SocketFactory = url => new WebSocket(url),
-    private readonly requestTimeoutMs = 10000, private readonly signal?: AbortSignal, private readonly keepaliveMs = 20000) {
+  private pulse(socket: WebSocket) {
+    this.heartbeat?.dispose();
+    if (this.disposed || this.socket !== socket || socket.readyState !== 1) return;
+    this.heartbeat = schedule(5000, () => {
+      if (this.disposed || this.socket !== socket || socket.readyState !== 1) return;
+      try { socket.send(JSON.stringify({ type: 2, requestId: "keepalive" })); }
+      catch { this.halfOpen(socket); return; }
+      this.pulse(socket);
+    });
+    this.heartbeat.unref();
+  }
+  constructor(private readonly pod: Pod, private readonly socketFactory: SocketFactory = openSocket,
+    private readonly requestTimeoutMs = 10000, private readonly signal?: AbortSignal, private readonly probeMs = 20000) {
     signal?.addEventListener('abort', this.abort, { once: true });
     if (signal?.aborted) this.close();
   }
@@ -76,7 +94,7 @@ export class TerminalGateway implements TerminalPeer {
     try { url = gatewayUrl(this.pod); } catch (error) { return Promise.reject(error); }
     this.opening = new Promise<WebSocket>((resolve, reject) => {
       let socket: WebSocket;
-      try { socket = this.socketFactory(url); }
+      try { socket = this.socketFactory(url, { Authorization: `Bearer ${this.pod.ptyAuthToken}` }); }
       catch { reject(new TerminalFailure('gateway_unavailable')); return; }
       this.socket = socket;
       let opened = false;
@@ -84,6 +102,7 @@ export class TerminalGateway implements TerminalPeer {
       const onDeadline = () => { failed(); socket.close(); };
       openingScope.signal.addEventListener('abort', onDeadline, { once: true });
       const failed = () => {
+        if (this.socket === socket) this.heartbeat?.dispose();
         openingScope.dispose();
         openingScope.signal.removeEventListener('abort', onDeadline);
         if (!opened) reject(new TerminalFailure('gateway_unavailable'));
@@ -92,7 +111,7 @@ export class TerminalGateway implements TerminalPeer {
       };
       this.failOpening = failed;
       socket.addEventListener('open', () => {
-        opened = true; this.missedKeepalives = 0; openingScope.dispose(); openingScope.signal.removeEventListener('abort', onDeadline); resolve(socket);
+        opened = true; this.pulse(socket); this.missedKeepalives = 0; openingScope.dispose(); openingScope.signal.removeEventListener('abort', onDeadline); resolve(socket);
       }, { once: true });
       socket.addEventListener('error', failed);
       socket.addEventListener('close', failed);
@@ -115,14 +134,13 @@ export class TerminalGateway implements TerminalPeer {
   }
 
   private streams(socket: WebSocket) { return [...this.pending.values()].some(request => request.socket === socket && request.streaming); }
-  /** The pod gateway closed a socket idle in both directions for ~60s even with an AttachPty pending (observed 2026-09-16), so an
-   *  idle unary keeps the current socket warm. One missed keepalive proves nothing; two in a row with no frame between mean the
-   *  socket is half open, and its streams fail as gateway_disconnected so recovery can reattach them. */
+  /** Heartbeats are one-way. Only probe stalled streams after 20 seconds without inbound traffic.
+   * Two unanswered probes let callers recover a half-open connection. */
   private rearm(socket: WebSocket | undefined = this.socket) {
     if (this.socket !== socket) return;
     this.keepalive?.dispose(); this.keepalive = undefined;
-    if (!socket || this.disposed || !this.keepaliveMs || socket.readyState !== 1 || !this.streams(socket)) return;
-    const timer = schedule(this.keepaliveMs, () => {
+    if (!socket || this.disposed || !this.probeMs || socket.readyState !== 1 || !this.streams(socket)) return;
+    const timer = schedule(this.probeMs, () => {
       this.keepalive = undefined;
       if (this.disposed || this.socket !== socket || socket.readyState !== 1 || !this.streams(socket)) return;
       void independently(() => this.unary('ListPtys', {})).then(() => { if (this.socket === socket) this.missedKeepalives = 0; }, error => {
@@ -264,6 +282,7 @@ export class TerminalGateway implements TerminalPeer {
   }
   close() {
     this.disposed = true;
+    this.heartbeat?.dispose();
     this.rearm();
     this.signal?.removeEventListener('abort', this.abort);
     this.failOpening?.();

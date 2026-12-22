@@ -47,7 +47,7 @@ test('JSON unary request uses exact service route, accepts an empty default resp
   const result = f.gateway.unary('ListPtys', {});
   f.socket().respond = frame => f.socket().reply(frame.requestId);
   expect(await result).toEqual({});
-  expect(f.socket().sent[0]).toMatchObject({ path: '/agent.v1.PtyHostService/ListPtys', headers: { 'content-type': 'application/json' } });
+  expect(f.socket().sent[0]).toMatchObject({ path: '/agent.v1.PtyHostService/ListPtys', headers: { 'content-type': 'application/json', authorization: 'Bearer private-pty' } });
   f.gateway.close(); expect(f.socket().readyState).toBe(3);
 });
 
@@ -166,12 +166,14 @@ test.each([
   { name: 'port token only', changes: { networkToken: undefined, portTokens: [{ port: 26054, token: 'private-port' }] }, host: 'tenant-test-pod-test-26054.cluster-test.cursorvm.com', auth: 'port_token', token: 'private-port' },
   { name: 'port token precedence', changes: { portTokens: [{ port: 26054, token: 'private-port' }] }, host: 'tenant-test-pod-test-26054.cluster-test.cursorvm.com', auth: 'port_token', token: 'private-port' },
   { name: 'unrelated port token', changes: { portTokens: [{ port: 6080, token: 'private-desktop' }] }, host: 'tenant-test-pod-test-26054.cluster-test.cursorvm.com', auth: 'network_token', token: 'private-network' },
+  { name: 'raw template id', changes: { podId: 'test', podProxyUrlTemplate: 'wss://{tenantId}-{podId}-{port}.proxy.cursorvm.com' }, host: 'tenant-test-test-26054.proxy.cursorvm.com', auth: 'network_token', token: 'private-network' },
   { name: 'HTTPS proxy template', changes: { podProxyUrlTemplate: 'https://{tenantId}-{podId}-{port}.proxy.cursorvm.com/' }, host: 'tenant-test-pod-test-26054.proxy.cursorvm.com', auth: 'network_token', token: 'private-network' },
 ])('terminal discovery connects with $name', async ({ changes, host, auth, token }) => {
   const fetcher = vi.fn(async (url: string | URL | Request) => new Response(JSON.stringify(
     String(url).endsWith('exchange_user_api_key') ? { accessToken: 'private-account' } : { machine: { pod: { ...pod, ...changes } } }))) as unknown as typeof fetch;
   const urls: URL[] = [];
-  const connector = new CursorTerminalConnector('private-api-key', 'bc-test', fetcher, url => {
+  const connector = new CursorTerminalConnector('private-api-key', 'bc-test', fetcher, (url, headers) => {
+    expect(headers.Authorization).toBe("Bearer private-pty");
     urls.push(new URL(url));
     const socket = new Socket(); socket.respond = frame => socket.reply(frame.requestId);
     return socket as unknown as WebSocket;
@@ -182,11 +184,14 @@ test.each([
     expect(urls).toHaveLength(1);
     expect(urls[0]!.protocol).toBe('wss:'); expect(urls[0]!.host).toBe(host);
     expect(urls[0]!.pathname).toBe('/');
-    expect([...urls[0]!.searchParams]).toEqual([[auth, token], ['token', 'private-pty']]);
+    expect([...urls[0]!.searchParams]).toEqual([[auth, token]]);
   } finally { connection.peer.close(); }
 });
 
 test.each([
+  { changes: { ptyAuthToken: '' }, code: 'terminal_unavailable' },
+  { changes: { podProxyUrlTemplate: 'wss://example.test/?token=x' }, code: 'invalid_machine_response' },
+  { changes: { podProxyUrlTemplate: 'wss://example.test/#' }, code: 'invalid_machine_response' },
   { changes: { networkToken: undefined }, code: 'terminal_unavailable' },
   { changes: { portTokens: [{ port: 26054, token: '' }] }, code: 'terminal_unavailable' },
   { changes: { podProxyUrlTemplate: 'http://{tenantId}-{podId}-{port}.proxy.cursorvm.com' }, code: 'invalid_machine_response' },
@@ -386,7 +391,26 @@ test('an inherited discovery deadline is classified separately from raw caller c
   } finally { parent.dispose(); vi.useRealTimers(); }
 });
 
-test('an idle stream is kept warm by one ListPtys, a received frame restarts the interval, and settling ends keepalives', async () => {
+test('gateway heartbeat runs every five seconds independently of traffic and ends on close', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const result = f.gateway.unary('ListPtys', {});
+    const socket = f.socket();
+    socket.respond = frame => socket.reply(frame.requestId);
+    await vi.advanceTimersByTimeAsync(4999);
+    await result;
+    expect(socket.sent).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5001);
+    const heartbeat = { type: 2, requestId: 'keepalive' };
+    expect(socket.sent.slice(1)).toEqual([heartbeat, heartbeat]);
+    f.gateway.close();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(socket.sent).toHaveLength(3);
+  } finally { vi.useRealTimers(); }
+});
+
+test('an idle stream is probed by one ListPtys, a received frame restarts the interval, and settling ends keepalives', async () => {
   vi.useFakeTimers();
   try {
     const f = fixture(10000, 20000), controller = new AbortController(), events: unknown[] = [];
@@ -403,7 +427,7 @@ test('an idle stream is kept warm by one ListPtys, a received frame restarts the
     await vi.advanceTimersByTimeAsync(5000);
     expect(events).toHaveLength(1); expect(listPtys(socket)).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(15000);
-    expect(socket.sent[1]).toMatchObject({ type: 1, path: '/agent.v1.PtyHostService/ListPtys', headers: { 'content-type': 'application/json' } });
+    expect(listPtys(socket)[0]).toMatchObject({ type: 1, path: '/agent.v1.PtyHostService/ListPtys', headers: { 'content-type': 'application/json' } });
     expect(listPtys(socket)).toHaveLength(1);
     socket.frame({ type: 3, requestId: id, body: Buffer.concat([encode({ ptyExited: { exitCode: 0 } }), encode({}, 2)]).toString('base64') });
     socket.frame({ type: 5, requestId: id, trailers: {} });
@@ -426,7 +450,7 @@ test('an unanswered keepalive times out on its own and leaves its stream to fini
     await vi.advanceTimersByTimeAsync(20000);
     expect(listPtys(socket)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(10000);
-    expect(socket.sent.filter(frame => frame.type === 2)).toEqual([{ type: 2, requestId: listPtys(socket)[0]!.requestId }]);
+    expect(socket.sent.filter(frame => frame.type === 2 && frame.requestId !== 'keepalive')).toEqual([{ type: 2, requestId: listPtys(socket)[0]!.requestId }]);
     socket.frame({ type: 3, requestId: id, body: Buffer.concat([encode({ ptyData: { data: '' } }), encode({}, 2)]).toString('base64') });
     socket.frame({ type: 5, requestId: id, trailers: {} });
     await result; expect(events).toHaveLength(1); expect(listPtys(socket)).toHaveLength(1);
@@ -441,7 +465,7 @@ test('keepalives need a live socket with a pending stream, so unary-only work, a
     const read = quiet.gateway.unary('ListPtys', {});
     quiet.socket().respond = frame => quiet.socket().reply(frame.requestId);
     await vi.advanceTimersByTimeAsync(60000);
-    expect(await read).toEqual({}); expect(quiet.socket().sent).toHaveLength(1); quiet.gateway.close();
+    expect(await read).toEqual({}); expect(listPtys(quiet.socket())).toHaveLength(1); quiet.gateway.close();
 
     const closed = fixture(10000, 20000); // close() disarms a keepalive that is already armed.
     const detached = closed.gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal).catch(error => error);
@@ -472,20 +496,23 @@ test('keepalives need a live socket with a pending stream, so unary-only work, a
   } finally { vi.useRealTimers(); }
 });
 
-test('two consecutive unanswered keepalives fail the half-open socket streams as gateway_disconnected', async () => {
+test('default gateway recovers half-open streams after two timed out probes', async () => {
   vi.useFakeTimers();
   try {
-    const f = fixture(10000, 20000);
-    const result = f.gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal).catch(error => error);
-    const socket = f.socket();
+    const socket = new Socket(1);
+    const gateway = new TerminalGateway(pod, () => socket as unknown as WebSocket);
+    const result = gateway.stream('AttachPty', { ptyId: 'owned' }, () => {}, new AbortController().signal).catch(error => error);
     socket.respond = frame => { if (String(frame.path).endsWith('/AttachPty')) socket.frame({ type: 4, requestId: frame.requestId, status: 200 }); };
-    await vi.advanceTimersByTimeAsync(30000); // First keepalive sent at 20s, timed out at 30s.
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(socket.sent.filter(frame => frame.requestId === "keepalive")).toHaveLength(3);
+    expect(listPtys(socket)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(10001);
     expect(listPtys(socket)).toHaveLength(1); expect(socket.readyState).toBe(1);
     await vi.advanceTimersByTimeAsync(30000); // Second sent at 50s, timed out at 60s.
     expect(listPtys(socket)).toHaveLength(2);
     expect(await result).toMatchObject({ code: 'gateway_disconnected', submitted: true, detail: { operation: 'AttachPty' } });
     expect(socket.readyState).toBe(3);
-    f.gateway.close();
+    gateway.close();
   } finally { vi.useRealTimers(); }
 });
 
