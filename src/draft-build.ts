@@ -152,17 +152,18 @@ async function baseline(client: CursorClient, path: string, environmentId: strin
 
 type MonitorCall = Pick<DraftBuildCall, "monitorAttempts" | "monitorIntervalSeconds" | "previousStatus" | "waitMs">;
 
-async function observe(client: CursorClient, profile: Profile | undefined, environment: Environment, buildId: string, call: MonitorCall, draft = true) {
+async function observe(client: CursorClient, profile: Profile | undefined, environment: Environment, buildId: string, call: MonitorCall, draft = true, refs?: z.infer<typeof DraftRefs>) {
   const requested = call.waitMs !== 0 && (call.waitMs !== undefined || call.monitorAttempts !== undefined ||
     call.monitorIntervalSeconds !== undefined || call.previousStatus !== undefined);
   if (!requested) {
-    return { build: undefined, monitor: { status: "NOT_REQUESTED", buildId, environmentPublicId: environment.id,
+    return { refsVerification: "unverified" as const, build: undefined, monitor: { status: "NOT_REQUESTED", buildId, environmentPublicId: environment.id,
       attempts: 0, reason: "The receipt is available. Exact Build readback was not requested." } };
   }
   const scope = requestScope(Math.min(call.waitMs ?? 45_000, 45_000));
   const limit = call.monitorAttempts ?? 1;
   let attempts = 0;
   let build: ReturnType<typeof publicBuildView> | undefined;
+  let refsVerification: ReturnType<typeof checkBranches> = "unverified";
   let reason = "The accepted Build has no exact readback yet.";
   let stale = false;
   try {
@@ -177,6 +178,8 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
             reason = "The exact read returned a different identity. Reconcile the accepted Build.";
             break;
           }
+          // A filtered response can hide unexpected overrides. Compare before projection.
+          if (refs) refsVerification = checkBranches(refs, row.requestedRefs);
           build = publicBuildView(row, environment, visible);
           stale = call.previousStatus !== undefined && isTerminalBuild(call.previousStatus) && call.previousStatus !== build.status;
           reason = stale ? "The exact read conflicts with the previous terminal status." : `Exact Build read returned ${build.status}.`;
@@ -195,7 +198,7 @@ async function observe(client: CursorClient, profile: Profile | undefined, envir
   finally { scope.dispose(); }
   const status = stale ? "READBACK_STALE" : build?.terminal ? "TERMINAL" : build ? "PENDING" : "READBACK_UNAVAILABLE";
   return {
-    build,
+    build, refsVerification,
     monitor: { status, buildId, environmentPublicId: environment.id, attempts, terminal: build?.terminal ?? false,
       outcome: build?.outcome ?? "unknown", deadlineExceeded: scope.stopReason() === "deadline", reason },
   };
@@ -273,17 +276,16 @@ export async function startDraftBuild(client: CursorClient, profile: Profile | u
     return { status: "NOT_ACCEPTED_UNKNOWN", trigger: { ...base, status: "NOT_ACCEPTED_UNKNOWN",
       source: "none", dispatched: null, reason, nextSteps: [reads.reconcile] }, ...common, text: `${reason} ${reads.reconcile}` };
   }
-  const { build, monitor } = await observe(client, profile, environment, receipt.id, call);
+  const { build, monitor, refsVerification } = await observe(client, profile, environment, receipt.id, call, true, refs);
   const sourceVerification = build?.source === undefined ? "unverified" : build.source === "API" ? "verified" : "mismatch";
   const draftVerification = !build ? "unverified" : build.isDraft ? "verified" : "mismatch";
-  const refsVerification = refs && checkBranches(refs, build?.requestedRefs);
   const status = draftVerification === "mismatch" ? "DRAFT_STATUS_CONTRADICTED"
     : sourceVerification === "mismatch" || refsVerification === "mismatch" ? "READBACK_MISMATCH" : "ADOPTED";
   let reason = "Cursor accepted the draft request and returned this exact Build id.";
   if (sourceVerification === "mismatch") reason += " The exact row's source conflicts with the API submission.";
   if (sourceVerification === "unverified") reason += " The API source has not been independently observed.";
   if (refsVerification === "mismatch") reason += " The reported branch choices conflict with the request.";
-  if (refsVerification === "unverified") reason += " Branch choices are unverified. Inspect requestedRefs and repoCommits on the exact Build.";
+  if (refs && refsVerification === "unverified") reason += " Branch choices are unverified. Inspect requestedRefs and repoCommits on the exact Build.";
   const nextSteps = [reads.monitor];
   if (draftVerification === "mismatch") {
     reason += " The exact row reports draft:false. A successful non-draft Build can change what new agents boot from.";

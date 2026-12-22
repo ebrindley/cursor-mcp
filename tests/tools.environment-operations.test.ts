@@ -551,6 +551,15 @@ describe("cursor_trigger_build", () => {
       trigger: { refsVerification: state, requestedRefs: sent }, build: { repoCommits: [{ commitSha: "abc" }] } });
   });
 
+  it("does not verify draft overrides after filtering out an unexpected private ref", async () => {
+    const hidden = "github.com/private/other";
+    const { result } = await direct({
+      [`GET ${buildPath}/${draftRow.id}`]: { ...draftRow, requestedRefs: [...refs, { repoUrl: hidden, ref: "secret-branch" }] },
+    }, { refs, monitorAttempts: 1 }, branchPolicy());
+    expect(result.structuredContent).toMatchObject({ status: "READBACK_MISMATCH", trigger: { refsVerification: "mismatch" } });
+    expect(JSON.stringify(result)).not.toMatch(/private\/other|secret-branch/);
+  });
+
   it("never dispatches unauthorized, duplicate, unattached, resumed or non-draft branch requests", async () => {
     const denied = await direct({}, { refs });
     expect(denied.result.isError).toBe(true);
