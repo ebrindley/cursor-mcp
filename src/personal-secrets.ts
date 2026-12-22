@@ -133,15 +133,18 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
     } else if (selected.length !== 1 || !sameScope(selected[0]!, target)) {
       stop("Expected one exact personal runtime version. Supply its complete repository set and exact name.");
     }
+    // Build-only and unknown types give no evidence of a runtime fallback.
+    const runtimeMatch = (entry: Entry) => overlaps(entry) &&
+      ["runtime_secret", "environment_variable", "http_secret"].includes(entry.type);
     const team = await list("team").catch(error => {
       if (error instanceof TeamMembershipRequired) return undefined;
       throw error;
     });
-    const environments = (await list("environment")).filter(overlaps);
+    const environments = (await list("environment")).filter(runtimeMatch);
     return {
       user: me.userId, action, name, repos, version: selected[0]?.id,
-      team: team?.filter(overlaps).map(entry => ({ id: entry.id, repos: repos.filter(r => !entry.repos.length || entry.repos.includes(r)) })),
-      environments: environments.map(entry => ({ id: entry.id, environment: entry.owner.environmentId })),
+      team: team?.filter(runtimeMatch).map(entry => ({ id: entry.id, type: entry.type, repos: repos.filter(r => !entry.repos.length || entry.repos.includes(r)) })),
+      environments: environments.map(entry => ({ id: entry.id, type: entry.type, environment: entry.owner.environmentId })),
     };
   }
 
@@ -152,8 +155,8 @@ export async function execute(target: Target, key: string, ask: Prompt, signal: 
       action + " " + name + " " + (before.version ?? "(new)"),
       "Repositories: " + repos.join(", "),
       before.team === undefined ? "Team fallbacks: unverified (team membership required)" :
-        "Team fallbacks: " + (before.team.map(t => t.id + " for " + t.repos.join(", ")).join("; ") || "none visible"),
-      "Visible environment overrides: " + (before.environments.map(e => e.environment ?? "unknown").join(", ") || "none"),
+        "Team fallbacks: " + (before.team.map(t => t.id + " (" + t.type + ") for " + t.repos.join(", ")).join("; ") || "none visible"),
+      "Visible environment overrides: " + (before.environments.map(e => (e.environment ?? "unknown") + " (" + e.type + ")").join(", ") || "none"),
       "Other environments may be invisible. Launch variables take precedence. Running agents keep old values.",
       "Type " + name + " to confirm (hidden): ",
     ].join("\n"));

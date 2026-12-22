@@ -137,6 +137,16 @@ it("includes mixed-case team and URL environment matches in the preview", async 
   expect(f.prompts[0]).toContain(environmentId);
 });
 
+it("does not promise a runtime substitute from Build-only or unrecognized types", async () => {
+  const f = fixture("delete", () => ok({ name: row.name }), [row], {
+    team: [{ ...row, owner: { type: "team" }, type: "build_secret" }],
+    environment: [{ ...row, owner: { type: "environment" }, type: "future_type" }],
+  });
+  await f.run();
+  expect(f.prompts[0]).toContain("Team fallbacks: none visible");
+  expect(f.prompts[0]).toContain("Visible environment overrides: none");
+});
+
 it("distinguishes unrecognized ID formats and failures after dispatch", async () => {
   const bad = fixture("rotate", () => ok(row), [{ ...row, id: "foreign" }]);
   await expect(bad.run()).rejects.toThrow("Unrecognized inventory format");
