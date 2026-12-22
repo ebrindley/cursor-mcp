@@ -525,6 +525,13 @@ describe("safety findings", () => {
     expect(secret?.line).toBe(2);
   });
 
+  it.each(["powershell", "bash", undefined])("targets the strict shell advisory to Bash (%s)", shell => {
+    const result = validateDefinition({ text: JSON.stringify({ platform: "windows", shell, install: "echo hello" }),
+      source: "proposed", origin: "test" });
+    expect(result.definition).toBeDefined();
+    expect(result.safety.some(item => item.code === "STRICT_SHELL_MODE_ABSENT")).toBe(shell === "bash");
+  });
+
   it("treats strict shell mode as advisory, and only for install and start", () => {
     const advisories = result.safety.filter(
       (finding) => finding.code === "STRICT_SHELL_MODE_ABSENT",

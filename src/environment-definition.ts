@@ -830,12 +830,12 @@ export function analyzeSafety(
   for (const target of targets) findings.push(...scanScript(target));
 
   // Advisory, not an error: the published schema types these fields as plain
-  // strings and documents no shell mode. Only the multi-command scripts are
+  // strings. Only Bash setup scripts are
   // judged -- a terminal command is one command, and asking it to set shell
   // options would be noise.
   for (const target of targets) {
     if (target.path !== "baseInstall" && target.path !== "install" && target.path !== "start") continue;
-    if (!summarizeScript(target.script).strictShellMode) {
+    if ((definition.platform !== "windows" || definition.shell === "bash") && !summarizeScript(target.script).strictShellMode) {
       findings.push({
         code: "STRICT_SHELL_MODE_ABSENT",
         severity: "advisory",
