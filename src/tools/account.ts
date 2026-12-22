@@ -369,7 +369,7 @@ export function registerAccountTools(
       inputSchema: {
         control: ControlId.describe("Workspace or account control to read."),
         detail: z.boolean().optional().describe("For models, include supported parameters and variants."),
-        check: CheckInput.optional().describe("Check required runtime names for one repository. Metadata only, no authentication test."),
+        check: CheckInput.optional().describe("Check required runtime names for one repository or a repository-free environment. Metadata only, no authentication test."),
         scope: SecretScope.optional().describe(
           "For secrets: environment (needs environment or environmentPublicId), personal, team, or account. Required; there is no default.",
         ),
@@ -576,7 +576,7 @@ async function readSecretsControl(
     if (call.check && scope !== "account") {
       const readiness = await checkReadiness(client, profile, scope, call, call.check);
       const result = { ...capabilityResult(read, {
-        reason: `Runtime metadata only for ${readiness.repository}. ${readiness.complete ? "Checked" : "Incomplete"} scopes: ` +
+        reason: `Runtime metadata only for ${readiness.repository ?? "a repository-free environment"}. ${readiness.complete ? "Checked" : "Incomplete"} scopes: ` +
           readiness.scopes.map(s => s.scope + (s.incomplete ? " (" + s.incomplete + ")" : "")).join(", ") +
           ". Launch variables can override stored values. Running agents retain old values. Build-based agents may need a newer Build. Credential validity and delivery were not tested.",
         nextSteps: [],

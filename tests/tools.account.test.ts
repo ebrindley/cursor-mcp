@@ -578,6 +578,40 @@ describe("secrets inventory", () => {
 
   const check = { repository: "acme/api", requiredNames: ["KEY"], includeInherited: true };
   const target = { scope: "environment", environment: "dev", check };
+  const freeProfile = { environments: [{ name: "dev", publicId: ENV_ID, scope: "team", repositoryFree: true }] };
+  const freeCheck = { requiredNames: ["KEY", "SCOPED", "PERSONAL"], includeInherited: true };
+  it("matches unrestricted versions only for an authorized repository-free environment", async () => {
+    const page = (...items: unknown[]) => json({ items, nextCursor: null });
+    fetchImpl.mockResolvedValueOnce(json({ ...environment, repos: [] }))
+      .mockResolvedValueOnce(page(version("KEY", { repos: [] }), version("KEY"),
+        version("SCOPED", { repos: ["gitlab.com/group/project"] })))
+      .mockResolvedValueOnce(page(version("PERSONAL", { owner: { type: "user" }, repos: [] })))
+      .mockResolvedValueOnce(page(version("KEY", { repos: [] })));
+    const result = await get(await connect(fetchImpl, profilePolicy(freeProfile)), { ...target, check: freeCheck });
+    expect(result.structuredContent).toMatchObject({ readiness: { repository: null, environmentPublicId: ENV_ID,
+      complete: true, items: [
+        { state: "configured", effectiveScope: "environment", shadowedScopes: ["team"] },
+        { state: "other_repositories" }, { state: "configured", effectiveScope: "personal" },
+      ] } });
+    expect(JSON.stringify(result)).not.toMatch(/undefined|secv_/);
+  });
+
+  it("requires confirmed empty repositories and an explicit grant before reading names", async () => {
+    for (const [policy, repos] of [
+      [profilePolicy(), []], [profilePolicy(), environment.repos], [profilePolicy(freeProfile), undefined],
+      [profilePolicy({ ...freeProfile, allowNoRepository: false }), []],
+    ] as const) {
+      fetchImpl.mockResolvedValueOnce(json({ ...environment, repos }));
+      expect((await get(await connect(fetchImpl, policy), { ...target, check: freeCheck })).isError).toBe(true);
+    }
+    expect(urls()).toHaveLength(4);
+    const client = await connect(fetchImpl, profilePolicy());
+    for (const scope of ["personal", "team"]) {
+      expect((await get(client, { scope, check: { requiredNames: ["KEY"] } })).isError).toBe(true);
+    }
+    expect(urls()).toHaveLength(4);
+  });
+
   it("checks only requested runtime names in environment, personal, team order", async () => {
     const page = (...items: unknown[]) => json({ items, nextCursor: null });
     fetchImpl.mockResolvedValueOnce(json(environment))

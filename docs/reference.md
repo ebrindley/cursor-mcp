@@ -443,7 +443,13 @@ Use `cursor_get_workspace_control` before launching an agent to check runtime me
 ```
 
 Supply 1 to 32 exact variable names and a repository permitted by the profile.
-Environment checks require an attached repository. By default only the selected
+For a repository-backed environment the repository must be attached. Omit
+`check.repository` only when the profile pins the environment with
+`repositoryFree: true` and the API confirms an empty repository list.
+Then `readiness.repository` is `null` and only unrestricted versions
+(`repos: []`) count as metadata matches, including in inherited scopes.
+
+By default only the selected
 environment, personal or team scope is checked. Only environment checks accept
 `includeInherited: true`, which adds personal then team metadata in precedence
 order. Checks cannot use account scope, account consent or a continuation cursor.

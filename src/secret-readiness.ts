@@ -10,7 +10,7 @@ import {
 } from "./secret-inventory.js";
 
 export const CheckInput = z.strictObject({
-  repository: z.string().min(1).max(2048),
+  repository: z.string().min(1).max(2048).optional().describe("Omit only for an explicitly authorized repository-free environment."),
   requiredNames: z.array(z.string().max(255).regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).min(1).max(32),
   includeInherited: z.boolean().optional().describe("For an environment only, also check your personal and team inventories."),
 });
@@ -23,7 +23,7 @@ interface Scan {
 }
 
 export const ReadinessSchema = z.object({
-  repository: z.string(),
+  repository: z.string().nullable(),
   environmentPublicId: z.string().optional(),
   scopes: z.array(z.object({ scope: z.string(), incomplete: z.string().optional() })),
   complete: z.boolean(),
@@ -37,7 +37,7 @@ export const ReadinessSchema = z.object({
 });
 export type Readiness = z.infer<typeof ReadinessSchema>;
 
-function assess(name: string, repository: string, scans: Scan[]): Readiness["items"][number] {
+function assess(name: string, repository: string | null, scans: Scan[]): Readiness["items"][number] {
   const matches: { scope: Scope; count: number }[] = [];
   let uncertain = false, elsewhere = false, buildOnly = false;
   let winnerEstablished = false;
@@ -46,6 +46,10 @@ function assess(name: string, repository: string, scans: Scan[]): Readiness["ite
     let count = 0;
     for (const item of items) {
       if (item.name.toLowerCase() !== name.toLowerCase()) continue;
+      if (repository === null && item.repos.length) {
+        if (item.name === name) elsewhere = true;
+        continue;
+      }
       let unsupported = false;
       if (item.repos.length && !item.repos.some(repo => {
         try { return repoKey(repo) === repository; }
@@ -85,9 +89,13 @@ export async function checkReadiness(client: CursorClient, profile: Profile | un
     throw new PolicyError("includeInherited requires scope=environment.");
   }
   if (!profile) throw new PolicyError("Secret checks require a profile with repository access.");
-  const repository = repoKey(assertRepoAllowed(profile, check.repository));
+  const repository = check.repository === undefined ? null : repoKey(assertRepoAllowed(profile, check.repository));
   const env = scope === "environment" ? await resolveEnvironmentTarget(client, profile, target) : undefined;
-  if (env && !env.repos.some(repo => repoKey(repo.url) === repository)) {
+  // Environment resolution already enforces the repositoryFree binding for an empty list.
+  if (repository === null && env?.repos.length !== 0) {
+    throw new PolicyError("A repository is required unless checking a repository-free environment.");
+  }
+  if (repository !== null && env && !env.repos.some(repo => repoKey(repo.url) === repository)) {
     throw new PolicyError("The requested repository is not attached to the environment.");
   }
   const scopes: Scope[] = check.includeInherited ? ["environment", "personal", "team"] : [scope];
