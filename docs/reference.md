@@ -380,6 +380,51 @@ writes return `unsupported` after the existing tool allowlist and `confirm: true
 `plan_required` / `feature_unavailable` / `role_forbidden` is `unavailable-on-plan`. Slack,
 Origin, billing, and self-hosted fleets are not in the catalog.
 
+### Repository-free macOS environments
+
+Use a unique name. Grant the active profile `restCreateEnabled: true` and
+`repositoryFreeCreateNames: ["mac-scratch"]` plus the ordinary environment
+name grant and creation tool. Preview and confirm `cursor_create_environment`
+with `environment: "mac-scratch"`, `repos: []` and this document.
+
+```json
+{"platform":"macos","macos":{"xcode":"27.2"}}
+```
+
+Replace the name grant with the returned binding (name, publicId, scope and
+`repositoryFree: true`) before operating the environment. Omit binding `repos`.
+Agent launch and lifecycle access also require `allowNoRepository: true` or, when omitted,
+permission to create agents. Environment administration uses its own grants. An explicit
+`allowNoRepository: false` blocks it. Named access still grants environment
+secrets and network policy. Grant Save and Delete separately. Launch with
+`cursor_create_agent` using only `environment` as the target. Missing repository
+metadata fails verification. Verify the OS and Xcode on the VM, since a pin
+takes effect with a successful Build.
+
+A separate cleanup profile needs the same named binding and no-repository access.
+Generating a fresh cleanup profile replaces manual bindings. Review it before use.
+Build log text is withheld when there is no checkout to establish repository scope.
+
+Use `baseInstall` instead of a Dockerfile, image or snapshot. Nested virtualization
+is unavailable. Only Windows accepts `shell`. For a scripted Mac without a pin,
+a server-added Xcode default appears in `serverAssigned`. Pin explicitly for
+exact verification. Capacity, Privacy Mode, CMEK and account restrictions can
+prevent startup. Check the catalog before repeating any uncertain write.
+
+On macOS, repositories live under `/agent/repos/<repo>`. Use explicit working
+directories and Bash 3.2 syntax. In a December 2026 pilot, commands started in
+`/tmp`. The test directory there disappeared across sleep and resume, while
+a file in `/opt/cursor/artifacts` survived and could be read through MCP.
+No VM-local path is guaranteed durable. Download deliverables promptly.
+Verify detached tmux support before relying on it. After launch, if
+`cursor_vm_status` reports `gateway_unavailable`, check again after 1, 2, 4 and
+8 seconds within your deadline. Stop on cancellation, readiness or any other
+result. Do not replay the launch or automatically submit a paid follow-up.
+A signaled wake did not restore the terminal within 45 seconds in this pilot.
+Check readiness separately. A minimal follow-up run restored access.
+Uploads require GNU `gmv` or `mv` for exact destination semantics. Sleep ends
+processes and terminal sessions. Reconnect and start new processes after wake.
+
 ### Checking required secret names
 
 Use `cursor_get_workspace_control` before launching an agent to check runtime metadata.
@@ -583,8 +628,8 @@ authorized repositories and either account access or the proposed bare name in
 {"environment":"scratch","repos":["ExampleOrg/ExampleRepo"],"document":{"install":"npm ci"}}
 ```
 
-Use one or more distinct GitHub repositories and a complete configuration without
-credentials. Review the target, scripts and warnings. Creation can start a Build.
+Use distinct GitHub repositories or [explicitly authorize a repository-free environment](#repository-free-macos-environments).
+Supply a complete configuration without credentials. Review the target, scripts and warnings. Creation can start a Build.
 Repeat within two minutes on the same server with `confirm: true`, `preview` from
 `result.preview` and `previewToken` from that preview. The ID is empty in this
 preview because the service assigns it. A confirmed request needs a complete

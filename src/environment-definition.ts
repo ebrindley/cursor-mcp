@@ -112,10 +112,14 @@ export const ContainerBuildSchema = z.strictObject({
  * properties are not exempt: accepting one would claim Cursor accepts a
  * document its current published schema rejects.
  */
+export const XcodeVersion = z.string().regex(/^[0-9]+(\.[0-9]+(\.[0-9]+)?( \([0-9A-Za-z]+\))?|\.[0-9]+(\.[0-9]+)? (Beta [1-9][0-9]?|RC( [1-9][0-9]?)?))?$/);
+
 export const EnvironmentDefinitionSchema = z.strictObject({
   name: z.string().optional(),
   user: z.string().optional(),
   platform: z.enum(["ubuntu", "windows", "macos"]).optional(),
+  shell: z.enum(["bash", "powershell"]).optional(),
+  macos: z.strictObject({ xcode: XcodeVersion.optional() }).optional(),
   virtualization: z.enum(["default", "nested"]).optional(),
   baseInstall: z.string().optional(),
   install: z.string().optional(),
@@ -139,6 +143,17 @@ export const EnvironmentDefinitionSchema = z.strictObject({
   build: ContainerBuildSchema.optional(),
   snapshot: z.string().optional(),
   agentCanUpdateSnapshot: z.boolean().optional(),
+}).superRefine((doc, ctx) => {
+  const reject = (key: string, message: string) => ctx.addIssue({ code: "custom", path: [key], message });
+  if (doc.shell !== undefined && doc.platform !== "windows") reject("shell", "shell requires Windows");
+  if (doc.platform !== "macos") {
+    if (doc.macos !== undefined) reject("macos", "macos settings require macOS");
+    return;
+  }
+  for (const key of ["build", "image", "snapshot"] as const) {
+    if (doc[key] !== undefined) reject(key, "macOS uses a fixed image. Use baseInstall instead.");
+  }
+  if (doc.virtualization === "nested") reject("virtualization", "macOS does not support nested virtualization");
 });
 
 export type EnvironmentDefinition = z.infer<typeof EnvironmentDefinitionSchema>;
@@ -149,6 +164,8 @@ export const DEFINITION_PROPERTIES = [
   "name",
   "user",
   "platform",
+  "shell",
+  "macos",
   "virtualization",
   "baseInstall",
   "install",
@@ -316,6 +333,8 @@ export interface NormalizedTerminal {
 export interface NormalizedDefinition {
   name?: TextSummary;
   user?: TextSummary;
+  shell: "bash" | "powershell" | null;
+  macos: { xcode: string | null } | null;
   platform: NonNullable<EnvironmentDefinition["platform"]>;
   virtualization: NonNullable<EnvironmentDefinition["virtualization"]>;
   baseInstall: ScriptSummary | null;
@@ -393,7 +412,7 @@ function snapshotAuthority(
     base,
     agentCanUpdateSnapshotConfigured: configured,
     agentCanUpdateSnapshot:
-      base === "build" || base === "image" ? false : (configured ?? true),
+      definition.platform === "macos" || base === "build" || base === "image" ? false : (configured ?? true),
   };
 }
 
@@ -529,6 +548,8 @@ export function normalizeDefinition(
       ...(bundleUri === undefined ? {} : { bundleUri: bundleUri === true ? true : summarizeText(bundleUri) }),
       ...(extraArgs === undefined ? {} : { extraArgs: extraArgs.map(summarizeText) }),
     },
+    shell: definition.shell ?? null,
+    macos: definition.platform === "macos" ? { xcode: definition.macos?.xcode ?? null } : null,
     platform: definition.platform ?? "ubuntu",
     virtualization: definition.virtualization ?? "default",
     baseInstall: definition.baseInstall === undefined ? null : summarizeScript(definition.baseInstall),
@@ -1199,7 +1220,13 @@ function shape(path: string): string {
 function render(path: string, value: unknown): { text: string; redacted: boolean } {
   // Never emit an arbitrary string from a definition. Even fields normally
   // used for labels or paths can contain an inline credential. Only the
-  // schema's numeric/boolean fields are safe to show verbatim.
+  // schema’s numeric, boolean and constrained platform values are visible.
+  if (typeof value === "string" && (
+    (path === "platform" && ["ubuntu", "windows", "macos"].includes(value)) ||
+    (path === "shell" && ["bash", "powershell"].includes(value)) ||
+    (path === "virtualization" && ["nested", "default"].includes(value)) ||
+    (path === "macos.xcode" && XcodeVersion.safeParse(value).success)
+  )) return { text: value.slice(0, MAX_DIFF_VALUE_CHARS), redacted: false };
   if (typeof value !== "string" && VISIBLE_PATHS.has(shape(path))) {
     // A validated definition holds only JSON values, and `record` never renders
     // an absent one, so this always serializes.

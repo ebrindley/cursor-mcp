@@ -15,9 +15,9 @@ const row = { id, name: environment, owner: "personal", repos: [{ url: "https://
 const list = (items: unknown[] = [], nextCursor?: string) => Response.json({ items, nextCursor });
 const create = { environment, document, repos: [repo] };
 
-async function fixture(responses: Response[], grants = true, deletion = false, settings = false) {
+async function fixture(responses: Response[], grants = true, deletion = false, settings = false, free = false) {
   const policy = PolicySchema.parse({ deleteEnabled: deletion, defaultProfile: "test", profiles: { test: {
-    restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: deletion || settings ? [{ name: environment, publicId: id, scope: "personal", restDeleteEnabled: deletion && grants, restBuildSettingsEnabled: settings && grants }] : [environment],
+    repositoryFreeCreateNames: free ? [environment] : [], restCreateEnabled: grants, tools: ["*"], repos: [repo], environments: deletion || settings ? [{ name: environment, publicId: id, scope: "personal", repositoryFree: free, restDeleteEnabled: deletion && grants, restBuildSettingsEnabled: settings && grants }] : [environment],
   } } });
   const calls: Request[] = [];
   const api = new CursorClient({ apiKey: "offline", fetchImpl: async (url, init) => {
@@ -53,13 +53,32 @@ describe("personal environment creation", () => {
 
   it("checks scope, definition and confirmation before dispatch", async () => {
     const { call, calls, confirmation } = await fixture([]);
-    for (const extra of [{ repos: ["other/repo"] }, { repos: [repo, repo.toLowerCase()] },
+    for (const extra of [{ repos: [] }, { repos: ["other/repo"] }, { repos: [repo, repo.toLowerCase()] },
       { environment: "other" }, { document: { install: 1 } }]) {
       expect((await call({ ...create, ...extra })).isError).toBe(true);
     }
     expect((await call({ ...await confirmation(create), document: {} })).structuredContent)
       .toMatchObject({ status: "PREVIEW_MISMATCH" });
     expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    [{ platform: "macos", ...document }, { xcode: "27" }, "CREATED"],
+    [{ platform: "macos", macos: { xcode: "27.2" } }, { xcode: "27.2" }, "CREATED"],
+    [{ platform: "macos", macos: { xcode: "27.2" } }, { xcode: "27" }, "CREATE_UNVERIFIED"],
+    [{ platform: "macos" }, { xcode: "27" }, "CREATE_UNVERIFIED"],
+    [document, { xcode: "27" }, "CREATE_UNVERIFIED"],
+  ] as const)("checks repository-free readback of %j", async (candidate, macos, status) => {
+    const target = { ...create, document: candidate, repos: [] };
+    const saved = { ...row, repos: [], environmentJson: JSON.stringify({ ...candidate, macos }) };
+    const { call, calls, confirmation } = await fixture([list(), Response.json(saved, { status: 201 }), Response.json(saved)], true, false, false, true);
+    const result = await call(await confirmation(target));
+    expect(result.structuredContent).toMatchObject({ status });
+    expect(await calls[1]!.json()).toMatchObject({ repos: [], environmentJson: JSON.stringify(candidate) });
+    if (status === "CREATED") {
+      expect(result.structuredContent).toMatchObject({ result: { binding: { repositoryFree: true } } });
+      if (!("macos" in candidate)) expect(result.structuredContent).toMatchObject({ result: { serverAssigned: { "macos.xcode": "27" } } });
+    }
   });
 
   it("creates once and returns a binding without write grants after readback", async () => {
@@ -71,6 +90,24 @@ describe("personal environment creation", () => {
     expect(calls.map(r => r.method)).toEqual(["GET", "POST", "GET"]);
     expect(await calls[1]!.json()).toEqual({ name: environment, owner: "personal", repos: row.repos, environmentJson: row.environmentJson });
     expect(JSON.stringify(response)).not.toContain("restSaveEnabled");
+  });
+
+  it.each([
+    [503, "insufficient_capacity", "OUTCOME_UNKNOWN"],
+    [408, "no_capacity", "OUTCOME_UNKNOWN"],
+    [403, "privacy_mode", "REFUSED"],
+    [409, "feature_unavailable", "NAME_CONFLICT"],
+  ] as const)("preserves create reconciliation on %s %s", async (status, code, expected) => {
+    const { call, calls, confirmation } = await fixture([list(), Response.json({ error: { code, message: "reflected-value" } }, { status }), list([row])]);
+    const response = await call(await confirmation({ ...create, document: { platform: "macos" } }));
+    expect(response.structuredContent).toMatchObject({ status: expected });
+    if (expected === "OUTCOME_UNKNOWN") {
+      expect(response.structuredContent).toMatchObject({ result: { candidateId: id, reason: expect.stringContaining("capacity") } });
+      expect(calls.map(r => r.method)).toEqual(["GET", "POST", "GET"]);
+    } else {
+      expect(calls.map(r => r.method)).toEqual(["GET", "POST"]);
+      if (status === 403) expect(response.structuredContent).toMatchObject({ result: { httpStatus: 403, reason: expect.stringContaining("Privacy Mode") } });
+    }
   });
 
   it.each([409, 503])("never adopts a conflict or retries a failed POST (%s)", async status => {
@@ -97,6 +134,18 @@ describe("personal REST deletion", () => {
     const denied = await fixture([], false, true);
     expect((await denied.call(args, name)).isError).toBe(true);
     expect(denied.calls).toHaveLength(0);
+  });
+
+  it("requires explicit empty metadata and the binding for repository-free deletion", async () => {
+    const empty = { ...row, repos: [] };
+    const missing = { ...row, repos: undefined };
+    const blocked = await fixture([Response.json(empty)], true, true);
+    expect((await blocked.call(args, name)).isError).toBe(true);
+    const { call, confirmation } = await fixture([Response.json(missing), Response.json(row), Response.json(empty), Response.json(empty),
+      Response.json({ id }), new Response(null, { status: 404 }), list()], true, true, false, true);
+    expect((await call(args, name)).isError).toBe(true);
+    expect((await call(args, name)).isError).toBe(true);
+    expect((await call(await confirmation(args, name), name)).structuredContent).toMatchObject({ status: "DELETED" });
   });
 
   it("binds a fresh personal target and checks both ID and complete catalog", async () => {

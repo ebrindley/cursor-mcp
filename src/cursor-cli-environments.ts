@@ -531,7 +531,7 @@ export function resolveWriteTarget(
       environmentPublicId: publicId,
       scope: normalizeScope(row),
       repos: membership.repos,
-      ...(membership.complete ? {} : { incompleteRepos: true }),
+      ...(membership.complete && (Array.isArray(row.repos) || Array.isArray(row.repositories) || membership.repos.length > 0) ? {} : { incompleteRepos: true }),
     };
     const name = trimmedString(row.name) ?? trimmedString(row.displayName);
     if (name !== undefined) target.name = name;
@@ -564,6 +564,7 @@ export interface CliWriteBinding {
   scope: "personal" | "team";
   repos: string[];
   identityPinned: boolean;
+  repositoryFree?: boolean;
 }
 
 export type BindingMatch =
@@ -636,7 +637,7 @@ export function matchWriteBinding(
       reason: "A bound or listed repository could not be canonicalized as an uncredentialed GitHub URL.",
     };
   }
-  if (boundKeys.length === 0 || targetKeys.length === 0) {
+  if ((boundKeys.length === 0 || targetKeys.length === 0) && !binding.repositoryFree) {
     return {
       ok: false,
       status: "WRONG_REPO",

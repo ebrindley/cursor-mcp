@@ -980,6 +980,20 @@ describe("cursor_create_agent", () => {
     expect(body).not.toHaveProperty("mcpServers");
   });
 
+  it.each([[], undefined, [{ url: "https://github.com/acme/api" }]].map(repos => ({ repos })))(
+    "requires observed empty repos for an explicitly repository-free binding ($repos)", async ({ repos }) => {
+      const p = policy(["*"], ["*"]);
+      p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+      fetchImpl.mockResolvedValueOnce(json(createdPayload({ env: { name: "mac", type: "cloud" }, repos })));
+      fetchImpl.mockResolvedValue(json({}));
+      const client = await connect(fetchImpl, p);
+      const result = await client.callTool({ name: "cursor_create_agent", arguments: { environment: "mac", prompt: "test" } });
+      const body = JSON.parse(String((fetchImpl.mock.calls[0]![1] as RequestInit).body));
+      expect(body.env).toEqual({ type: "cloud", name: "mac" });
+      expect(body).not.toHaveProperty("repos");
+      expect(Boolean(result.isError)).toBe(repos?.length !== 0);
+    });
+
   it("launches against an allowed named environment and reads back env and repos", async () => {
     fetchImpl.mockResolvedValue(
       json(
@@ -2649,6 +2663,21 @@ describe("no-repository launches and lifecycle", () => {
     p.profiles.p!.model = "pinned-model";
     return p;
   };
+
+  it("uses the same no-repo policy for existing named agents and launches", () => {
+    const p = activeProfile(policy(["cursor_create_run"], ["*"]))!;
+    p.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+    const existing = () => assertAgentAccess(p, { env: { name: "mac", type: "cloud" }, repos: [] });
+    const launch = () => resolveCreateAgentLaunch(p, { environment: "mac" });
+    expect(existing).toThrow();
+    expect(launch).toThrow(/allowNoRepository/);
+    p.allowNoRepository = true;
+    expect(existing).not.toThrow();
+    expect(launch).not.toThrow();
+    p.allowNoRepository = false;
+    expect(existing).toThrow();
+    expect(launch).toThrow();
+  });
 
   it("defaults to create-tool permission while preserving explicit overrides and read-only access", () => {
     for (const tools of [["*"], ["cursor_create_agent"]]) {

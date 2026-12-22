@@ -312,6 +312,7 @@ export function registerEnvironmentDefinitionTools(
         structured.normalized = normalized;
         lines.push(
           `platform=${normalized.platform}  virtualization=${normalized.virtualization}  ` +
+            `shell=${normalized.shell ?? "default"}  xcode=${normalized.macos?.xcode ?? "default"}  ` +
             `baseInstall=${normalized.baseInstall?.digest ?? "none"}  ` +
             `install=${normalized.install === null ? "none" : normalized.install.digest}  ` +
             `start=${normalized.start === null ? "none" : normalized.start.digest}  ` +

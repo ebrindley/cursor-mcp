@@ -135,8 +135,11 @@ export function assertRepoAllowed(
 export function assertAgentReposAllowed(
   profile: Profile | undefined,
   repos: string[] | undefined,
+  repositoryFree = false,
 ): void {
   if (profile === undefined) return;
+  if (repositoryFree && repos?.length === 0 && profile.allowNoRepository !== false) return;
+  if (repositoryFree && repos?.length) throw new PolicyError("Repository-free target unexpectedly has repositories");
   if (repos === undefined || repos.length === 0) {
     throw new PolicyError("agent repository metadata is unavailable");
   }
@@ -165,6 +168,7 @@ export interface ResolvedEnvironmentBinding {
    * there is nothing outside a run to gate the run's own answer against.
    */
   identityPinned: boolean;
+  repositoryFree?: boolean;
 }
 
 function entryName(entry: EnvironmentEntry): string {
@@ -209,7 +213,8 @@ function resolveEntry(
     name: entry.name,
     publicId: entry.publicId,
     scope: entry.scope,
-    repos: (entry.repos ?? profile.repos).filter((repo) => {
+    ...(entry.repositoryFree ? { repositoryFree: true } : {}),
+    repos: entry.repositoryFree ? [] : (entry.repos ?? profile.repos).filter((repo) => {
       if (repo === REPO_WILDCARD) return wildcard;
       try {
         return wildcard || profileKeys.has(repoKey(repo));
@@ -353,8 +358,7 @@ export function assertEnvironmentIdentity(
  * Enforce an environment's own repository allowlist for an existing agent.
  *
  * A per-environment list is the narrower grant, so it is the one that decides.
- * Missing repository metadata fails closed exactly as it does on the profile
- * path: this server does not opt into no-repository agents.
+ * An explicit empty response is meaningful only for an opted-in binding.
  */
 export function assertEnvironmentReposAllowed(
   profile: Profile | undefined,
@@ -363,6 +367,7 @@ export function assertEnvironmentReposAllowed(
 ): void {
   if (profile === undefined) return;
   const binding = resolveEnvironmentBinding(profile, name);
+  if (binding.repositoryFree) return assertAgentReposAllowed(profile, repos, true);
   if (repos === undefined || repos.length === 0) {
     throw new PolicyError("agent repository metadata is unavailable");
   }
@@ -435,6 +440,7 @@ export type ResolvedCreateAgentLaunch =
   | {
       kind: "environment";
       name: string;
+      repositoryFree?: boolean;
     };
 
 export interface CreateAgentLaunchArgs {
@@ -522,6 +528,10 @@ export function resolveCreateAgentLaunch(
 
   if (environment !== undefined) {
     const binding = resolveEnvironmentBinding(profile, environment);
+    if (binding.repositoryFree) {
+      if (!profile || !allowsNoRepository(profile)) throw new PolicyError("Repository-free launch is not permitted by allowNoRepository.");
+      return { kind: "environment", name: binding.name, repositoryFree: true };
+    }
     if (profile === undefined || binding.repos.length === 0) {
       throw new PolicyError(
         "named-environment launch requires the profile to name the repositories that environment attaches; " +
@@ -692,14 +702,14 @@ export function assertAgentAccess(
   if (profile === undefined) return;
   const envName = agent.env?.name?.trim();
   const repos = agent.repos?.map((repo) => repo.url);
-  if (!envName && repos !== undefined && repos.length === 0) {
+  if (repos?.length === 0) {
     if (!allowsNoRepository(profile)) {
       throw new PolicyError("no-repository agents are not permitted in this profile (allowNoRepository)");
     }
     if (agent.env?.type !== undefined && agent.env.type !== "cloud") {
       throw new PolicyError("no-repository agent reported a non-cloud environment");
     }
-    return;
+    if (!envName) return;
   }
   if (envName !== undefined && envName !== "") {
     // The environment's own list is the narrower grant, so it decides. It

@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import { AgentScope } from "../src/agent-scope.js";
 import { CursorClient } from "../src/client.js";
 import type { Policy } from "../src/config.js";
+import { matchWriteBinding, resolveWriteTarget } from "../src/cursor-cli-environments.js";
 import { CursorCliSchema, type CliRunner } from "../src/cursor-cli.js";
 import type {
   DelegatedOutcome,
@@ -152,6 +153,17 @@ const environmentInfo = {
   build: { buildId: "bld-boot", snapshotId: "snap-1", status: "SUCCEEDED" },
 };
 
+it("requires explicit empty CLI repository metadata for repository-free writes", () => {
+  const binding = { name: ENV_NAME, scope: "personal" as const, publicId: ENV_ID, repositoryFree: true, repos: [], identityPinned: true };
+  for (const repos of [[], undefined, ["ExampleOrg/ExampleRepo"]]) {
+    const resolved = resolveWriteTarget([{ name: ENV_NAME, scope: "personal", environmentPublicId: ENV_ID, repos }], ENV_ID);
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      for (const op of ["delete", "save"] as const) expect(matchWriteBinding(resolved.target, binding, op).ok).toBe(repos?.length === 0);
+    }
+  }
+});
+
 describe("registration", () => {
   it("registers the non-promotion operations for a profile that names them", async () => {
     const { runner } = fake((handle) => ({ state: "pending", handle, runStatus: "RUNNING" }));
@@ -281,6 +293,19 @@ describe("cursor_list_owner_actions", () => {
 });
 
 describe("delegation lifecycle", () => {
+  it.each(["inspect", "qualify"])("enforces the pinned environment before and after %s", async mission => {
+    const p = policy(["*"]);
+    p.profiles.p!.environments = [{ name: ENV_NAME, publicId: ENV_ID, scope: "personal", repositoryFree: true }];
+    const { runner, starts } = reporting({ mission, environmentInfo: { ...environmentInfo, environmentPublicId: "env-other" } });
+    const tool = "cursor_" + mission + "_environment";
+    const conflict = await invoke(p, runner, tool, { environment: ENV_NAME, environmentPublicId: "env-other" });
+    expect(conflict.isError).toBe(true);
+    expect(starts).toHaveLength(0);
+    const wrong = await invoke(p, runner, tool, { environment: ENV_NAME });
+    expect(starts[0]?.request.environmentPublicId).toBe(ENV_ID);
+    expect(wrong.structured.status).toBe("IDENTITY_GATE_FAILED");
+    expect(wrong.structured).not.toHaveProperty("environment");
+  });
   it("returns a fresh zero-wait handle without reading or inventing a run status, then observes on resume", async () => {
     const { runner, starts, collected } = fake((handle) => ({ state: "pending", handle, runStatus: "RUNNING" }));
     const first = await invoke(WRITE, runner, "cursor_inspect_environment", { environment: ENV_NAME, waitMs: 0 });
@@ -857,6 +882,21 @@ describe("cursor_save_environment REST", () => {
     };
     return { call, calls, preview };
   }
+
+  it.each([
+    ["macos", undefined, "27", "SAVED"],
+    ["macos", "27.2", "27.2", "SAVED"],
+    ["macos", "27.2", "27", "SAVE_UNVERIFIED"],
+    ["ubuntu", undefined, "27", "SAVE_UNVERIFIED"],
+  ] as const)("verifies platform %s pin %s readback %s", async (platform, pin, xcode, status) => {
+    const { call } = await fixture([env(), env(), ack(), env("v2", { ...saved, platform, macos: { xcode } })], true, []);
+    const rest = { ...args.rest, set: { ...args.rest.set, platform, ...(pin ? { macos: { xcode: pin } } : {}) } };
+    const p = await call({ rest });
+    const { preview } = (p.structuredContent as { result: { preview: { previewToken: string } } }).result;
+    const result = await call({ rest, confirm: true, preview, previewToken: preview.previewToken });
+    expect(result.structuredContent).toMatchObject({ status });
+    if (!pin && platform === "macos") expect(result.structuredContent).toMatchObject({ result: { serverAssigned: { "macos.xcode": "27" } } });
+  });
 
   it("binds a preview, preserves omitted fields and observes the active Build separately", async () => {
     const { calls, call, preview } = await fixture([env(), env(), ack(), env("v2", saved),

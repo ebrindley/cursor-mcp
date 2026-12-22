@@ -845,3 +845,18 @@ it("inspects build setup without exposing its script in summaries or diffs", () 
   expect(EnvironmentDefinitionSchema.safeParse({ platform: "macos" }).success).toBe(true);
   expect(EnvironmentDefinitionSchema.safeParse({ virtualization: "invalid" }).success).toBe(false);
 });
+
+it("validates platform-specific fields and exposes only non-script versions in diffs", () => {
+  for (const xcode of ["27", "27.2", "27.1.1", "27.1 (27B74)", "27.2 Beta 1", "28.0 RC 2"]) {
+    const definition = EnvironmentDefinitionSchema.parse({ platform: "macos", macos: { xcode }, baseInstall: "true" });
+    expect(normalizeDefinition(definition).macos).toEqual({ xcode });
+    expect(normalizeDefinition(definition).snapshot.agentCanUpdateSnapshot).toBe(false);
+    expect(diffDefinitions({}, definition).changes).toContainEqual(expect.objectContaining({ path: "macos.xcode", redacted: false }));
+  }
+  for (const field of [{ macos: { xcode: "latest" } }, { shell: "bash" }, { build: { dockerfile: "Dockerfile" } },
+    { image: "base" }, { snapshot: "s" }, { virtualization: "nested" }]) {
+    expect(EnvironmentDefinitionSchema.safeParse({ platform: "macos", ...field }).success).toBe(false);
+  }
+  for (const field of [{ macos: {} }, { shell: "powershell" }]) expect(EnvironmentDefinitionSchema.safeParse(field).success).toBe(false);
+  expect(normalizeDefinition({ platform: "windows", shell: "powershell" }).shell).toBe("powershell");
+});

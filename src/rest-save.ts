@@ -4,7 +4,7 @@ import { seg, type CursorClient } from "./client.js";
 import { activeProfile, isToolAllowed, type Policy } from "./config.js";
 import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
 import { assertEnvironmentRead, EnvironmentSchema, type Environment } from "./environment-api.js";
-import { DEFINITION_PROPERTIES, validateDefinition } from "./environment-definition.js";
+import { DEFINITION_PROPERTIES, XcodeVersion, validateDefinition } from "./environment-definition.js";
 import { CursorApiError, PolicyError } from "./errors.js";
 import { ActiveBuildSchema } from "./public-build.js";
 
@@ -36,6 +36,30 @@ export function definition(text: string) {
   const checked = validateDefinition({ text, source: "proposed", origin: "REST Save" });
   if (!checked.definition) throw new PolicyError("Invalid or unsupported configuration. Use cursor_validate_environment_definition before saving.");
   return checked;
+}
+
+/** Only a documented Xcode default may differ from the complete submitted document. */
+export function verifiedDefinition(candidate: Record<string, unknown>, observed: Record<string, unknown>) {
+  if (canonicalJson(candidate) === canonicalJson(observed)) return {};
+  const scripts = [candidate.baseInstall, candidate.install, candidate.start].some(s => typeof s === "string" && s.trim()) ||
+    (Array.isArray(candidate.terminals) && candidate.terminals.flat().some(t => typeof t?.command === "string" && t.command.trim()));
+  if (!scripts || candidate.platform !== "macos" ||
+      (candidate.macos !== undefined && canonicalJson(candidate.macos) !== "{}")) return;
+  const assigned = z.strictObject({ xcode: XcodeVersion }).safeParse(observed.macos);
+  if (assigned.success && canonicalJson({ ...candidate, macos: assigned.data }) === canonicalJson(observed)) {
+    return { serverAssigned: { "macos.xcode": assigned.data.xcode } };
+  }
+}
+
+export function platformRefusal(error: unknown, platform: unknown): string | undefined {
+  if (!(error instanceof CursorApiError)) return;
+  const detail = [error.code, error.message].join(" ").replaceAll("_", " ");
+  if (/no capacity|insufficient capacity|capacity unavailable/i.test(detail)) return "No capacity available for this machine type.";
+  if (platform !== "macos" && platform !== "windows") return;
+  if (platform === "macos" && /privacy mode/i.test(detail)) return "Privacy Mode prevents macOS Cloud Agents.";
+  if (platform === "macos" && /cmek|customer.managed encryption/i.test(detail)) return "Customer-managed encryption prevents macOS Cloud Agents.";
+  if (/dedicated deployment|macos.*(not available|unavailable|not enabled)|feature unavailable/i.test(detail))
+    return "Check account eligibility and preview access for this platform.";
 }
 
 const BUILD_NOTICE = "Saving can start a Build that becomes active for future agents.";
@@ -116,14 +140,15 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
   } catch (error) {
     if (error instanceof CursorApiError && error.status >= 400 && error.status < 500 && error.status !== 408) {
       return { ...base, status: error.status === 412 ? "VERSION_CONFLICT" : "REFUSED", httpStatus: error.status,
-        reason: error.status === 412 ? "Saved version changed. Preview again before confirming." : "Cursor refused the configuration update." };
+        reason: error.status === 412 ? "Saved version changed. Preview again before confirming." : platformRefusal(error, candidate.platform) ?? "Cursor refused the configuration update." };
     }
-    return { ...base, status: "OUTCOME_UNKNOWN", reason: RECONCILE };
+    return { ...base, status: "OUTCOME_UNKNOWN", reason: [platformRefusal(error, candidate.platform), RECONCILE].filter(Boolean).join(" ") };
   }
 
   const after = await read().catch(() => undefined);
+  const verification = after && verifiedDefinition(candidate, after.document);
   if (!after || savedTag !== after.etag || savedTag === current.etag ||
-      canonicalJson(after.document) !== canonicalJson(candidate)) {
+      !verification) {
     return { ...base, status: "SAVE_UNVERIFIED", reason: "Cursor acknowledged the write. " + RECONCILE };
   }
 
@@ -146,7 +171,7 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
   const next = isToolAllowed(profile, "cursor_list_builds", true)
     ? "Check cursor_list_builds for pending or completed Builds before requesting a rebuild." + verify
     : "Ask an authorized operator to check Build history before requesting a rebuild.";
-  return { ...base, status: "SAVED", versionId: after.versionId, activeBuildRead, activeBuild,
+  return { ...base, ...verification, status: "SAVED", versionId: after.versionId, activeBuildRead, activeBuild,
     reason: `Saved and verified configuration version ${after.versionId}. ${selection} Build adoption unverified. ${next}` };
 }
 

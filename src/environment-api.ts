@@ -4,6 +4,7 @@ import { seg } from "./client.js";
 import type { Profile } from "./config.js";
 import { PolicyError } from "./errors.js";
 import { allowsAnyRepo, repoKey, assertEnvironmentIdentity, assertEnvironmentReposAllowed, assertAgentReposAllowed, resolveEnvironmentBinding } from "./policy.js";
+import { EnvironmentDefinitionSchema, normalizeDefinition } from "./environment-definition.js";
 import { normalizeEnvironmentConfiguration } from "./cursor-cli-environments.js";
 
 export const EnvironmentSchema = z.object({
@@ -162,5 +163,8 @@ export function configurationRead(environment: Pick<Environment, "id" | "environ
     },
   });
   if (!normalized.ok) throw new Error("Could not summarize saved configuration");
-  return normalized.read;
+  const parsed = EnvironmentDefinitionSchema.safeParse(document);
+  if (!parsed.success || !normalized.read.digest) return normalized.read;
+  const { platform, virtualization, shell, macos, baseInstall } = normalizeDefinition(parsed.data);
+  return { ...normalized.read, platform, virtualization, shell, macos, baseInstallDigest: baseInstall?.digest ?? null };
 }

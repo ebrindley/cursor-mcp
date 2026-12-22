@@ -2117,6 +2117,9 @@ function assertLaunchReadback(
     return;
   }
   if (launch.kind === "environment") {
+    if (launch.repositoryFree && agent.repos?.length !== 0) {
+      throw new CursorContractError("repository-free environment launch requires explicit empty repositories");
+    }
     const name = agent.env?.name?.trim();
     if (name === undefined || name === "") {
       throw new CursorContractError(

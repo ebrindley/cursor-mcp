@@ -99,7 +99,9 @@ export const EnvironmentBindingSchema = z.strictObject({
   restBuildSettingsEnabled: z.boolean().optional(),
   draftRefsEnabled: z.boolean().optional(),
   repos: z.array(z.string().min(1)).min(1).optional(),
-});
+  repositoryFree: z.boolean().optional(),
+}).refine(entry => !entry.repositoryFree || entry.repos === undefined,
+  "A repository-free binding cannot also grant repositories.");
 
 export type EnvironmentBinding = z.infer<typeof EnvironmentBindingSchema>;
 
@@ -149,6 +151,7 @@ export const ProfileSchema = z
     /** Account access waives environment-name membership, not operation permissions. */
     environmentAccess: z.enum(["named", "account"]).optional(),
     restCreateEnabled: z.boolean().optional(),
+    repositoryFreeCreateNames: z.array(z.string().trim().min(1)).optional(),
     /** Override no-repository launch/lifecycle access; defaults to create-tool permission. */
     allowNoRepository: z.boolean().optional(),
     /**

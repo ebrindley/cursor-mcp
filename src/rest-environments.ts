@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { seg, type CursorClient } from "./client.js";
 import type { Profile } from "./config.js";
-import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
+import { issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
 import { assertEnvironmentRead, EnvironmentListSchema, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { CursorApiError, PolicyError } from "./errors.js";
 import { assertEnvironmentReposAllowed, canonicalRepo, repoKey, resolveEnvironmentBinding } from "./policy.js";
-import { definition, digest } from "./rest-save.js";
+import { definition, digest, platformRefusal, verifiedDefinition } from "./rest-save.js";
 
 const collection = "/v1/environments";
 
@@ -58,7 +58,11 @@ export async function createPersonal(client: CursorClient, profile: Profile | un
   const repos = call.repos.map(canonicalRepo);
   const keys = new Set(repos.map(repo => repo.key));
   if (keys.size !== repos.length) throw new PolicyError("Duplicate repository in environment.");
-  assertEnvironmentReposAllowed(profile, name, repos.map(repo => repo.url));
+  if (repos.length === 0) {
+    if (profile.allowNoRepository === false || !profile.repositoryFreeCreateNames?.includes(name)) {
+      throw new PolicyError("An empty repository set requires explicit permission in repositoryFreeCreateNames.");
+    }
+  } else assertEnvironmentReposAllowed(profile, name, repos.map(repo => repo.url));
   const environmentJson = JSON.stringify(call.document);
   const checked = definition(environmentJson);
   const body = { owner: "personal", name, repos: repos.map(({ url }) => ({ url })), environmentJson };
@@ -82,25 +86,28 @@ export async function createPersonal(client: CursorClient, profile: Profile | un
   if (now() > call.preview.expiresAtMs) return { status: "PREVIEW_EXPIRED", reason: "Preview expired before submission." };
 
   let created: Environment | undefined;
+  let hint: string | undefined;
   try {
     created = await client.post(collection, EnvironmentSchema, { body, expectedStatus: 201 });
   } catch (error) {
     if (error instanceof CursorApiError && error.status === 409) return conflict;
-    if (refused(error)) return { status: "REFUSED", httpStatus: error.status, reason: "Cursor refused creation." };
+    hint = platformRefusal(error, call.document.platform);
+    if (refused(error)) return { status: "REFUSED", httpStatus: error.status, reason: hint ?? "Cursor refused creation." };
   }
   if (!created || before.has(created.id) || !matches(created, name, keys)) {
     const after = await personalCatalog(client).catch(() => undefined);
     const candidates = after && [...after.values()].filter(row => !before.has(row.id) && matches(row, name, keys));
     return { status: "OUTCOME_UNKNOWN", candidateId: candidates?.length === 1 ? candidates[0]!.id : undefined,
-      reason: "Check the personal catalog before another request. A matching new entry cannot prove attribution. Do not retry automatically." };
+      reason: (hint ? hint + " " : "") + "Check the personal catalog before another request. A matching new entry cannot prove attribution. Do not retry automatically." };
   }
   const environmentPublicId = created.id;
   const observed = await client.get(collection + "/" + seg(environmentPublicId), EnvironmentSchema, { retry: false }).catch(() => undefined);
   if (observed?.id === environmentPublicId && matches(observed, name, keys) && observed.environmentJson && observed.versionId) {
     try {
-      if (canonicalJson(JSON.parse(observed.environmentJson)) === canonicalJson(call.document)) {
-        return { status: "CREATED", environmentPublicId, versionId: observed.versionId,
-          binding: { name, publicId: environmentPublicId, scope: "personal", repos: [...keys] },
+      const verification = verifiedDefinition(call.document, JSON.parse(observed.environmentJson));
+      if (verification) {
+        return { ...verification, status: "CREATED", environmentPublicId, versionId: observed.versionId,
+          binding: { name, publicId: environmentPublicId, scope: "personal", ...(keys.size ? { repos: [...keys] } : { repositoryFree: true }) },
           reason: "Verified the personal environment and configuration. No policy was changed. Review the binding before granting further writes." };
       }
     } catch { /* Keep the receipt even when saved content cannot be compared. */ }

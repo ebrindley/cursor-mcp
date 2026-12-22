@@ -85,7 +85,7 @@ import {
 } from "../environment-operations.js";
 import { CursorApiError, CursorTransportError, PolicyError } from "../errors.js";
 import { CapabilityError } from "../lifecycle-model.js";
-import { resolveEnvironmentBinding } from "../policy.js";
+import { assertEnvironmentIdentity, resolveEnvironmentBinding } from "../policy.js";
 import { MeSchema } from "../schemas.js";
 import {
   CREATE,
@@ -605,6 +605,11 @@ export function registerEnvironmentOperationTools(
     : cursorCliRunner(policy.cursorCli),
 ): string[] {
   const profile = activeProfile(policy);
+  function pinnedTarget(call: { environment: string; environmentPublicId?: string }) {
+    return call.environmentPublicId === undefined
+      ? resolveEnvironmentBinding(profile, call.environment).publicId
+      : assertEnvironmentIdentity(profile, call.environment, call.environmentPublicId).publicId ?? call.environmentPublicId;
+  }
   const registered: string[] = registerBuildReadTools(server, client, policy);
 
   const define = <C extends GateableConfig, A extends unknown[]>(
@@ -628,7 +633,7 @@ export function registerEnvironmentOperationTools(
       description: "Preview or confirm a new personal environment with a saved definition. Requires restCreateEnabled. May start a Build.",
       inputSchema: {
         environment: z.string().trim().min(1).max(255),
-        repos: z.array(z.string().min(1)).min(1).max(500),
+        repos: z.array(z.string().min(1)).max(500),
         document: Block.describe("Complete environment definition. Never include credentials."),
         ...CliConfirmationArgs,
         preview: CliPreviewArg.extend({ operation: z.literal("create"), environmentPublicId: z.literal("") }).optional(),
@@ -665,6 +670,7 @@ export function registerEnvironmentOperationTools(
         publicId: binding.publicId,
         scope: binding.scope,
         repos: binding.repos,
+        ...(binding.repositoryFree && profile?.allowNoRepository !== false ? { repositoryFree: true } : {}),
         identityPinned: true,
       },
       confirm: call.confirm,
@@ -774,23 +780,24 @@ export function registerEnvironmentOperationTools(
       resume?: { agentId: string; runId: string };
       waitMs?: number;
     }) => {
+      const declared = pinnedTarget(call);
       const collected = await collectMission({
         runner,
         environment: call.environment,
-        request: request("inspect", call),
+        request: request("inspect", { ...call, environmentPublicId: declared }),
         resume: call.resume,
         waitMs: call.waitMs,
       });
       if (collected.kind !== "report") return delegationResult(collected, policy);
 
       const report = collected.report;
-      const identity = reportIdentity(report, call.environmentPublicId);
+      const identity = reportIdentity(report, declared);
       const { gate, reported } = identity;
       if (gate === "failed" || gate === "unreadable") {
         return identityFailure(
           {
             delegation: collected.delegation,
-            declared: call.environmentPublicId,
+            declared,
             reported,
             conflicting: identity.conflicting,
           },
@@ -799,7 +806,7 @@ export function registerEnvironmentOperationTools(
       }
 
       const info = report.environmentInfo;
-      const environmentId = call.environmentPublicId ?? reported;
+      const environmentId = declared ?? reported;
       const pages = pagesOf(report);
       const builds =
         environmentId === undefined
@@ -1319,14 +1326,13 @@ export function registerEnvironmentOperationTools(
       resume?: { agentId: string; runId: string };
       waitMs?: number;
     }) => {
+      const declared = pinnedTarget(call);
       const collected = await collectMission({
         runner,
         environment: call.environment,
         request: {
           mission: "qualify",
-          ...(call.environmentPublicId === undefined
-            ? {}
-            : { environmentPublicId: call.environmentPublicId }),
+          ...(declared === undefined ? {} : { environmentPublicId: declared }),
           ...(call.expect === undefined ? {} : { expectations: call.expect }),
         },
         resume: call.resume,
@@ -1335,20 +1341,20 @@ export function registerEnvironmentOperationTools(
       if (collected.kind !== "report") return delegationResult(collected, policy);
 
       const report = collected.report;
-      const identity = reportIdentity(report, call.environmentPublicId);
+      const identity = reportIdentity(report, declared);
       const { gate, reported } = identity;
       if (gate === "failed" || gate === "unreadable") {
         return identityFailure(
           {
             delegation: collected.delegation,
-            declared: call.environmentPublicId,
+            declared,
             reported,
             conflicting: identity.conflicting,
           },
           policy,
         );
       }
-      const environmentId = call.environmentPublicId ?? reported ?? "";
+      const environmentId = declared ?? reported ?? "";
       const qualification = qualifyLayers({
         environmentPublicId: environmentId,
         report,
