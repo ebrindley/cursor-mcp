@@ -47,7 +47,7 @@ async function main(args: string[]) {
     stdin.setEncoding("utf8");
     stdin.on("data", input).on("end", cancel).on("error", cancel);
     const key = await ask("Personal operator API key (hidden): ");
-    if (key === process.env.CURSOR_API_KEY || key === process.env.GROK_BUILD_API_KEY) {
+    if (key === process.env.CURSOR_API_KEY?.trim() || key === process.env.GROK_BUILD_API_KEY?.trim()) {
       throw new OperatorError("Use an independent operator key.");
     }
     return await execute(target, key, ask, controller.signal);
