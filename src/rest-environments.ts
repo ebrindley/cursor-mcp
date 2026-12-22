@@ -4,7 +4,7 @@ import type { Profile } from "./config.js";
 import { issueWritePreview, verifyWriteConfirmation, type CliWritePreview } from "./cursor-cli-environments.js";
 import { assertEnvironmentRead, EnvironmentListSchema, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { CursorApiError, PolicyError } from "./errors.js";
-import { assertEnvironmentReposAllowed, canonicalRepo, repoKey, resolveEnvironmentBinding } from "./policy.js";
+import { assertDependencyAccess, assertEnvironmentReposAllowed, canonicalRepo, repoKey, resolveEnvironmentBinding } from "./policy.js";
 import { definition, digest, platformRefusal, verifiedDefinition } from "./rest-save.js";
 
 const collection = "/v1/environments";
@@ -65,6 +65,7 @@ export async function createPersonal(client: CursorClient, profile: Profile | un
   } else assertEnvironmentReposAllowed(profile, name, repos.map(repo => repo.url));
   const environmentJson = JSON.stringify(call.document);
   const checked = definition(environmentJson);
+  assertDependencyAccess(profile, name, repos, call.document.repositoryDependencies);
   const body = { owner: "personal", name, repos: repos.map(({ url }) => ({ url })), environmentJson };
   const targetDigest = digest(["rest-create", name, body.repos, call.document]);
   // Cursor assigns the public ID only on success. Never use a candidate ID as authority.

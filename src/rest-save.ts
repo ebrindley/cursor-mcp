@@ -6,6 +6,7 @@ import { canonicalJson, issueWritePreview, verifyWriteConfirmation, type CliWrit
 import { assertEnvironmentRead, EnvironmentSchema, type Environment } from "./environment-api.js";
 import { DEFINITION_PROPERTIES, XcodeVersion, validateDefinition } from "./environment-definition.js";
 import { CursorApiError, PolicyError } from "./errors.js";
+import { assertDependencyAccess } from "./policy.js";
 import { ActiveBuildSchema } from "./public-build.js";
 
 const SettingsChange = z.strictObject({
@@ -108,6 +109,9 @@ export async function saveEnvironmentRest(client: CursorClient, policy: Policy, 
   for (const key of remove) delete candidate[key];
   const environmentJson = JSON.stringify(candidate);
   const checked = definition(environmentJson);
+  if (Object.hasOwn(set, "repositoryDependencies")) {
+    assertDependencyAccess(profile, target.name, current.repos, candidate.repositoryDependencies);
+  }
   const changed = DEFINITION_PROPERTIES.filter(key => Object.hasOwn(candidate, key) &&
     (!Object.hasOwn(current.document, key) || canonicalJson(current.document[key]) !== canonicalJson(candidate[key])));
   const removed = DEFINITION_PROPERTIES.filter(key => Object.hasOwn(current.document, key) && !Object.hasOwn(candidate, key));

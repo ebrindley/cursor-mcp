@@ -354,12 +354,20 @@ export function assertEnvironmentIdentity(
   return binding;
 }
 
-/**
- * Enforce an environment's own repository allowlist for an existing agent.
- *
- * A per-environment list is the narrower grant, so it is the one that decides.
- * An explicit empty response is meaningful only for an opted-in binding.
- */
+/** Dependencies can extend Git credentials without adding a checkout. */
+export function assertDependencyAccess(profile: Profile | undefined, name: string,
+  repositories: readonly unknown[], dependencies: unknown): void {
+  if (!Array.isArray(dependencies) || !dependencies.length) return;
+  if (!repositories.length) throw new PolicyError("Repository-free environments cannot grant repository dependencies.");
+  try {
+    assertEnvironmentReposAllowed(profile, name, dependencies);
+  } catch {
+    // Dependency URLs can include credentials. Never echo them in a refusal.
+    throw new PolicyError("Repository dependencies must be valid GitHub repositories permitted by the environment binding.");
+  }
+}
+
+/** An explicit empty response is meaningful only for an opted-in binding. */
 export function assertEnvironmentReposAllowed(
   profile: Profile | undefined,
   name: string,

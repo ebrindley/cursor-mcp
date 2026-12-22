@@ -907,6 +907,14 @@ describe("cursor_save_environment REST", () => {
     if (!pin && platform === "macos") expect(result.structuredContent).toMatchObject({ result: { serverAssigned: { "macos.xcode": "27" } } });
   });
 
+  it("checks newly supplied repository credentials before offering a Save preview", async () => {
+    const { call, calls } = await fixture([env(), env()]);
+    const change = (dependency: string) => call({ rest: { set: { repositoryDependencies: [dependency] } } });
+    expect((await change("github.com/ExampleOrg/other")).isError).toBe(true);
+    expect((await change("github.com/ExampleOrg/ExampleRepo")).structuredContent).toMatchObject({ status: "CONFIRMATION_REQUIRED" });
+    expect(calls.map(c => c.method)).toEqual(["GET", "GET"]);
+  });
+
   it("binds a preview, preserves omitted fields and observes the active Build separately", async () => {
     const { calls, call, preview } = await fixture([env(), env(), ack(), env("v2", saved),
       Response.json({ type: "build", buildId: "prior-build" })]);

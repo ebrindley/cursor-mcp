@@ -81,6 +81,15 @@ describe("personal environment creation", () => {
     }
   });
 
+  it("checks dependencies before creating a restricted or repository-free environment", async () => {
+    const { calls, call } = await fixture([], true, false, false, true);
+    for (const repos of [[], [repo]]) {
+      const result = await call({ ...create, repos, document: { repositoryDependencies: ["github.com/ExampleOrg/other"] } });
+      expect(result.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it("creates once and returns a binding without write grants after readback", async () => {
     const { call, calls, confirmation } = await fixture([list(), Response.json(row, { status: 201 }), Response.json(row)]);
     const response = await call(await confirmation(create));
