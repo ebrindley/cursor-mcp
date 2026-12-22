@@ -1,3 +1,4 @@
+import { hashTool, moveTool, decodeTool, uploadTools } from "./transfer-tools.js";
 /**
  * File transfer between this host and one existing VM, carried over the same PTY exec path as `execute`.
  *
@@ -268,9 +269,10 @@ export async function uploadRemote(env: TransferEnv, pinned: Pinned, report: Rep
   // Step 1 observes the machine. It refuses before touching anything when the destination is unusable.
   const pre = await pinned.run([
     `D=${dest}; P=${partQ}; OW=${overwrite ? 1 : 0}; DIR=${quote(posix.dirname(remotePath))}`,
-    `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
+    hashTool,
+    `command -v xhash >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
     // mv -T renames onto exactly the destination path; without it a directory that appears there would receive the file.
-    `mv --version 2>/dev/null | grep -q 'GNU coreutils' || { echo "XFER pre tool_missing"; exit 0; }`,
+    uploadTools,
     `[ -d "$DIR" ] || { echo "XFER pre directory_missing"; exit 0; }`,
     `[ -w "$DIR" ] || { echo "XFER pre directory_not_writable"; exit 0; }`,
     `[ -d "$D" ] && { echo "XFER pre destination_is_directory"; exit 0; }`,
@@ -285,9 +287,10 @@ export async function uploadRemote(env: TransferEnv, pinned: Pinned, report: Rep
     const offset = index * UPLOAD_CHUNK_BYTES;
     const data = bytes.subarray(offset, offset + UPLOAD_CHUNK_BYTES);
     const command = [
+      hashTool, decodeTool,
       `P=${partQ}`,
-      `printf '%s' '${data.toString('base64')}' | base64 -d | dd of="$P" bs=1 seek=${offset} conv=notrunc 2>/dev/null || { echo "XFER chunk ${index} write_failed"; exit 0; }`,
-      `h=$(dd if="$P" bs=1 skip=${offset} count=${data.length} 2>/dev/null | sha256sum | cut -d' ' -f1)`,
+      `printf '%s' '${data.toString('base64')}' | xdecode | dd of="$P" bs=1 seek=${offset} conv=notrunc 2>/dev/null || { echo "XFER chunk ${index} write_failed"; exit 0; }`,
+      `h=$(dd if="$P" bs=1 skip=${offset} count=${data.length} 2>/dev/null | xhash | cut -d' ' -f1)`,
       `if [ "$h" = '${sha256(data)}' ]; then echo "XFER chunk ${index} ok"; else echo "XFER chunk ${index} bad"; fi`,
     ].join('\n');
     const stopped = env.scope.stopReason();
@@ -300,9 +303,10 @@ export async function uploadRemote(env: TransferEnv, pinned: Pinned, report: Rep
   options.steps?.push('chunks');
 
   const verify = await pinned.run([
+    hashTool,
     `P=${partQ}`,
     `[ -f "$P" ] || { echo "XFER verify missing"; exit 0; }`,
-    `n=$(wc -c < "$P" | tr -d ' '); h=$(sha256sum < "$P" | cut -d' ' -f1); echo "XFER verify $n $h"`,
+    `n=$(wc -c < "$P" | tr -d ' '); h=$(xhash < "$P" | cut -d' ' -f1); echo "XFER verify $n $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (!verify.ok) return fail('unfinished', verify.reason, { partPath: part }, verify.uncertain);
   if (verify.fields[1] !== String(bytes.length) || verify.fields[2] !== digest)
@@ -310,14 +314,15 @@ export async function uploadRemote(env: TransferEnv, pinned: Pinned, report: Rep
   options.steps?.push('verify');
 
   const rename = await pinned.run([
+    hashTool, moveTool,
     `D=${dest}; P=${partQ}`,
     // Size and digest are re-checked here, in the command that renames, so nothing can change the part between check and move.
     `[ -f "$P" ] || { echo "XFER mv part_missing"; exit 0; }`,
-    `n=$(wc -c < "$P" | tr -d ' '); h=$(sha256sum < "$P" | cut -d' ' -f1)`,
+    `n=$(wc -c < "$P" | tr -d ' '); h=$(xhash < "$P" | cut -d' ' -f1)`,
     `[ "$n" = '${bytes.length}' ] && [ "$h" = '${digest}' ] || { echo "XFER mv part_digest_mismatch"; exit 0; }`,
-    `mv ${overwrite ? '-f' : '-n'} -T -- "$P" "$D" || { if [ -d "$D" ]; then echo "XFER mv destination_is_directory"; else echo "XFER mv failed"; fi; exit 0; }`,
+    `xmove ${overwrite ? '-f' : '-n'} -T -- "$P" "$D" || { if [ -d "$D" ]; then echo "XFER mv destination_is_directory"; else echo "XFER mv failed"; fi; exit 0; }`,
     ...(overwrite ? [] : [`[ -e "$P" ] && { echo "XFER mv destination_exists"; exit 0; }`]),
-    `h=$(sha256sum < "$D" | cut -d' ' -f1); echo "XFER mv done $h"`,
+    `h=$(xhash < "$D" | cut -d' ' -f1); echo "XFER mv done $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (rename.ok) {
     if (rename.fields[1] === 'done') {
@@ -331,8 +336,9 @@ export async function uploadRemote(env: TransferEnv, pinned: Pinned, report: Rep
   if (rename.reason === 'machine_changed' || rename.halt) return fail('unfinished', rename.reason, { partPath: part, renameMayHaveRun: rename.uncertain }, rename.uncertain);
   // The rename may have happened; the destination's own digest decides, not the missing acknowledgement.
   const check = await pinned.run([
+    hashTool,
     `D=${dest}; P=${partQ}`,
-    `if [ -f "$D" ]; then h=$(sha256sum < "$D" | cut -d' ' -f1); else h=absent; fi`,
+    `if [ -f "$D" ]; then h=$(xhash < "$D" | cut -d' ' -f1); else h=absent; fi`,
     `if [ -e "$P" ]; then p=present; else p=gone; fi; echo "XFER dest $h $p"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (check.ok && check.fields[1] === digest && check.fields[2] === 'gone') {
@@ -445,14 +451,15 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
   const file = quote(remote);
   const pre = await pinned.run([
     `F=${file}`,
-    `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
+    hashTool,
+    `command -v xhash >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
     `[ -e "$F" ] || { echo "XFER pre remote_file_absent"; exit 0; }`,
     `[ -d "$F" ] && { echo "XFER pre directory"; exit 0; }`,
     `[ -f "$F" ] || { echo "XFER pre remote_not_a_file"; exit 0; }`,
     `[ -r "$F" ] || { echo "XFER pre remote_not_readable"; exit 0; }`,
     `n=$(wc -c < "$F" | tr -d ' ')`,
     `[ "$n" -le ${settings.maxFileBytes} ] || { echo "XFER pre remote_file_too_large $n"; exit 0; }`,
-    `h=$(head -c "$n" < "$F" | sha256sum | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
+    `h=$(xprefix "$n" < "$F" | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (!pre.ok) return new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).unfinished(pre.reason);
   if (pre.fields[1] === 'directory') return await getFolder(env, pinned, { settings, remote, localPath: args.localPath });

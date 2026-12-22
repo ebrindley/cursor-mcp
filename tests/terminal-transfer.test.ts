@@ -59,6 +59,9 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
     'if [ $T = 1 ] && [ -d "${args[${#args[@]}-1]}" ]; then echo "mv: cannot overwrite directory" >&2; exit 1; fi',
     'exec /bin/mv "${args[@]}"', ''].join('\n'));
   chmodSync(join(bin, 'mv'), 0o755);
+  if (options.gnuMv === false) {
+    writeFileSync(join(bin, 'gmv'), '#!/bin/bash\nexit 1\n', { mode: 0o755 });
+  }
   const commands: string[] = [];
   const hooks: { beforeRun?: (command: string) => void; lose?: (command: string) => boolean; hang?: (command: string) => boolean;
     holdExit?: (command: string) => Promise<void> | undefined; afterInventory?: () => void;
@@ -82,14 +85,13 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
         hooks.beforeRun?.(command);
         const drop = hooks.lose?.(command) ?? false;
         const ptyId = `pty-${++ptys}`;
-        if (drop) reaped.add(ptyId);
         // A command that never starts and never ends, until the caller gives up on it.
         if (hooks.hang?.(command)) return { ptyId };
         const lostReceipt = hooks.loseSpawn?.(command) ?? false;
         execFile('/bin/bash', ['--noprofile', '--norc', '-c', command], { env: { ...process.env, HOME: join(root, 'home'), PATH: `${bin}:${process.env.PATH}:/sbin:/usr/sbin:/usr/bin:/bin` }, maxBuffer: 1 << 24 },
           async (error, stdout) => {
             // A lost result: the command's effects are applied but no output or exit is ever seen.
-            if (drop) { lost = true; end?.(); return; }
+            if (drop) { reaped.add(ptyId); lost = true; end?.(); return; }
             deliver({ ptyData: { data: Buffer.from(stdout.replaceAll('\n', '\r\n')).toString('base64') } });
             await hooks.holdExit?.(command);
             const code = typeof error?.code === 'number' ? error.code : 0;
@@ -648,6 +650,16 @@ test('the rename targets exactly the destination path, so a directory that appea
   }
 });
 
+test('uploads with Homebrew gmv and gsha256sum when unprefixed tools fail', async () => {
+  const f = vm(), input = localFile('data.bin', Buffer.from('portable'));
+  const bin = join(dir, 'bin');
+  renameSync(join(bin, 'mv'), join(bin, 'gmv'));
+  for (const name of ['mv', 'sha256sum']) writeFileSync(join(bin, name), '#!/bin/bash\nexit 1\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'gsha256sum'), '#!/bin/bash\nexec shasum -a 256\n', { mode: 0o755 });
+  expect(await putFile(f.env(), { settings: S(), localPath: join(input, 'data.bin'), remotePath: f.remote('data.bin'), overwrite: false }))
+    .toMatchObject({ status: 'transferred', destinationVerified: true });
+});
+
 test('a VM without GNU mv is refused before anything is staged', { timeout: 60000 }, async () => {
   const f = vm({ gnuMv: false }), input = localFile('data.bin', randomBytes(10));
   expect(await putFile(f.env(), { settings: S(), localPath: join(input, 'data.bin'), remotePath: f.remote('data.bin'), overwrite: false }))
@@ -871,6 +883,21 @@ function sampleFolder(parent: string, name: string) {
 /** The listing files this VM's commands named that still exist; other test runs share /tmp. */
 const listings = (f: { commands: string[] }) =>
   [...new Set(f.commands.flatMap(command => command.match(/\/tmp\/\.cursor-mcp-list-[0-9a-f]{16}/g) ?? []))].filter(path => existsSync(path));
+
+test('zero-byte standalone and nested downloads never pass zero to BSD head', async () => {
+  const f = vm(), source = sampleFolder(join(f.root, 'dst'), 'zero-test');
+  const marker = join(dir, 'zero-count');
+  writeFileSync(join(dir, 'bin', 'head'), `#!/bin/bash
+if [ "$1" = -c ] && [ "$2" = 0 ]; then touch '${marker}'; exit 1; fi
+exec /usr/bin/head "$@"
+`, { mode: 0o755 });
+  for (const remotePath of [join(source, 'sub', 'deep', 'zero'), source]) {
+    expect(await getFile(f.env(), { settings: S(), remotePath })).toMatchObject({ status: 'transferred' });
+  }
+  expect(statSync(join(downloads(), 'zero')).size).toBe(0);
+  expect(statSync(join(downloads(), 'zero-test', 'sub', 'deep', 'zero')).size).toBe(0);
+  expect(existsSync(marker)).toBe(false);
+}, 60000);
 
 test('a VM folder downloads whole into the download folder, with a manifest beside it and no listing left on the VM', { timeout: 60000 }, async () => {
   const f = vm(), source = sampleFolder(join(f.root, 'dst'), 'proj');

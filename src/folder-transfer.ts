@@ -1,3 +1,4 @@
+import { hashTool, moveTool, decodeTool, uploadTools } from "./transfer-tools.js";
 /**
  * Folder copies between this host and one existing VM, built on the per-file primitives of terminal-transfer.ts.
  *
@@ -99,7 +100,8 @@ function listCommand(remote: string, listing: string, settings: FileSettings): s
   return [
     `F=${quote(remote)}; L=${quote(listing)}; MF=${settings.maxFolderFiles}; MB=${settings.maxFolderBytes}; MS=${settings.maxFileBytes}`,
     `umask 077`,
-    `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER list tool_missing"; exit 0; }`,
+    hashTool,
+    `command -v xhash >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER list tool_missing"; exit 0; }`,
     `[ -d "$F" ] && [ -r "$F" ] && [ -x "$F" ] || { echo "XFER list remote_not_readable"; exit 0; }`,
     `(set -C; : > "$L") 2>/dev/null || { echo "XFER list listing_failed"; exit 0; }`,
     `exec 3>> "$L"`,
@@ -120,14 +122,14 @@ function listCommand(remote: string, listing: string, settings: FileSettings): s
     `    n=$(wc -c < "$p" | tr -d ' ')`,
     `    [ "$n" -le "$MS" ] || drop "file_too_large $e"`,
     `    nb=$((nb+n)); [ "$nb" -le "$MB" ] || drop too_large`,
-    `    h=$(head -c "$n" < "$p" | sha256sum | cut -d' ' -f1)`,
+    `    h=$(xprefix "$n" < "$p" | cut -d' ' -f1)`,
     `    echo "f $n $h $e" >&3`,
     `  else ns=$((ns+1)); [ "$ns" -le 20 ] && echo "s $e" >&3`,
     `  fi`,
     `done < <(find "$F/" -mindepth 1 -print0 2>/dev/null && printf 'END\\0')`,
     `[ "$ok" = 1 ] || drop find_failed`,
     `exec 3>&-`,
-    `sz=$(wc -c < "$L" | tr -d ' '); sh=$(sha256sum < "$L" | cut -d' ' -f1)`,
+    `sz=$(wc -c < "$L" | tr -d ' '); sh=$(xhash < "$L" | cut -d' ' -f1)`,
     `echo "XFER list $nf $nd $nb $ns $sz $sh"`,
   ].join('\n');
 }
@@ -311,7 +313,7 @@ async function walkLocal(real: string, settings: FileSettings, env: TransferEnv)
 
 /** `mk` batches that each fit one command; every path travels base64-encoded so any name survives quoting. */
 function dirBatches(staging: string, dirs: string[]): string[] {
-  const head = [`S=${quote(staging)}`, `mk() { d=$(printf '%s' "$1" | base64 -d) && mkdir -- "$S/$d" || { echo "XFER dirs failed"; exit 0; }; }`].join('\n');
+  const head = [decodeTool, `S=${quote(staging)}`, `mk() { d=$(printf '%s' "$1" | xdecode) && mkdir -- "$S/$d" || { echo "XFER dirs failed"; exit 0; }; }`].join('\n');
   const tail = `echo "XFER dirs ok"`;
   const batches: string[] = [];
   let lines: string[] = [], size = Buffer.byteLength(head) + Buffer.byteLength(tail);
@@ -366,8 +368,9 @@ export async function putFolder(env: TransferEnv, pinned: Pinned, args: PutFolde
 
   const pre = await pinned.run([
     `D=${quote(final)}; S=${quote(staging)}; DIR=${quote(parent)}`,
-    `command -v sha256sum >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
-    `mv --version 2>/dev/null | grep -q 'GNU coreutils' || { echo "XFER pre tool_missing"; exit 0; }`,
+    hashTool,
+    `command -v xhash >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo "XFER pre tool_missing"; exit 0; }`,
+    uploadTools,
     `[ -d "$DIR" ] || { echo "XFER pre directory_missing"; exit 0; }`,
     `[ -w "$DIR" ] || { echo "XFER pre directory_not_writable"; exit 0; }`,
     `if [ -e "$D" ] || [ -L "$D" ]; then echo "XFER pre destination_exists"; exit 0; fi`,
@@ -420,6 +423,7 @@ export async function putFolder(env: TransferEnv, pinned: Pinned, args: PutFolde
 
   // The recount and the rename share one command, so what is published is what was counted.
   const finalStep = await pinned.run([
+    moveTool,
     `S=${quote(staging)}; D=${quote(final)}`,
     `[ -d "$S" ] && [ ! -L "$S" ] || { echo "XFER fin staging_missing"; exit 0; }`,
     `if [ -e "$D" ] || [ -L "$D" ]; then echo "XFER fin destination_exists"; exit 0; fi`,
@@ -428,7 +432,7 @@ export async function putFolder(env: TransferEnv, pinned: Pinned, args: PutFolde
     `o=$(find "$S" -mindepth 1 ! -type f ! -type d | wc -l | tr -d ' ')`,
     `b=$(find "$S" -type f -exec cat {} + | wc -c | tr -d ' ')`,
     `[ "$f" = '${counts.files}' ] && [ "$d" = '${counts.directories}' ] && [ "$b" = '${counts.bytes}' ] && [ "$o" = 0 ] || { echo "XFER fin count_mismatch"; exit 0; }`,
-    `mv -n -T -- "$S" "$D" || { if [ -d "$D" ]; then echo "XFER fin destination_exists"; else echo "XFER fin failed"; fi; exit 0; }`,
+    `xmove -n -T -- "$S" "$D" || { if [ -d "$D" ]; then echo "XFER fin destination_exists"; else echo "XFER fin failed"; fi; exit 0; }`,
     `[ -e "$S" ] && { echo "XFER fin destination_exists"; exit 0; }`,
     `if [ -d "$D" ]; then echo "XFER fin done"; else echo "XFER fin failed"; fi`,
   ].join('\n'), LONG_STEP_TIMEOUT_MS);
