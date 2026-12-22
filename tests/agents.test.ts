@@ -980,19 +980,60 @@ describe("cursor_create_agent", () => {
     expect(body).not.toHaveProperty("mcpServers");
   });
 
+  const mac = { name: "mac", id: "env-mac", owner: "personal", repos: [], createdAt: "t", updatedAt: "t" };
+  it.each([[{ ...mac, id: "replacement" }], [{ ...mac, owner: "team" }],
+    [{ ...mac, repos: [{ url: "https://github.com/acme/api" }] }], [mac, { ...mac, owner: "team", id: "other" }]]
+    .map(items => ({ items })))("refuses stale, changed and ambiguous environment pins before POST %#", async ({ items }) => {
+    const p = policy(["*"], ["*"]);
+    p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+    fetchImpl.mockResolvedValueOnce(json({ items }));
+    const client = await connect(fetchImpl, p);
+    const result = await client.callTool({ name: "cursor_create_agent", arguments: { environment: "mac", prompt: "test" } });
+    expect(result.isError).toBe(true);
+    expect(fetchImpl.mock.calls.map(c => c[1]?.method)).toEqual(["GET"]);
+  });
+
   it.each([[], undefined, [{ url: "https://github.com/acme/api" }]].map(repos => ({ repos })))(
     "requires observed empty repos for an explicitly repository-free binding ($repos)", async ({ repos }) => {
       const p = policy(["*"], ["*"]);
       p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
-      fetchImpl.mockResolvedValueOnce(json(createdPayload({ env: { name: "mac", type: "cloud" }, repos })));
+      fetchImpl.mockResolvedValueOnce(json({ items: [mac] })).mockResolvedValueOnce(json(createdPayload({ env: { name: "mac", type: "cloud" }, repos })));
       fetchImpl.mockResolvedValue(json({}));
       const client = await connect(fetchImpl, p);
       const result = await client.callTool({ name: "cursor_create_agent", arguments: { environment: "mac", prompt: "test" } });
-      const body = JSON.parse(String((fetchImpl.mock.calls[0]![1] as RequestInit).body));
+      const body = JSON.parse(String((fetchImpl.mock.calls[1]![1] as RequestInit).body));
       expect(body.env).toEqual({ type: "cloud", name: "mac" });
       expect(body).not.toHaveProperty("repos");
       expect(Boolean(result.isError)).toBe(repos?.length !== 0);
     });
+
+  it("permits exact cancellation on restart even when a replacement blocks follow-up", async () => {
+    const p = policy(["*"]);
+    p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+    const agent = createdPayload({ env: { name: "mac", type: "cloud" }, repos: [] }).agent;
+    fetchImpl.mockResolvedValueOnce(json(agent)).mockResolvedValueOnce(json({ id: "run-1" }))
+      .mockResolvedValueOnce(json({ items: [{ ...mac, id: "new" }] }));
+    const client = await connect(fetchImpl, p, true);
+    const result = await client.callTool({ name: "cursor_cancel_run", arguments: { agentId: "bc-1", runId: "run-1" } });
+    expect(result.isError).toBeFalsy();
+    expect((await client.callTool({ name: "cursor_create_run", arguments: { agentId: "bc-1", prompt: "x" } })).isError).toBe(true);
+    expect(fetchImpl.mock.calls.map(c => c[1]?.method)).toEqual(["GET", "POST", "GET"]);
+    expect(String(fetchImpl.mock.calls[1]![0])).toContain("/runs/run-1/cancel");
+  });
+
+  it("rechecks the live pin on cached agent access and refuses a replacement", async () => {
+    const p = policy(["*"], ["*"]);
+    p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+    fetchImpl.mockResolvedValueOnce(json({ items: [mac] }))
+      .mockResolvedValueOnce(json(createdPayload({ env: { name: "mac", type: "cloud" }, repos: [] })))
+      .mockResolvedValueOnce(json({ items: [{ ...mac, id: "replaced" }] }));
+    const client = await connect(fetchImpl, p, true);
+    expect((await client.callTool({ name: "cursor_create_agent", arguments: { environment: "mac", prompt: "ok" } })).isError).toBeFalsy();
+    const result = await client.callTool({ name: "cursor_create_run", arguments: { agentId: "bc-1", prompt: "stop" } });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("stale or ambiguous");
+    expect(fetchImpl.mock.calls.map(c => c[1]?.method)).toEqual(["GET", "POST", "GET"]);
+  });
 
   it("launches against an allowed named environment and reads back env and repos", async () => {
     fetchImpl.mockResolvedValue(
@@ -2711,10 +2752,32 @@ describe("no-repository launches and lifecycle", () => {
     expect(resolveCreateAgentLaunch(activeProfile(policy(["*"], ["*"])), {noRepository: false, repo: "a/b"})).toMatchObject({kind: "repository"});
   });
 
+  it("keeps the accepted run when the single late observation fails", async () => {
+    fetchImpl.mockResolvedValueOnce(json(createdPayload({ repos: [] }))).mockResolvedValueOnce(json({}, 503));
+    const client = await connect(fetchImpl, enabledPolicy(), true);
+    const r = await client.callTool({ name: "cursor_create_agent", arguments: { prompt: "inspect" } });
+    expect(r.structuredContent).toMatchObject({ targetVerified: false, runId: "run-1" });
+    expect(r.structuredContent).not.toHaveProperty("lateTargetMismatch");
+    expect(fetchImpl.mock.calls.map(c => c[1]?.method)).toEqual(["POST", "GET"]);
+  });
+
+  it("reports a late environment assignment without resubmitting or automatically cancelling", async () => {
+    const payload = createdPayload({ repos: [] });
+    const late = { ...payload.agent, env: { type: "cloud", name: "unexpected" } };
+    fetchImpl.mockResolvedValueOnce(json(payload)).mockResolvedValueOnce(json(late)).mockResolvedValueOnce(json(late));
+    const client = await connect(fetchImpl, enabledPolicy(), true, true);
+    const result = await client.callTool({ name: "cursor_create_agent", arguments: { prompt: "inspect" } });
+    expect(result.structuredContent).toMatchObject({ targetVerified: false, environmentVerified: false, lateTargetMismatch: true, runId: "run-1" });
+    expect(text(result)).toContain("Later readback");
+    const follow = await client.callTool({ name: "cursor_create_run", arguments: { agentId: "bc-1", prompt: "continue" } });
+    expect(follow.isError).toBe(true);
+    expect(fetchImpl.mock.calls.map(c => c[1]?.method)).toEqual(["POST", "GET", "GET"]);
+  });
+
   it.each([{}, {noRepository: true}])("omits both API targets, preserves model/client id, and permits later-session access: %j", async (target) => {
     const agentId = "bc-00000000-0000-0000-0000-000000000001";
     const payload = createdPayload({id: agentId, repos: [], env: {type: "cloud"}});
-    fetchImpl.mockResolvedValueOnce(json(payload));
+    fetchImpl.mockResolvedValueOnce(json(payload)).mockResolvedValueOnce(json(payload.agent));
     const client = await connect(fetchImpl, enabledPolicy(), true, true);
     const result = await client.callTool({name: "cursor_create_agent", arguments: {...target, prompt: "inspect", agentId}});
     expect(result.isError).toBeFalsy();
@@ -2722,7 +2785,7 @@ describe("no-repository launches and lifecycle", () => {
     expect(body).not.toHaveProperty("repos");
     expect(body).not.toHaveProperty("env");
     expect(body).toMatchObject({agentId, model: {id: "pinned-model"}});
-    expect(result.structuredContent).toMatchObject({repos: [], targetVerified: true, environmentVerified: false, agentIdHonored: true});
+    expect(result.structuredContent).toMatchObject({repos: [], targetVerified: false, environmentVerified: false, agentIdHonored: true});
     expect(text(result)).toContain("cleanliness is unverified");
     fetchImpl.mockResolvedValueOnce(json(payload.agent)).mockResolvedValueOnce(json({run: payload.run}));
     expect((await client.callTool({name: "cursor_create_run", arguments: {agentId, prompt: "continue"}})).isError).toBeFalsy();
@@ -3187,6 +3250,17 @@ describe("cursor_inspect_runs", () => {
     }>;
   };
   const out = (result: unknown) => (result as {structuredContent: Structured}).structuredContent;
+
+  it("refuses batch run reads on stale pins and counts catalog requests", async () => {
+    const p = policy(["*"]);
+    p.profiles.p!.environments = [{ name: "mac", scope: "personal", publicId: "env-mac", repositoryFree: true }];
+    fetchImpl.mockResolvedValueOnce(json(createdPayload({ repos: [], env: { name: "mac", type: "cloud" } }).agent))
+      .mockResolvedValueOnce(json({ items: [] }));
+    const client = await connectBatch({ policy: p, enforceScope: true });
+    const result = await client.callTool({ name: "cursor_inspect_runs", arguments: { runs: [{ agentId: "bc-1", runId: "run-1" }] } });
+    expect(out(result)).toMatchObject({ upstreamReads: 2, items: [{ outcome: "denied" }] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
 
   it("keeps every requested index and reads each distinct pair once", async () => {
     fetchImpl.mockImplementation(async (input) => {

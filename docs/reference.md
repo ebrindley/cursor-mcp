@@ -453,7 +453,8 @@ the highest matching scope is `configured`, with lower matches listed as
 `shadowedScopes`. Multiple matches there are `ambiguous`. Other outcomes are
 `build_only`, `other_repositories`, `missing` and `unknown`. Partial reads, denied inherited
 inventory reads, uncertain repository matches, unfamiliar types and case mismatches
-can yield `unknown`. Primary refusals and API failures retain normal error handling. Check `readiness.scopes` for coverage. A complete scan still
+can yield `unknown`. A complete higher-priority match stays configured if only
+a lower-priority read fails. Coverage still shows the gap. Primary refusals and API failures retain normal error handling. Check `readiness.scopes` for coverage. A complete scan still
 cannot prove injection, HTTP routing, credential validity or access to the service.
 
 Launch-time variables override environment, personal and team secrets. Running
@@ -1282,6 +1283,18 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.29.0
+
+This version covers REST environment creation, saving, Build settings and deletion,
+draft branch overrides, secret readiness, the operator CLI and macOS support.
+Pinned launches require a single visible environment matching name, ID, owner
+and repository policy. Reads, follow-ups, profile-scoped terminal admission and
+bulk operations check the live pin too. Cancelling a run still uses the original
+scope or the exact launch receipt, even if the pin has gone stale. Cursor accepts
+a name on launch, so a change can race this check. Creating or setting `repositoryDependencies` requires the same GitHub
+repository grants as the target environment. Repository-free targets cannot add
+dependency credentials.
+
 ### Changes in 0.28.0
 
 `cursor_terminal_execute` and `cursor_terminal_read` accept `untilExit`. When true, the wait
@@ -1512,8 +1525,11 @@ Named environments still require their own allowlist entries.
 Repository launches may select a saved repository environment. Named-environment
 launches select that environment explicitly. No-repository mode requests neither;
 it does **not** establish a clean filesystem. Inspect the VM before claiming clean
-installation evidence. Returned metadata is reported, and unexpected attached
-repositories or named environments cause the initial run to be cancelled.
+installation evidence. Unexpected targets in the create response trigger an
+attempt to cancel the initial run. Cursor can assign a named environment after
+acceptance. For unnamed launches, `targetVerified` stays false. One bounded
+follow-up read can flag `lateTargetMismatch`. Inspect or cancel the returned run
+if flagged. There is no automatic cancellation after that first response.
 
 The same policy permits reads, follow-ups, artifacts, and cancellation for
 repository-free agents across MCP sessions, subject to each tool's permission.

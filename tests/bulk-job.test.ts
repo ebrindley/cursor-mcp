@@ -368,7 +368,25 @@ const ARCHIVED = { status: "ARCHIVED" };
 const archivedRecord = (id: string, extra: Record<string, unknown> = {}) => record(id, [REPO], { ...ARCHIVED, ...extra });
 const deletes = (fake: ReturnType<typeof fakeCursor>) => fake.calls.filter((c) => c.method === "DELETE");
 
+const pinned = () => accountWide({ environments: [{ name: "mac", publicId: "env-mac", scope: "personal", repositoryFree: true }] });
+const pinnedRow = (id: string) => record(id, [], { ...ARCHIVED, env: { name: "mac", type: "cloud" } });
+
 describe("a bulk delete job", () => {
+  it.each(["delete", "archive", "unarchive"] as const)("denies stale pins for bulk %s, pacing each catalog page once", async action => {
+    const fake = fakeCursor({ get: id => json({ ...pinnedRow(id), latestRunId: "run-1" }), list: cursor =>
+      json(cursor ? { items: [] } : { items: [], nextCursor: "more" }) });
+    const job = setup(fake, { maxInFlight: 1 }, pinned()).start(action, ids(2));
+    await finish(job);
+    expect(job.snapshot()).toMatchObject({ counts: { denied: 2 }, attempts: { reads: 4, writes: 0 } });
+    expect(fake.calls.map(c => c.method)).toEqual(["GET", "LIST", "LIST", "GET"]);
+  });
+
+  it("does not interpret a catalog 404 as a deleted agent", async () => {
+    const fake = fakeCursor({ get: id => json(pinnedRow(id)), list: () => json({}, 404) });
+    const job = setup(fake, {}, pinned()).start("delete", ["bc-1"]);
+    await finish(job);
+    expect(job.snapshot()).toMatchObject({ counts: { failed: 1 }, attempts: { writes: 0 } });
+  });
   const archivedGet = (id: string) => json(archivedRecord(id));
 
   it("re-reads each archived agent, then deletes it", async () => {
@@ -776,6 +794,15 @@ describe("cursor_plan_agent_cleanup", () => {
     const narrow = planned(await plan(await connect(policy(["*"]), serve([legacy]))));
     expect(narrow).toMatchObject({ withheld: 1, items: [] });
     expect(narrow.keepReasons).toMatchObject({ OUT_OF_PROFILE: 1 });
+  });
+
+  it("withholds stale pinned targets before checking their runs", async () => {
+    let lists = 0;
+    const fake = fakeCursor({ list: () => json({ items: lists++ ? [] :
+      [{ ...pinnedRow("bc-1"), createdAt: ago(5), latestRunId: "run-1" }] }) });
+    const result = planned(await plan(await connect(pinned(), fake)));
+    expect(result).toMatchObject({ withheld: 1, items: [], counts: { delete: 0, keep: 1 } });
+    expect(fake.calls.map(c => c.method)).toEqual(["LIST", "LIST"]);
   });
 
   it("honours olderThanDays", async () => {

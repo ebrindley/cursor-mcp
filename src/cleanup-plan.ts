@@ -122,7 +122,7 @@ export class PlanBuild {
     readonly options: PlanOptions,
     private readonly deps: {
       client: CursorClient;
-      scope: Pick<AgentScope, "classify" | "classifyForDelete" | "resolve" | "enforcing">;
+      scope: Pick<AgentScope, "pinChecks" | "classify" | "classifyForDelete" | "resolve" | "enforcing">;
       settings: BulkSettings;
       clock: Clock;
     },
@@ -324,8 +324,16 @@ export class PlanBuild {
         else throw error;
       }
     });
-    const candidates = candidatesNow();
-    const withRun = candidates.filter((agent) => view(agent).latestRunId !== undefined);
+    const stale = new Set<string>();
+    const pin = scope.pinChecks(signal, async () => {
+      if (!(await reads.acquire(signal))) this.#check();
+    });
+    await this.#pool(live(), async listed => {
+      const current = view(listed);
+      if (verdictOf(current) === "allowed" && await pin(current) === null) stale.add(listed.id);
+    });
+    const candidates = candidatesNow().filter(agent => !stale.has(agent.id));
+    const withRun = candidates.filter(agent => view(agent).latestRunId !== undefined);
     this.progress = { phase: "reading runs", agents: agents.length, done: 0, total: withRun.length };
     const runs = new Map<string, Run>();
     const runCount = { done: 0 };
@@ -350,7 +358,7 @@ export class PlanBuild {
       if (!archived(agent)) reason = "NOT_ARCHIVED";
       // A summary without `repos` that is kept as recent was never read in full.
       else if (agent.repos === undefined && recent(agent)) reason = "RECENT";
-      else if (verdict !== "allowed") reason = "OUT_OF_PROFILE";
+      else if (verdict !== "allowed" || stale.has(agent.id)) reason = "OUT_OF_PROFILE";
       else if (recent(agent)) reason = "RECENT";
       else if (run !== undefined && !isTerminal(run.status)) reason = "ACTIVE_RUN";
       else if (!this.options.includeWithPr && prUrl !== undefined) reason = "HAS_PR";
@@ -359,7 +367,7 @@ export class PlanBuild {
       this.counts[decision] += 1;
       if (reason !== undefined) this.keepReasons[reason] += 1;
       // No row before a verdict that says the profile covers this agent.
-      if (verdict !== "allowed") {
+      if (verdict !== "allowed" || stale.has(agent.id)) {
         this.withheld += 1;
         continue;
       }

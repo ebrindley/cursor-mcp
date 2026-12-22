@@ -8,6 +8,8 @@
  */
 
 import type { CursorClient } from "./client.js";
+import { assertLivePin } from "./environment-api.js";
+import { PolicyError } from "./errors.js";
 import { seg } from "./client.js";
 import type { Profile } from "./config.js";
 import { allowsAnyRepo, allowsNoRepository, assertAgentAccess } from "./policy.js";
@@ -166,7 +168,7 @@ export class AgentScope {
    * `signal` bounds the uncached lookup; a caller with its own deadline (such
    * as cursor_wait_run) passes it so the lookup cannot outlive that deadline.
    */
-  async assert(agentId: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+  async assert(agentId: string, options: { signal?: AbortSignal; cancelOnly?: boolean } = {}): Promise<void> {
     if (this.#profile === undefined) return;
     const cached = this.#agents.get(agentId);
     if (cached !== undefined) {
@@ -176,6 +178,7 @@ export class AgentScope {
         repos: cached.repos?.map((url) => ({ url })),
         ...(cached.environment === undefined ? {} : { env: { name: cached.environment } }),
       });
+      if (!options.cancelOnly) await assertLivePin(this.#client, this.#profile, cached.environment, options.signal);
       return;
     }
     const agent = await this.#client.get(
@@ -184,5 +187,29 @@ export class AgentScope {
       options.signal === undefined ? {} : { signal: options.signal },
     );
     this.remember(agent);
+    if (!options.cancelOnly) await assertLivePin(this.#client, this.#profile, agent.env?.name?.trim(), options.signal);
+  }
+
+  /** Share catalog lookups only within one batch. Writes must use the oldest
+   * observation when calculating how long a verdict is still fresh. */
+  pinChecks(signal: AbortSignal, beforePage: () => Promise<void>, now = Date.now, freshnessMs = Infinity) {
+    const pending = new Map<string, Promise<number | null>>();
+    return async (agent: Agent): Promise<number | null> => {
+      const name = agent.env?.name?.trim();
+      if (!name || !this.#profile?.environments?.some(e => typeof e !== "string" && e.name === name)) return Infinity;
+      const previous = pending.get(name);
+      if (previous) {
+        const at = await previous;
+        if (at === null || now() - at < freshnessMs) return at;
+      }
+      const check = assertLivePin(this.#client, this.#profile, name, signal, beforePage)
+        .then(() => now(), error => {
+          if (error instanceof PolicyError) return null;
+          pending.delete(name);
+          throw error;
+        });
+      pending.set(name, check);
+      return check;
+    };
   }
 }

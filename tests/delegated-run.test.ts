@@ -168,6 +168,18 @@ it("describes a stopped delegated launch as unknown after POST admission", async
 });
 
 describe("launching a delegate", () => {
+  it("checks subsequent catalog pages for another owner before starting", async () => {
+    const p = policy({});
+    p.profiles.p!.environments = [{ name: ENV_NAME, publicId: "first", scope: "personal", repositoryFree: true }];
+    const row = { name: ENV_NAME, id: "first", owner: "personal", repos: [], createdAt: "t", updatedAt: "t" };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(json({ items: [row], nextCursor: "next" }))
+      .mockResolvedValueOnce(json({ items: [{ ...row, id: "second", owner: "team" }] }));
+    await expect(runner(p, fetch).start({ environment: ENV_NAME, request: { mission: "inspect" } }))
+      .rejects.toThrow("stale or ambiguous");
+    expect(fetch.mock.calls.map(c => c[1]?.method)).toEqual(["GET", "GET"]);
+  });
+
   it("preserves a client cancellation class after dispatch", async () => {
     const client = new CursorClient({ apiKey: "test" }), profile = activeProfile(policy({}));
     const post = vi.spyOn(client, "post").mockRejectedValue(new CursorCancelledError("POST was cancelled by the caller; the outcome is unknown"));

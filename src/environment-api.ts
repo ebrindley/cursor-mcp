@@ -98,6 +98,35 @@ export function canReadEnvironmentRepository(profile: Profile | undefined, envir
   }
 }
 
+/** Name-only cloud requests cannot carry the pin. Check the complete visible
+ * catalog across owners before using a pinned name. A rename can still race dispatch. */
+export async function assertLivePin(client: CursorClient, profile: Profile | undefined,
+  name: string | undefined, signal?: AbortSignal, beforePage?: () => Promise<void>): Promise<void> {
+  if (!profile || !name) return;
+  const binding = profile.environments?.find(entry => typeof entry !== "string" && entry.name === name);
+  if (!binding || typeof binding === "string") return;
+  let cursor: string | undefined;
+  let found = false;
+  for (let i = 0; i < 10; i++) {
+    if (beforePage) await beforePage();
+    const page = await client.get("/v1/environments", EnvironmentListSchema, {
+      query: { query: binding.name, named: true, limit: 100, cursor }, retry: false,
+      ...(signal ? { signal } : {}),
+    });
+    for (const row of page.items) {
+      if (row.name?.toLowerCase() !== binding.name.toLowerCase()) continue;
+      if (found || row.name !== binding.name || row.id !== binding.publicId || row.owner !== binding.scope) {
+        throw new PolicyError("Pinned environment identity is stale or ambiguous. Check its name, ID and owner.");
+      }
+      assertEnvironmentRead(profile, row);
+      found = true;
+    }
+    cursor = page.nextCursor;
+    if (!cursor) break;
+  }
+  if (!found || cursor) throw new PolicyError("Could not verify a unique visible environment for the pinned name.");
+}
+
 export async function readEnvironment(client: CursorClient, profile: Profile | undefined, id: string): Promise<Environment> {
   const environment = await client.get(`/v1/environments/${seg(id)}`, EnvironmentSchema);
   if (environment.id !== id) throw new PolicyError("environment response identifies a different environment");

@@ -30,6 +30,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import type { CursorClient } from "../client.js";
+import { assertLivePin } from "../environment-api.js";
 import {
   CursorCancelledError,
   currentRequestProgress,
@@ -564,6 +565,16 @@ export function registerAgentTools(
         };
         await Promise.all(Array.from({ length: Math.min(SCOPE_CONCURRENCY, pending.length) }, worker));
         if (observation.stopReason() !== undefined && observation.stopReason() !== "deadline") throw new CursorCancelledError("Agent list cancelled");
+        const pin = scope.pinChecks(signal, async () => {});
+        for (const [index, agent] of decided.entries()) {
+          if (!agent?.env?.name) continue;
+          try {
+            if (await pin(agent) === null) decided[index] = undefined;
+          } catch {
+            decided[index] = undefined;
+            unresolved++;
+          }
+        }
         const rows = Array.from(decided, (a): InventoryRow | undefined => {
           if (!a) return undefined;
           const identity = { id: a.id, status: a.status, followUp: followUpAcceptance(a.status) };
@@ -627,6 +638,7 @@ export function registerAgentTools(
         AgentSchema,
       );
       scope.remember(agent);
+      await assertLivePin(client, profile, agent.env?.name?.trim());
       return ok({
         source: `GET /v1/agents/${args.agentId}`,
         text: [
@@ -819,6 +831,7 @@ export function registerAgentTools(
       const entries: BatchEntry[] = [];
       const lines: string[] = [];
       let upstreamReads = 0;
+      const pin = scope.pinChecks(signal, async () => { upstreamReads++; });
       let checked = 0;
       let stoppedBy: BatchStop | undefined;
       let remainingFrom = pairs.length;
@@ -857,7 +870,9 @@ export function registerAgentTools(
             // verdict this batch reports is the verdict of a record read now.
             try {
               upstreamReads += 1;
-              verdict = (await scope.resolve(pair.agentId, { signal })).verdict;
+              const resolved = await scope.resolve(pair.agentId, { signal });
+              verdict = resolved.verdict;
+              if (verdict === "allowed" && await pin(resolved.agent) === null) verdict = "denied";
             } catch (error) {
               if (error instanceof CursorCancelledError) throw error;
               // Neither permitted nor refused. A failed lookup leaves the scope
@@ -1179,7 +1194,8 @@ export function registerAgentTools(
         followUp: FollowUpSchema,
         repos: z.array(z.string()),
         repoDetails: z.array(RepoDetail),
-        targetVerified: z.boolean().describe("Requested target matched; not image cleanliness."),
+        targetVerified: z.boolean().describe("Matched a requested repository or named environment. Unnamed repository-free launches stay unverified."),
+        lateTargetMismatch: z.boolean().optional().describe("A later read conflicted with the launch. Inspect or cancel the accepted run."),
         environmentVerified: z.boolean(),
         modelRequested: ModelInputSchema.optional(),
         requestedAgentId: z.string(),
@@ -1254,6 +1270,7 @@ export function registerAgentTools(
       const agentId = (args.agentId ?? `bc-${randomUUID()}`).toLowerCase();
 
       const send = <T>(call: () => Promise<T>) => (images === undefined ? call() : images.shield(call));
+      if (launch.kind === "environment") await assertLivePin(client, profile, launch.name);
       const created = await withUsageGuidance(() => withCreateRecovery(agentId, () => send(() =>
         client.post("/v1/agents", CreateAgentResponseSchema, {
           body: {
@@ -1343,13 +1360,28 @@ export function registerAgentTools(
           : returnedSubagents.length === requestedSubagentNames.length &&
             requestedSubagentNames.every((name) =>
               returnedSubagents.some((returned) => returned.name === name));
+      // An unnamed response can gain an environment during provisioning.
+      // Observe once without replaying the launch or losing the cancellation receipt.
+      let lateMismatch = false;
+      if (launch.kind === "no-repository") {
+        const observation = requestScope(3000);
+        try {
+          const later = await withWaitScope(observation, () =>
+            client.get("/v1/agents/" + seg(created.agent.id), AgentSchema, { retry: false, signal: observation.signal }));
+          lateMismatch = later.id !== created.agent.id || Boolean(later.env?.name?.trim()) ||
+            (later.env?.type !== undefined && later.env.type !== "cloud") || Boolean(later.repos?.length);
+        } catch {
+          // An incomplete observation leaves targetVerified false.
+        } finally { observation.dispose(); }
+      }
       const receipt = {
         agentId: created.agent.id,
         runId: created.run.id,
         status: created.run.status,
         agentStatus: created.agent.status,
         followUp: followUpAcceptance(created.agent.status),
-        targetVerified: true,
+        targetVerified: launch.kind !== "no-repository",
+        ...(lateMismatch ? { lateTargetMismatch: true } : {}),
         environmentVerified: Boolean(environment),
         requestedAgentId: agentId,
         agentIdHonored,
@@ -1406,7 +1438,8 @@ export function registerAgentTools(
           `agent=${created.agent.id} run=${created.run.id} status=${created.run.status}`,
           created.agent.url,
           ...(structured.detailsTruncated ? ["Launch receipt abbreviated to fit maxResponseBytes."] : []),
-          ...(!environment ? ["Environment unknown in launch readback; image cleanliness is unverified."] : []),
+          ...(lateMismatch ? ["Later readback did not match the requested target. The run may be active. Inspect or cancel the returned run before continuing."]
+            : !environment ? ["Environment unknown in launch readback; image cleanliness is unverified."] : []),
           ...(agentIdHonored
             ? []
             : [
@@ -1697,7 +1730,7 @@ export function registerAgentTools(
     },
     handler: async (args: { agentId: string; runId: string }) => {
       if (!scope.canCancelCreatedRun(args.agentId, args.runId)) {
-        await scope.assert(args.agentId);
+        await scope.assert(args.agentId, { cancelOnly: true });
       }
       const path = `/v1/agents/${seg(args.agentId)}/runs/${seg(args.runId)}/cancel`;
       const cancelled = await client.post(path, IdResponseSchema);

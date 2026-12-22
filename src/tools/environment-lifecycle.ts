@@ -15,6 +15,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
 import type { CursorClient } from "../client.js";
+import { assertLivePin } from "../environment-api.js";
 import type { Policy } from "../config.js";
 import { activeProfile } from "../config.js";
 import {
@@ -544,6 +545,7 @@ export function createDelegatedLifecycleOperations(args: {
       }
       const autoCreatePR = resolveAutoCreatePR(profile, false);
       const model = resolveModel(profile, undefined);
+      await assertLivePin(client, profile, launch.name);
       const created = await client.post("/v1/agents", CreateAgentResponseSchema, {
         body: {
           prompt: { text: input.prompt },

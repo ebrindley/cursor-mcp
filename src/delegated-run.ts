@@ -34,6 +34,7 @@ import { modelSelection } from "./model-selection.js";
 import { randomUUID } from "node:crypto";
 import { withCreateRecovery } from "./create-recovery.js";
 import type { CursorClient } from "./client.js";
+import { assertLivePin } from "./environment-api.js";
 import { CursorCancelledError, seg } from "./client.js";
 import type { Profile } from "./config.js";
 import { CursorContractError, CursorTransportError, PolicyError } from "./errors.js";
@@ -535,7 +536,8 @@ export class CursorDelegatedRunner implements DelegatedRunner {
     const agentId = `bc-${randomUUID()}`;
     const launchScope = requestScope(45_000);
     let dispatched = false;
-    const created = await withWaitScope(launchScope, () => within(launchScope, () => {
+    const created = await withWaitScope(launchScope, () => within(launchScope, async () => {
+      await assertLivePin(this.#client, this.#profile, launch.name, launchScope.signal);
       launchScope.throwIfStopped();
       dispatched = true;
       return withCreateRecovery(agentId, () => this.#client.post("/v1/agents", CreateAgentResponseSchema, {

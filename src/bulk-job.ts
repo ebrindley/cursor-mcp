@@ -251,6 +251,7 @@ export class BulkJob {
   readonly #admission = new AbortController();
   /** Aborted only on shutdown: in-flight requests are cut off. */
   readonly #shutdown = new AbortController();
+  readonly #checkPin: ReturnType<AgentScope["pinChecks"]>;
   #cancelRequested = false;
   #resolveDone!: () => void;
 
@@ -260,7 +261,7 @@ export class BulkJob {
     readonly duplicatesIgnored: number,
     private readonly deps: {
       client: CursorClient;
-      scope: Pick<AgentScope, "classify" | "classifyForDelete">;
+      scope: Pick<AgentScope, "classify" | "classifyForDelete" | "pinChecks">;
       settings: BulkSettings;
       reads: RateWindow;
       writes: RateWindow;
@@ -272,6 +273,10 @@ export class BulkJob {
       excludePullRequests: boolean;
     },
   ) {
+    this.#checkPin = deps.scope.pinChecks(this.#shutdown.signal, async () => {
+      if (!await deps.reads.acquire(this.#admission.signal)) throw new CursorContractError("Pin check stopped");
+      this.#readAttempts++;
+    }, () => deps.clock.now(), FRESHNESS_MS);
     this.items = agentIds.map((agentId) => ({ agentId, state: "pending", attempts: 0 }));
     this.#startedAt = deps.clock.now();
     this.createdAt = deps.clock.wallNow?.() ?? deps.clock.now();
@@ -445,7 +450,7 @@ export class BulkJob {
    * it cannot go on: stopped, an identity mismatch, or a scope verdict against it.
    * API errors propagate to the caller's retry handling.
    */
-  async #readAgent(item: BulkItem): Promise<Agent | undefined> {
+  async #readAgent(item: BulkItem): Promise<{agent: Agent; readAt: number} | undefined> {
     const { client, scope, reads } = this.deps;
     if (!(await reads.acquire(this.#admission.signal))) {
       this.#notSubmitted(item);
@@ -468,7 +473,16 @@ export class BulkJob {
     else if (verdict === "unresolved") this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
     else if (this.deps.requireArchived && agent.status.toUpperCase() !== "ARCHIVED") {
       this.#settle(item, "skipped", "NOT_ARCHIVED");
-    } else return agent;
+    } else {
+      const readAt = this.deps.clock.now();
+      const verifiedAt = await this.#checkPin(agent).catch((error: unknown) => {
+        // A missing catalog is not proof that the agent disappeared.
+        if (error instanceof CursorApiError && error.status === 404) throw new CursorContractError("Catalog unavailable");
+        throw error;
+      });
+      if (verifiedAt !== null) return { agent, readAt: Math.min(readAt, verifiedAt) };
+      this.#settle(item, "denied", "POLICY_DENIED");
+    }
     return undefined;
   }
 
@@ -483,11 +497,11 @@ export class BulkJob {
    * Returns when the final read finished, for the freshness bound on the DELETE.
    */
   async #verifyForDelete(item: BulkItem): Promise<number | undefined> {
-    const { client, reads, clock, excludePullRequests } = this.deps;
+    const { client, reads, excludePullRequests } = this.deps;
     for (let changes = 0; ; changes += 1) {
       const first = await this.#readAgent(item);
       if (first === undefined) return undefined;
-      const runId = first.latestRunId;
+      const runId = first.agent.latestRunId;
       let run: Run | undefined;
       let last = first;
       if (runId !== undefined) {
@@ -512,7 +526,7 @@ export class BulkJob {
         }
         const second = await this.#readAgent(item);
         if (second === undefined) return undefined;
-        if (second.latestRunId !== runId) {
+        if (second.agent.latestRunId !== runId) {
           if (changes >= MAX_RUN_CHANGES) {
             this.#settle(item, "skipped", "RUN_ACTIVE");
             return undefined;
@@ -521,11 +535,11 @@ export class BulkJob {
         }
         last = second;
       }
-      if (excludePullRequests && pullRequestUrl(last, run) !== undefined) {
+      if (excludePullRequests && pullRequestUrl(last.agent, run) !== undefined) {
         this.#settle(item, "skipped", "HAS_PR");
         return undefined;
       }
-      return clock.now();
+      return last.readAt;
     }
   }
 
@@ -594,9 +608,12 @@ export class BulkJob {
           if (verdict === "unresolved") {
             return this.#settle(item, "unresolved", "SCOPE_UNRESOLVED");
           }
+          const verifiedAt = await this.#checkPin(agent);
+          if (verifiedAt === null) return this.#settle(item, "denied", "POLICY_DENIED");
+          readAt = Math.min(readAt, verifiedAt);
         }
       } catch (error) {
-        if (shutdown.aborted) return this.#notSubmitted(item);
+        if (shutdown.aborted || admission.aborted) return this.#notSubmitted(item);
         const failure = classify(error);
         if (deleting && failure.kind === "final" && failure.httpStatus === 404) {
           return this.#settle(item, "done", "ALREADY_GONE");
@@ -736,7 +753,7 @@ export class BulkJobs {
 
   constructor(
     private readonly client: CursorClient,
-    private readonly scope: Pick<AgentScope, "classify" | "classifyForDelete">,
+    private readonly scope: Pick<AgentScope, "classify" | "classifyForDelete" | "pinChecks">,
     readonly settings: BulkSettings,
     private readonly clock: Clock = realClock,
   ) {
