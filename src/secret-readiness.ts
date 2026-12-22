@@ -40,6 +40,7 @@ export type Readiness = z.infer<typeof ReadinessSchema>;
 function assess(name: string, repository: string, scans: Scan[]): Readiness["items"][number] {
   const matches: { scope: Scope; count: number }[] = [];
   let uncertain = false, elsewhere = false, buildOnly = false;
+  let winnerEstablished = false;
   for (const { scope, items, incomplete } of scans) {
     if (incomplete) uncertain = true;
     let count = 0;
@@ -62,10 +63,14 @@ function assess(name: string, repository: string, scans: Scan[]): Readiness["ite
       else if (["runtime_secret", "environment_variable", "http_secret"].includes(item.type)) count++;
       else uncertain = true;
     }
-    if (count) matches.push({ scope, count });
+    if (count) {
+      // A lower-priority read cannot displace a complete higher-priority match.
+      if (!matches.length && !uncertain) winnerEstablished = true;
+      matches.push({ scope, count });
+    }
   }
   const base = { name, matches };
-  if (uncertain) return { ...base, state: "unknown" };
+  if (uncertain && !winnerEstablished) return { ...base, state: "unknown" };
   const [first, ...rest] = matches;
   if (!first) return { ...base, state: buildOnly ? "build_only" : elsewhere ? "other_repositories" : "missing" };
   if (first.count > 1) return { ...base, state: "ambiguous" };

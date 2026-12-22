@@ -595,16 +595,27 @@ describe("secrets inventory", () => {
     expect(urls()).toHaveLength(4);
   });
 
-  it("does not infer a winner or absence after a denied inherited read", async () => {
+  it("preserves a complete winner but not absence after a denied inherited read", async () => {
     fetchImpl.mockResolvedValueOnce(json(environment))
       .mockResolvedValueOnce(json({ items: [version("KEY")], nextCursor: null }))
       .mockResolvedValueOnce(json({ error: { code: "forbidden", message: "private-error" } }, 403));
+    const result = await get(await connect(fetchImpl, profilePolicy()), { ...target,
+      check: { ...check, requiredNames: ["KEY", "OTHER"] } });
+    expect(result.structuredContent).toMatchObject({ readiness: { complete: false,
+      items: [{ state: "configured", effectiveScope: "environment" }, { state: "unknown" }], scopes: [{ scope: "environment" },
+        { incomplete: "unavailable" }, { incomplete: "not_checked" }] } });
+    expect(JSON.stringify(result)).not.toContain("private-error");
+    expect(urls()).toHaveLength(3);
+  });
+
+  it("keeps personal precedence when team membership cannot be verified", async () => {
+    fetchImpl.mockResolvedValueOnce(json(environment))
+      .mockResolvedValueOnce(json({ items: [], nextCursor: null }))
+      .mockResolvedValueOnce(json({ items: [version("KEY", { owner: { type: "user" } })], nextCursor: null }))
+      .mockResolvedValueOnce(json({ error: { code: "team_membership_required" } }, 403));
     const result = await get(await connect(fetchImpl, profilePolicy()), target);
     expect(result.structuredContent).toMatchObject({ readiness: { complete: false,
-      items: [{ state: "unknown" }], scopes: [{ scope: "environment" },
-        { incomplete: "unavailable" }, { incomplete: "not_checked" }] } });
-    expect(JSON.stringify(result)).not.toMatch(/private-error|effectiveScope/);
-    expect(urls()).toHaveLength(3);
+      items: [{ state: "configured", effectiveScope: "personal" }] } });
   });
 
   it("refuses unrelated repositories, aggregate reads and resumed checks before listing", async () => {
