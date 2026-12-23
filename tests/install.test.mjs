@@ -198,6 +198,20 @@ test('live updater lock prevents pin or state mutation', t => {
   assert.equal(f.read(path.join(f.dir, 'npm-calls')), '');
 });
 
+test('an old updater lock without a PID is cleared, but a new or live one is kept', t => {
+  const f = fixture(t); const lock = path.join(f.root, 'state/update.lock'), pid = path.join(lock, 'pid');
+  const pin = () => f.run('pin', '--source', f.repo, '--commit', f.sha, '--yes');
+  const age = () => { const old = new Date(Date.now() - 10 * 60_000); fs.utimesSync(lock, old, old); };
+  fs.mkdirSync(lock, { recursive: true });
+  assert.equal(pin().status, 3);
+  fs.writeFileSync(pid, `${process.pid}\n`); age();
+  assert.equal(pin().status, 3);
+  fs.rmSync(pid); age();
+  const cleared = pin();
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal(fs.existsSync(lock), false);
+});
+
 test('registration preserves a dotted Cursor table and unrelated settings', t => {
   const f = fixture(t);
   const file = path.join(f.home, '.codex/config.toml');

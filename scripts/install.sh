@@ -110,12 +110,16 @@ NODE="$(command -v node)"
 mkdir -p "$STATE"
 LOCK="$STATE/update.lock" LOCK_HELD=0
 release_lock() { if [ "$LOCK_HELD" = 1 ]; then rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; fi; }
-# Preserve the old updater's PID ownership: never evict a live builder.
+# Preserve the old updater's PID ownership: never evict a live builder. An owner
+# records its PID right after creating the lock, so a lock still without one
+# minutes later belongs to an updater that was killed.
 if [ -d "$LOCK" ]; then
-  owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
-  case "$owner" in ''|*[!0-9]*) ;;
-    *) if ! kill -0 "$owner" 2>/dev/null; then rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; fi ;;
+  owner="$(cat "$LOCK/pid" 2>/dev/null || true)" stale=0
+  case "$owner" in
+    ''|*[!0-9]*) [ -z "$(find "$LOCK" -prune -mmin +5 2>/dev/null)" ] || stale=1 ;;
+    *) kill -0 "$owner" 2>/dev/null || stale=1 ;;
   esac
+  if [ "$stale" = 1 ]; then rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; fi
 fi
 mkdir "$LOCK" 2>/dev/null || { echo 'Another install/update owns the lock; nothing changed.' >&2; exit 3; }
 printf '%s\n' "$$" > "$LOCK/pid"
