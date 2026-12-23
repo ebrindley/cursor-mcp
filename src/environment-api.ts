@@ -183,13 +183,14 @@ export function configurationRead(environment: Pick<Environment, "id" | "environ
     try { document = JSON.parse(environment.environmentJson); }
     catch { note = "Saved configuration is not valid JSON."; }
   }
+  // `environmentJson` is Cursor's saved copy even when a repository file takes
+  // precedence, so its digest must never be attributed to that file.
+  const file = environment.repoFile && { source: "repository-file", path: environment.repoFile.path,
+    note: "This read does not open the repository file, which can differ from Cursor's saved copy." };
+  const saved = { source: "database", environmentJson: document, note };
   const normalized = normalizeEnvironmentConfiguration({
     environmentPublicId: environment.id,
-    payload: {
-      environmentJson: document,
-      environmentJsonPath: environment.repoFile?.path ?? null,
-      ...(note ? { environmentJsonNote: note } : {}),
-    },
+    payload: !file ? [saved] : environment.environmentJson === undefined ? [file] : [file, saved],
   });
   if (!normalized.ok) throw new Error("Could not summarize saved configuration");
   const parsed = EnvironmentDefinitionSchema.safeParse(document);

@@ -80,11 +80,22 @@ describe("public environment reads", () => {
       expect(result.structuredContent).toMatchObject({ configuration: { classification: "unreadable" } });
     }
   });
-  it("uses repository-file provenance when supplied", async () => {
+  it("never attributes the saved copy to a repository file that was not read", async () => {
     const buildSettings = { pullLatestCode: "always", stalenessThresholdHours: null, installTimeoutMinutes: 15 };
-    const { result } = await invoke("cursor_get_environment_configuration", { environmentPublicId: "env-alpha" },
-      { "/v1/environments/env-alpha": { ...environment, buildSettings, repoFile: { url: environment.repos[0]!.url, path: ".cursor/environment.json" }, environmentJson: "{}" } });
-    expect(result.structuredContent).toMatchObject({ buildSettings, repoFile: { url: environment.repos[0]!.url, path: ".cursor/environment.json" }, configuration: { candidates: [{ source: "repository-file", path: ".cursor/environment.json" }] } });
+    const repoFile = { url: environment.repos[0]!.url, path: ".cursor/environment.json" };
+    const file = { source: "repository-file", path: repoFile.path, readable: false };
+    for (const [environmentJson, saved, classification] of [
+      ["{}", [{ source: "database", readable: true, digest: expect.any(String) }], "matched"],
+      ["invalid", [{ source: "database", readable: false, reason: "Saved configuration is not valid JSON." }], "unreadable"],
+      [undefined, [], "unreadable"],
+    ] as const) {
+      const { result } = await invoke("cursor_get_environment_configuration", { environmentPublicId: "env-alpha" },
+        { "/v1/environments/env-alpha": { ...environment, buildSettings, repoFile, environmentJson } });
+      const { configuration } = result.structuredContent as { configuration: { candidates: object[] } };
+      expect(result.structuredContent).toMatchObject({ buildSettings, repoFile, configuration: { classification, candidates: [file, ...saved] } });
+      expect(configuration.candidates[0]).not.toHaveProperty("digest");
+      expect(JSON.stringify(result.content)).toContain("file not read");
+    }
   });
   it.each([
     { ...environment, id: "different" },

@@ -64,7 +64,7 @@ export function registerEnvironmentCatalogTools(server: McpServer, client: Curso
       const configuration = configurationRead(environment);
       return ok({ source: "GET /v1/environments/{id}", policy,
         text: [`Configuration ${configuration.classification}: ${configuration.digest ?? "unavailable"}`,
-          ...(environment.repoFile ? [`Source: ${environment.repoFile.url} ${environment.repoFile.path}`] : []),
+          ...(environment.repoFile ? [`Source: ${environment.repoFile.url} ${environment.repoFile.path} (file not read; any digest is of Cursor's saved copy)`] : []),
           ...(environment.buildSettings ? [`Build settings: ${JSON.stringify(environment.buildSettings)}`] : []),
         ].join("\n"),
         structured: { status: "READ", authority: "api-key", configuration,

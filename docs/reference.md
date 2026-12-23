@@ -542,7 +542,9 @@ incomplete. Discovery is not an access grant; `inProfile` reports configuration-
 
 `cursor_get_environment_configuration` checks the returned identity, ownership, and
 repository scope, then returns classified configuration digests and an optional version ID.
-Missing or invalid configuration remains unreadable. `cursor_list_environment_history`
+Missing or invalid configuration remains unreadable. When the environment reads a repository
+file, that file is listed as a candidate but not opened. The digest, platform and Xcode then
+describe Cursor's saved copy, which can differ from the file. `cursor_list_environment_history`
 uses the same grants and paginates history; embedded configurations become digests.
 These reads use the API key and never launch an agent. Account/API failures are
 reported without substituting another authority.
