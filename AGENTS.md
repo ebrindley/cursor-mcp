@@ -4,8 +4,21 @@
 
 ## Landing
 
-PRs are currently disabled here. Follow the [landing workflow](docs/reference.md#landing).
-If PR creation fails, check GitHub's `has_pull_requests` setting before diagnosing authentication.
+PRs are disabled here. When the user authorizes landing, use the Git workflow:
+
+1. Verify the repository, current branch rules, and exact reviewed commit. Start
+   from a clean checkout synchronized with `origin/main`.
+2. Fast-forward `main` to one independently shippable reviewed commit with
+   `git merge --ff-only <reviewed-sha>`, then use an ordinary `git push origin main`.
+   Existing branch rules and required checks remain authoritative.
+3. Wait for the push-triggered `ci` workflow to pass for that exact SHA before
+   landing the next unit. Investigate a failed run before continuing.
+
+A permission error, HTTP 403, or HTTP 404 from PR creation does not establish an
+authentication failure. Check `gh api repos/ebrindley/cursor-mcp --jq .has_pull_requests`:
+`false` confirms that PRs are disabled. If it returns anything else, follow the current
+repository rules. A failed lookup leaves the setting unknown; confirm the cause
+before proposing login or repository-setting changes.
 
 ## Credentials
 

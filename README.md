@@ -149,6 +149,7 @@ See the [first-task guide][first-task] for examples and resuming after a restart
   [configuration][configuration], and [tool catalog][tools]
 - [Development and runtime compatibility][development], [version identity][version],
   and [package preparation][packaging]
+- [Changelog](CHANGELOG.md)
 
 ## Support and security
 
