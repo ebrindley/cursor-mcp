@@ -110,7 +110,7 @@ NODE="$(command -v node)"
 mkdir -p "$STATE"
 LOCK="$STATE/update.lock" LOCK_HELD=0
 release_lock() { if [ "$LOCK_HELD" = 1 ]; then rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; fi; }
-# Preserve the old updater's PID ownership: never evict a live builder. An owner
+# Never evict a live builder: the lock belongs to the PID it records. An owner
 # records its PID right after creating the lock, so a lock still without one
 # minutes later belongs to an updater that was killed.
 if [ -d "$LOCK" ]; then
@@ -146,8 +146,8 @@ activate() {
   [ -z "$before" ] || [ "$before" = "$target" ] || write_state previous "$before"
 }
 # Archive a clean commit; build only in a fresh staging directory. Never modify
-# a source checkout or the active release. This is the original updater's unit
-# of activation, with check:bin added before the rename.
+# a source checkout or the active release. check:bin must pass before the release
+# is renamed into place.
 publish_release() {
   local co="$1" sha="$2" staging final
   staging="$ROOT/staging/$sha.$$"

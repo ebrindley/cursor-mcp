@@ -16,7 +16,7 @@ import type { FileSettings } from '../src/file-settings.js';
 import { registerTerminalTools } from '../src/tools/terminal.js';
 import { createWaitScope } from '../src/wait.js';
 
-// The settings lane owns the real quarantine and secret-path logic; these tests steer the outcomes they need.
+// These mocks replace the real quarantine and secret-path checks, so each test can choose the outcome.
 const local = vi.hoisted(() => ({ mark: undefined as undefined | ((path: string) => Promise<'set' | 'unsupported' | 'failed'>),
   secret: undefined as undefined | ((realPath: string) => string | undefined) }));
 vi.mock('../src/local-dirs.js', async importOriginal => {
@@ -798,7 +798,7 @@ test('a pinned step waits for the machine verdict only as long as the transfer h
   const f = vm();
   f.hooks.hangConnect = true;
   const scope = createWaitScope({ timeoutMs: 300 }), started = performance.now();
-  // The verdict wait used to take its own 30 s allowance, so a spent transfer could sit here for half a minute.
+  // The verdict wait must end with the transfer's scope, not run for its own 30 s allowance.
   const run = await f.service.runPinned('true', 5000, machineFingerprint('machine-1'), scope);
   scope.dispose();
   expect(run).toMatchObject({ admitted: true, finished: false });

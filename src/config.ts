@@ -124,10 +124,7 @@ export type EnvironmentEntry = z.infer<typeof EnvironmentEntrySchema>;
  * ambient authority once a policy file exists.
  *
  * One rule governs the lists below, without exception: **an empty list
- * permits nothing.** Widening is always explicit. An earlier version had
- * `tools: []` mean "every read tool", which read as "no tools" to an operator
- * and would have silently granted each new read tool -- run output, artifact
- * downloads -- as later milestones added them.
+ * permits nothing.** Widening is always explicit.
  */
 export const ProfileSchema = z
   .strictObject({

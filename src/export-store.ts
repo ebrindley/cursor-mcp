@@ -277,10 +277,9 @@ export async function publishRaw(paths: ExportPaths, stop?: () => string | undef
  * Write one derived sidecar, never over an existing file and never half-written
  * under its final name.
  *
- * The content used to go straight to the final name with `wx`. Exclusive
- * creation stops a second export from overwriting a sidecar; it does nothing
- * about a full disk or a killed process midway through the write, which leaves a
- * truncated file under the name that promises a whole one. So a sidecar is built
+ * Exclusive creation (`wx`) stops a second export from overwriting a sidecar. It
+ * does nothing about a full disk or a killed process midway through the write,
+ * which would leave a truncated file under the final name. So a sidecar is built
  * in its own partial, closed, and then published by the same non-replacing
  * `link`: a failure leaves the final name absent, which is a state a reader
  * cannot misread.

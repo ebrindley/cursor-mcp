@@ -1,8 +1,6 @@
 /**
  * Local folder conventions for VM file transfer: the OS Downloads folder, marking downloads as coming from
  * elsewhere, and local files an upload must never read.
- *
- * CONTRACT: the exported signatures are fixed. `OsDeps` may gain optional test seams.
  */
 import { execFile as nodeExecFile } from 'node:child_process';
 import { readFile as fsReadFile, stat, writeFile as fsWriteFile } from 'node:fs/promises';

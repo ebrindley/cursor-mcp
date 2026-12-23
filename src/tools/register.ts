@@ -2,10 +2,7 @@
  * The one place a tool is registered.
  *
  * A tool the active profile does not permit is never registered, so it does not
- * appear in `tools/list` and cannot be called. Defining the permission rules
- * without applying them was the first version of this: `isToolAllowed` existed,
- * every tool was registered unconditionally, and a profile with `tools: []` still
- * served every read.
+ * appear in `tools/list` and cannot be called.
  *
  * Gating at registration rather than at call time also costs the client nothing
  * in context for tools it may not use.

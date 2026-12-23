@@ -1,13 +1,10 @@
 /**
  * The one place a tool result is built.
  *
- * Every tool returns through `ok` or `fail`. That is the whole point of this
- * module: an earlier version let two paths bypass the untrusted-data envelope --
- * thrown errors, whose messages the MCP SDK surfaces verbatim, and
- * `structuredContent`, which was assembled by hand from raw API strings. Both
- * carried Cursor-originated text to the model unfenced and uncapped.
- *
- * Tools must not construct a result literal directly.
+ * Every tool returns through `ok` or `fail`, and must not construct a result
+ * literal directly. Two paths would otherwise carry Cursor-originated text to the
+ * model unfenced and uncapped: thrown errors, whose messages the MCP SDK surfaces
+ * verbatim, and `structuredContent` built from raw API strings.
  */
 
 import { CursorApiError, CursorUsageExhaustedError, PolicyError } from "../errors.js";

@@ -6,7 +6,7 @@
  * The three endpoints share one code path, so the happy path is covered once.
  *
  * Environment activate/rollback are not executable tools. `activationEnabled`
- * is reserved; see `docs/lifecycle-architecture.md`.
+ * gates only the non-draft rebuild; see `docs/lifecycle-architecture.md`.
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";

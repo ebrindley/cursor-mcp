@@ -502,9 +502,8 @@ describe("Retry-After parsing (RFC 9110 delay-seconds / HTTP-date)", () => {
     ["scientific notation", "1e3"],
     ["a bare word", "soon"],
   ])("ignores %s rather than turning it into an instant retry", async (_l, header) => {
-    // Number() accepts most of these, and anything it rejected used to fall
-    // through to Date.parse, which read "-5" as a past date and yielded 0 ms --
-    // an immediate retry against a server that just said it was overloaded.
+    // Number() accepts most of these, and Date.parse reads "-5" as a past date.
+    // That would yield 0 ms: an immediate retry against an overloaded server.
     const waited = await waitFor(header);
     expect(waited).not.toBe(0);
     // Falls back to our own jittered backoff instead.
@@ -618,9 +617,8 @@ describe("response contract", () => {
   it("times out a response whose body never arrives", async () => {
     // Headers, then a stream that neither delivers nor closes. The stream errors
     // on abort, mirroring how undici tears a real body down, so this asserts the
-    // abort timer is still live during the body read. Before that fix the timer
-    // was cleared once headers arrived and the call hung forever, taking the
-    // caller's whole turn with it.
+    // abort timer is still live during the body read. Without it the call would
+    // hang forever.
     const stall: typeof fetch = async (_url, init) =>
       new Response(
         new ReadableStream({
@@ -640,8 +638,8 @@ describe("response contract", () => {
   });
 
   it("does not report a failed body read as an empty success", async () => {
-    // A reset mid-body used to become `{}`, which a permissive schema accepts --
-    // so a failed read looked like a successful empty response.
+    // A permissive schema accepts `{}`, so a reset mid-body must not become one:
+    // a failed read would look like a successful empty response.
     const reset: typeof fetch = async () =>
       new Response(
         new ReadableStream({

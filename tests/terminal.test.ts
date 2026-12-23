@@ -1494,7 +1494,7 @@ test('profile admission has its own budget, so a slow lookup plus discovery stil
     const started = await h.execute(machineFingerprint('machine-1'));
     await vi.advanceTimersByTimeAsync(50000);
     const result = (await started.run).structuredContent!;
-    // 25 s + 25 s exceeds the old shared 45 s budget; the caller must not see a deadline for a command that then submits.
+    // 25 s + 25 s exceeds one 45 s budget; the caller must not see a deadline for a command that then submits.
     expect(result).toMatchObject({ status: 'command', state: 'running' });
     expect(h.calls).toContain('SpawnPty');
   } finally { h.service.close(); vi.useRealTimers(); }

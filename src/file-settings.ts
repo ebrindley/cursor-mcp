@@ -1,8 +1,8 @@
 /**
  * The effective `vm.files` settings for one transfer call: policy values with their defaults filled in.
  *
- * CONTRACT: the transfer engine consumes `FileSettings` only and never reads the policy for
- * these values. `resolveFileSettings` is the one place defaults are decided.
+ * The transfer engine takes these values only from `FileSettings`, never from the policy.
+ * `resolveFileSettings` is the one place defaults are decided.
  */
 import { homedir } from 'node:os';
 import { FILE_DEFAULTS, resolveExportRoot, resolveUploadRoot, type Policy } from './config.js';

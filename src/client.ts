@@ -343,8 +343,7 @@ export class CursorClient {
    *
    * `new URL()` alone is not a boundary: a protocol-relative path such as
    * `//attacker.example/x`, or a fully qualified URL, resolves to that host and
-   * would carry the Authorization header there. This matters because milestone 3
-   * consumes artifact URLs that come *from* API responses.
+   * would carry the Authorization header there. API responses can contain URLs.
    */
   #buildUrl(path: string, query: RequestOptions["query"]): URL {
     if (!path.startsWith("/") || path.startsWith("//")) {
@@ -549,8 +548,7 @@ export class CursorClient {
         // do something about, and they share their status with codes that are not.
         // No request id is captured: api.cursor.com returns no `x-request-id`
         // (nor any other correlation header) on success or on error -- verified
-        // live against 200, 400, and 404. Promising one meant printing a handle
-        // that never existed.
+        // live against 200, 400, and 404.
         const parsedError = parseApiError(text);
         // Both fields are untrusted body content. The message is flattened and
         // capped like any other body; the code is kept only when it looks like a
@@ -694,10 +692,9 @@ function summarize(text: string): string {
  * where delay-seconds is `1*DIGIT` -- no sign, no decimal point, no exponent,
  * no hex.
  *
- * Strictness is the whole point. `Number()` accepts "-5", "1.5", "0x10", and
- * "1e3", and anything it rejects used to fall through to `Date.parse`, which
- * reads "-5" as a date in the past and yields a 0 ms delay: an immediate retry
- * against a server that has just said it is overloaded. An unparseable value
+ * Parsing is strict because `Number()` accepts "-5", "1.5", "0x10", and "1e3",
+ * and `Date.parse` reads "-5" as a date in the past. That would yield a 0 ms
+ * delay: an immediate retry against a server that has just said it is overloaded. An unparseable value
  * must be treated as absent so our own backoff applies, never as zero.
  */
 function retryAfterMs(header: string | null): number | undefined {

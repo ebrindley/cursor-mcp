@@ -2851,12 +2851,9 @@ describe("no-repository launches and lifecycle", () => {
 
 describe("a policy refusal is our sentence with Cursor's words in it", () => {
   // A refusal quotes the environment Cursor reported, so the refusal path carries
-  // upstream text -- and it used to carry it as prose of ours: no envelope, no
-  // sanitizing, no budget. An environment named with 40,000 characters produced a
-  // 40,175-byte refusal under a 32,768-byte policy, with a forged fence marker and
-  // control characters intact. Stripping those still leaves the part that needs no
-  // trickery at all: an ordinary English instruction, delivered inside a sentence
-  // the reader has every reason to trust.
+  // upstream text and needs the envelope, sanitizing and the response budget.
+  // Stripping a forged fence marker and control characters is not enough: an
+  // ordinary English instruction can sit inside a sentence the reader trusts.
   // The hostile characters are escapes, so this file stays pure ASCII.
   const RLO = "\u202E";
   const BELL = "\u0007";
@@ -3678,7 +3675,7 @@ describe("cursor_inspect_runs", () => {
     await client.close();
   });
 
-  it("spans calls for a 64-pair campaign and never claims complete while items remain", async () => {
+  it("spans calls for a 64-pair batch and never claims complete while items remain", async () => {
     fetchImpl.mockImplementation(async (input) => {
       const parts = String(input).split("/");
       return json(runBody(parts.at(-3)!, parts.at(-1)!));
@@ -3775,8 +3772,8 @@ describe("cursor_inspect_runs", () => {
     const refused = await tight.callTool({name: "cursor_inspect_runs", arguments: {runs}});
     expect(refused.isError).toBe(true);
     expect(text(refused)).toContain("maxResponseBytes");
-    // The old preflight measured a declined item, admitted this batch, spent the
-    // GET, then reported nothing and asked for index 0 again.
+    // Admitting this batch would spend the GET, report nothing and ask for index 0
+    // again, so it is refused before any request.
     expect(fetchImpl).not.toHaveBeenCalled();
     await tight.close();
 

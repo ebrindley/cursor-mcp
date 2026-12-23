@@ -1,7 +1,6 @@
 /**
  * stdout is the JSON-RPC channel under the stdio transport. A single stray byte
- * there corrupts the protocol stream for every client. This was previously
- * verified only by hand.
+ * there corrupts the protocol stream for every client.
  */
 
 import { spawn } from "node:child_process";

@@ -1865,7 +1865,7 @@ function fitBranches<T extends { branches: unknown[] }>(
  * Five outcomes, because four of them are not the fifth: a denial is a policy
  * answer, an unresolved item is the absence of one, a request error is upstream,
  * and notAttempted work was never asked about at all. Collapsing any pair of them
- * would let a caller monitoring a campaign read "no PR" off an item nobody read.
+ * would let a caller monitoring many agents read "no PR" off an item nobody read.
  *
  * The code is a stable machine token this server chooses. Cursor's own words for
  * a failure travel in the fenced text instead, never in a structured field.
@@ -2047,11 +2047,9 @@ const WIDEST_NUMBER = -Number.MAX_VALUE;
 /**
  * What one item is guaranteed to cost at its most compact, before it is read.
  *
- * Admission used to be tested only after the upstream GET, against the size of
- * the answer that came back. A boundary item then paid for a successful read
- * that no longer fit, was dropped, and the continuation read it again at the
- * same index. So the budget is reserved first, against an upper bound over
- * *every* compact shape: the longest outcome and code, a capped status, and the
+ * Testing only after the upstream GET would let a boundary item pay for a read
+ * that does not fit, then read it again on continuation. So the budget is
+ * reserved first, against an upper bound over *every* compact shape: the longest outcome and code, a capped status, and the
  * widest number in each numeric field. No real compact entry can exceed it, so
  * a read that happens is a read that can be reported.
  */

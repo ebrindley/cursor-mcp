@@ -947,7 +947,7 @@ describe("cursor_plan_agent_cleanup", () => {
     const fake = fakeCursor({ list: listOf(pages) });
     const client = await connect(policy(["*"]), fake);
     const started = planned(await plan(client, { waitSeconds: 0, limit: 0 }));
-    // Past the old five-minute deadline, still building.
+    // More than five minutes in, still building.
     await vi.advanceTimersByTimeAsync(5.5 * 60_000);
     const mid = planned(await plan(client, { planId: started.planId, limit: 0 }));
     expect(mid.reason).toBeUndefined();

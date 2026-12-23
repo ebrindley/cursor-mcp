@@ -546,10 +546,9 @@ async function report(args: {
   let terminalPublished = false;
   let sidecarError: string | undefined;
   let partialCleanupError: string | undefined;
-  // A deadline or a cancellation between the capture and the artifacts used to be
-  // invisible here: publication ran to the end and reported a complete export
-  // minutes after the call was abandoned. Publication is not itself
-  // interruptible, so each step is gated on the state before it starts.
+  // A deadline or a cancellation can arrive between the capture and the artifacts.
+  // Publication is not itself interruptible, so each step is gated on the state
+  // before it starts.
   let stopped = args.stop();
   if (capture.complete && stopped === undefined) {
     delete args.state.rawPublished;

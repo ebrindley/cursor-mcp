@@ -1034,12 +1034,10 @@ export function registerEnvironmentOperationTools(
       action?: (typeof OWNER_ACTIONS)[number];
     }) => {
       assertPublicVersionId(call.environmentVersionPublicId, "environmentVersionPublicId");
-      // These are the operations that used to be registered as verbs. Each
-      // verb spent a tool slot, and some required a paid delegated read first,
-      // only to answer that the operation must be done in the dashboard. A
-      // catalog keeps every owner action addressable -- including the
-      // distinction that a run cancel is not a Build cancel -- without
-      // pretending any of them can be performed here.
+      // These operations must be done in the dashboard, so they are catalog rows
+      // rather than tools. The catalog keeps every owner action addressable --
+      // including the distinction that a run cancel is not a Build cancel --
+      // without implying that any of them can be performed here.
       const environmentPublicId = call.environmentPublicId ?? "(environmentPublicId)";
       const buildId = call.buildId ?? "(buildId)";
       const environmentVersionPublicId =
