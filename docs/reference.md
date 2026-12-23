@@ -221,10 +221,10 @@ tools, then rerun.
 
 There is deliberately no cap on concurrent agents. One was specified and removed: the
 server keeps no durable state, Cursor cannot attribute an existing agent to a profile, and
-the field would have looked like a control while enforcing nothing. The only state held at
-all is in-process: the agent allowlist cache and the resume handles for delegated
-environment reads, both of which a restart discards (a stale resume handle is refused, not
-guessed at).
+the field would have looked like a control while enforcing nothing. Working
+state is held only in this process and a restart discards it: the agent allowlist cache,
+bulk jobs, cleanup plans, delegated-read resume handles, and terminal command and session
+handles. A stale resume handle is refused.
 
 **Optional client hooks.** An operator may separately configure a Claude Code
 `PreToolUse` hook to ask before mutating `cursor_*` calls. This repository does not
@@ -310,15 +310,14 @@ did not echo them.
 
 | Variable | Purpose |
 |---|---|
-| `CURSOR_API_KEY` | Required. Create one at <https://cursor.com/dashboard/api>. |
+| `CURSOR_API_KEY` | Required. Create one at <https://grok.com/dashboard/api-keys>. |
 | `CURSOR_MCP_POLICY` | Optional path to the policy file. If set, the file must exist. |
 | `CURSOR_MCP_PROFILE` | Optional profile name to run under instead of `defaultProfile`. Unknown names stop startup. See [Guardrails](#guardrails). |
 | `CURSOR_MCP_LOG_LEVEL` | `debug`, `info` (default), `warn`, `error`. Always stderr. |
 | `CURSOR_MCP_EXPORT_ROOT` | Optional absolute directory for `cursor_export_run`. Unset, or relative, and that tool is not registered. `exportRoot` in the policy file wins. |
 | `CURSOR_MCP_UPLOAD_ROOT` | Optional absolute folder that `cursor_vm_put_file` may also read from, added to `vm.files.uploadRoots` (and to a configured list). A launcher uses it to stage files in a private folder. The value is used exactly as given; one that is not absolute (on Windows, with no drive or share) is ignored with a warning. See [File transfer](terminal.md#where-files-go). |
 
-The key is read from the environment only. Keychain retrieval would require a subprocess,
-which this server does not do.
+The key is read from the environment only.
 
 ## Tools
 
@@ -375,6 +374,10 @@ which this server does not do.
 | `cursor_run_environment_lifecycle` | local plan and owner-action judgments | no; the full lifecycle is planning-only, and cancel / rollback return guidance rather than performing the operation |
 | `cursor_assess_environment_health` | readback you already hold | no, it launches nothing |
 | `cursor_refresh_environment_toolchain` | `POST /v1/environments/{id}/builds` | yes, one confirmed draft Build on established toolchain drift |
+
+The [terminal guide](terminal.md) covers the direct terminal and VM tools:
+`cursor_terminal_*`, `cursor_vm_status`, `cursor_vm_wake`, `cursor_vm_get_file` and
+`cursor_vm_put_file`.
 
 **Workspace Controls are one catalog, not a dashboard mirror.** Identity, models,
 connected repositories, and secret *names and metadata* have published API-key reads.
@@ -630,7 +633,7 @@ counts only from a freshly booted run. That delegated readback may withhold the 
 document, so it cannot establish a content match. The separate configuration read
 returns digests when REST supplies content.
 
-The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+The Cursor CLI build 2026.12.04-3564be9 has no `env save` command, so a CLI Save is refused on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the Cursor dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
 
 ### Create a personal environment
 
@@ -1113,11 +1116,8 @@ unread events sharing that ID. Use `cursor_get_run` for the final reply and PR
 metadata. This is not continuous UI streaming or a lossless log. A client that
 supplies a progress token also receives counter notifications from `cursor_tail_run`
 and `cursor_wait_run` while they read — this server's own poll, event, byte, and
-elapsed-time counts, never Cursor's text, with no total and no percentage; see
-[progress notifications](streaming.md#progress-notifications) for the cadence and
-the one client version whose handling was checked — a token arriving and
-notifications being consumed without disturbing the read, which is not a promise
-that any client displays them.
+elapsed-time counts, never Cursor's text, with no total and no percentage. A client
+may not display them; see [progress notifications](streaming.md#progress-notifications).
 See [the activity guide](streaming.md) for timeout, truncation, resumption, and
 expired-stream behavior. Explicit quickstart profiles must add `cursor_tail_run`;
 `read:*` profiles already permit it. Cancelling the tool call stops monitoring;
@@ -1129,7 +1129,7 @@ takes one terminal run and writes every byte of its SSE replay to
 A bounded excerpt cannot preserve a whole replay, and upstream retention is not a
 durability guarantee. Nothing it captures reaches the model; the response contains
 totals and paths only.
-Because it is the one tool that creates files on the host, it takes **two** operator
+Because it creates files on the host, it takes **two** operator
 acts and `read:*` does not include it: the active profile must name
 `cursor_export_run` (or be `"*"`), *and* an absolute export root must be configured
 via `exportRoot` in the policy file or `CURSOR_MCP_EXPORT_ROOT`. Without a root the
@@ -1459,7 +1459,7 @@ longer needs `deleteEnabled`. `cursor_vm_put_file` with `overwrite: true` is ref
 unless `deleteEnabled` is true, and `cursor_vm_get_file` is a local write that `read:*`
 does not grant.
 
-Migration: a 0.20 policy still loads through 0.24.x. `terminal.agentId`, `targets`,
+Migration: a 0.20 policy still loads. `terminal.agentId`, `targets`,
 `maxTargets` and `inputRoot` are read as the `vm` equivalents, and the old tool names in
 profile `tools` lists are mapped to the new ones, each with a logged warning; the file
 is never rewritten. A legacy-form policy keeps the 0.20 tool surface, with file

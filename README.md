@@ -68,9 +68,9 @@ it. See [installation and updates][setup] for client selection and local pinning
 
 Create a [Cursor API key](https://grok.com/dashboard/api-keys) and export it as
 `CURSOR_API_KEY` in the terminal where you will run doctor and start your CLI
-client. Keep the key out of this checkout and shared configuration. The server
-does not load `.env` files itself. Desktop clients may need their own
-[environment configuration][cursor-setup].
+client. Cursor's documentation now links to grok.com for keys. Keep the key out of
+this checkout and shared configuration. The server does not load `.env` files
+itself. Desktop clients may need their own [environment configuration][cursor-setup].
 
 ### 3. Check setup
 

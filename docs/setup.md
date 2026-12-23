@@ -108,9 +108,10 @@ add `"CURSOR_MCP_POLICY"` to the `env_vars` list above.
 When `CURSOR_MCP_POLICY` is set for the source installer, it records the resolved
 path in new Codex and Cursor registrations.
 
-The [quickstart policy](../policy.quickstart.json) grants 14 everyday tools:
+The [quickstart policy](../policy.quickstart.json) grants the everyday tools:
 account and repository discovery, agent/run reads, usage, artifacts, launch,
-follow-up, and cancellation. It excludes environment diagnostics, archive,
+follow-up, keep-awake, and cancellation. Launch, follow-up and keep-awake start
+runs that may incur Cursor charges. The policy excludes environment diagnostics, archive,
 deletion, and no-repository launches. It requests automatic PR creation, but a
 run can finish without a PR. See the [configuration reference](reference.md#configuration)
 and [permission details](reference.md#guardrails) for custom profiles.

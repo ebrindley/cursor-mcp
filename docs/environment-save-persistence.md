@@ -110,12 +110,13 @@ discarding it is an owner action.
 
 ## Durable identifier
 
-No reachable programmatic write returns a durable configuration identifier. There
-is no proposal id, no config-version id, and no Save receipt. The only durable id
-a delegated write returns is `buildId`, which identifies a Build, not a
-configuration.
+REST Save returns the new `versionId` after the server reads the saved version back.
 
-The durable identity is **discovered by readback, not returned by a receipt**:
+No delegated write returns a durable configuration identifier. That path has no
+proposal id, no config-version id, and no Save receipt. The only durable id a
+delegated write returns is `buildId`, which identifies a Build, not a
+configuration. Its durable identity is **discovered by readback, not returned by a
+receipt**:
 
 | After | Durable identity | Not a receipt |
 |---|---|---|
@@ -296,7 +297,7 @@ Do not add speculative receipt or version fields.
 | Writing when the target id is not pre-declared out of band | **NO-GO** |
 | Missing or unknown delegated `environmentJsonPath` on owner path | **STOP**, do not write |
 
-An example of dashboard fallback from 2026-12-15 follows. The Cursor CLI build 2026.12.04-3564be9 exposes no `env` command, so the configured-adapter row cannot apply on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
+An example of dashboard fallback from 2026-12-15 follows. The Cursor CLI build 2026.12.04-3564be9 has no `env save` command, so the configured-adapter row cannot apply on that build. The working route is to record the current `environmentVersionPublicId` from `environment-info` in a run that booted just before the Save, Save in the dashboard, then call `cursor_save_environment` with `environmentPublicId`, that baseline as `environmentVersionPublicId`, and `verify { freshlyBooted: true, exclusiveChangeWindow: true, observedVersionPublicId }`, where the observed version is the one a run that booted after the Save reports.
 
 Implementations must not create `.cursor/environment.json` in a caller's
 workspace. Because repository configuration takes precedence, introducing that

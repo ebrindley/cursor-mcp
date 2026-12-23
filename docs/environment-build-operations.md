@@ -11,6 +11,7 @@ below record August 2026 observations and describe existing run handles.
 | Monitor an exact Build | API-key `cursor_get_build` | Exact-id public read with bounded polling |
 | Build logs | API-key `cursor_get_build_logs` | Cursor-paged public read; no agent is launched |
 | Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft using saved configuration and default branches unless authorized branch overrides are supplied |
+| Trigger a non-draft rebuild | API-key `cursor_trigger_build` with `kind: "rebuild"` | One Build of the saved configuration that new agents boot from once it succeeds; needs `activationEnabled` and `confirmNonDraft: true` |
 | Cancel an in-progress Build | none | `OWNER_ACTION_REQUIRED` / `CANCEL_BUILD` |
 | Activate / deactivate a Build | none | Owner action; not supported by this adapter |
 | Read the active Build | API-key `cursor_get_active_build` | Build id or default image; delegated inspection still lacks this read |
@@ -328,13 +329,14 @@ the repository list, the full environment JSON, a dashboard link,
 | Operation | Verdict |
 |---|---|
 | Trigger a draft Build from saved configuration | **GO**, API-key draft request, once |
+| Trigger a non-draft rebuild | **GO**, once, with `activationEnabled` and `confirmNonDraft: true` |
 | Monitor an exact `buildId` to terminal | **GO**, public exact-id read with bounded polling |
 | Fetch sanitized logs | **GO**, `cursor_get_build_logs` over REST, running or terminal, through the untrusted and byte-cap path |
 | Cancel an in-progress Build | **NO-GO**, emit `CANCEL_BUILD` |
 | Activate, deactivate, restore, roll back | **NO-GO**, not supported by this adapter |
 | Read the active Build | **GO**, `cursor_get_active_build`; unavailable in delegated inspection |
 | API-key Build list and exact get | **GO**, public read tools |
-| Build mutation routes | Do not invent routes; use the existing draft trigger or owner guidance |
+| Build mutation routes | Do not invent routes; use the existing draft and rebuild triggers or owner guidance |
 
 Implementations must not claim active-Build invariance, must not wrap run
 cancellation as Build cancellation, must not treat `SUCCEEDED` as activated,
