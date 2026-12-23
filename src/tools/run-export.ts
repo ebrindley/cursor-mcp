@@ -1,9 +1,8 @@
 /**
  * `cursor_export_run`: one terminal run's whole replay, on disk.
  *
- * The tool that reads Cursor and writes local files, so it is the one tool whose
- * authorization is two operator acts rather than one -- an explicit tool grant, and
- * a configured storage root. `read:*` does not reach it. docs/run-export.md is the
+ * It reads Cursor and writes local files, so it needs two operator acts: an
+ * explicit tool grant and a configured storage root. `read:*` does not reach it. docs/run-export.md is the
  * contract; the comments here only say why the code looks like it does.
  */
 
@@ -578,9 +577,9 @@ async function report(args: {
       stopped = args.stop();
       if (stopped !== undefined) break;
       try {
-        // The probe goes into the helper too: checking only here left the whole
-        // write-and-close of a large sidecar unguarded, and a cancellation
-        // during it was followed by a `link` that called the export finished.
+        // The probe goes into the helper too: a cancellation during the write and
+        // close of a large sidecar must not be followed by a `link` that calls the
+        // export finished.
         const written = await writeSidecar(sidecar.path, sidecar.content(), args.stop, fact => {
           if (index === 0) args.state.toolsPublished = fact.linked;
           else args.state.terminalPublished = fact.linked;

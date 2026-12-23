@@ -226,7 +226,7 @@ predecessor, never an implicit inverse and never environment-version Restore.
 |---|---|---|
 | inspect | Environment identity, managed type, current version, Build history, current-run Build. Active Build only if readable. | `environmentPublicId`, version identity, Build rows. `cursor_get_active_build` separately reads active boot selection. |
 | validate | Local definition is schema-legal and safe enough to propose. | Schema result; safety warnings distinct from errors. |
-| synchronize | Persist the definition. Database-managed: Save. Repository-file: default-branch commit. | New `environmentVersionPublicId` after Save; commit SHA is not present on delegated Build objects. Proposal echo is not persistence. |
+| synchronize | Persist the definition. Database-managed: Save. Repository-file: default-branch commit. | REST Save: new `versionId`. CLI Save: matching digests. Dashboard Save: new `environmentVersionPublicId` from a fresh run. A commit SHA is not present on delegated Build objects. Proposal echo is not persistence. |
 | build | Prepare a disk from the saved configuration with a confirmed REST draft trigger. | Exact `buildId` row to a terminal `status`. `SKIPPED` is terminal and consumes the trigger budget. |
 | qualify | Three layers, independently. A pass on disk is not a pass on Start or the task shell. | Structured layer results. `get-events` empty is indeterminate, not failed. |
 | activate | Make a qualified successful promotable Build the Build new agents boot from. | Readable through `cursor_get_active_build`; use the dashboard to activate a Build. |
@@ -254,7 +254,9 @@ stays independently usable; unsupported steps are never reported as completed.
    by submitting `environmentJson` to a trigger.
 6. **Empty allowlists permit nothing.** The repository list accepts an explicit
    `"*"` meaning Cursor's own installation boundary. The environment list has no
-   wildcard, and names match exactly after trimming, without case folding. These lists govern their named target classes; no-repository VMs
+   wildcard; `environmentAccess: "account"` permits undeclared environments instead.
+   Names match exactly after trimming, without case folding. These lists govern
+   their named target classes; no-repository VMs
    independently default to create-tool permission. A missing policy file is read-only.
 7. **Named-environment selection is a secrets-and-egress grant**, not merely VM
    routing. Both the environment allowlist and the attached-repository allowlist

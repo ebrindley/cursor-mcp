@@ -11,7 +11,7 @@ below record August 2026 observations and describe existing run handles.
 | Monitor an exact Build | API-key `cursor_get_build` | Exact-id public read with bounded polling |
 | Build logs | API-key `cursor_get_build_logs` | Cursor-paged public read; no agent is launched |
 | Trigger a draft Build | API-key `cursor_trigger_build` | One confirmed draft using saved configuration and default branches unless authorized branch overrides are supplied |
-| Trigger a non-draft rebuild | API-key `cursor_trigger_build` with `kind: "rebuild"` | One Build of the saved configuration that new agents boot from once it succeeds; needs `activationEnabled` and `confirmNonDraft: true` |
+| Trigger a non-draft rebuild | API-key `cursor_trigger_build` with `kind: "rebuild"` | One Build of the saved configuration. If it succeeds it can become what new agents boot from; confirm the exact id with `cursor_get_active_build`. Needs `activationEnabled` and `confirmNonDraft: true` |
 | Cancel an in-progress Build | none | `OWNER_ACTION_REQUIRED` / `CANCEL_BUILD` |
 | Activate / deactivate a Build | none | Owner action; not supported by this adapter |
 | Read the active Build | API-key `cursor_get_active_build` | Build id or default image; delegated inspection still lacks this read |
@@ -318,9 +318,8 @@ Build-row fields observed: `buildId`, `environmentPublicId`, `owningTeam`,
 List envelope: `environmentPublicId`, `environmentDeleted`, `builds`,
 `returned`, `limit`, `hasMore`, `nextCursor`.
 
-`environment-info` is broader than previously recorded. Beyond the identifiers
-it also reports the environment name, `source`, how and when it was recorded,
-the repository list, the full environment JSON, a dashboard link,
+Beyond the identifiers, `environment-info` reports the environment name, `source`,
+how and when it was recorded, the repository list, the full environment JSON, a dashboard link,
 `environmentDeleted`, `environmentJsonPath`, and the effective egress policy.
 
 ## Go / no-go for Build operations

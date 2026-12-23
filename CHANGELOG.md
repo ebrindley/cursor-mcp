@@ -223,7 +223,7 @@ repository-limited profile, log text is withheld unless every repository is in
 scope and the environment has not changed since the Build started.
 
 `cursor_trigger_build` accepts `kind: "rebuild"`, one non-draft Build of the saved
-configuration that new agents boot from once it succeeds. It needs the
+configuration that can become what new agents boot from once it succeeds. It needs the
 `activationEnabled` policy gate and `confirmNonDraft: true`. The Cursor CLI write
 path detects the 2026.11 command shapes and reports `CLI_FEATURE_GATED` when the
 installed CLI lacks them.
@@ -253,6 +253,11 @@ Historical repository permissions are resolved once per request.
 Delegated reports accept a null completion timestamp for a pending Build.
 `cursor_tail_run` reports `pagingBlocked` and a recovery action when a complete
 event group cannot fit. Reconnect existing MCP clients to load the new tool schemas.
+
+## 0.7.0
+
+`cursor_create_run` accepts `model`, and an existing model pin applies to follow-ups as
+well as launches. A follow-up that conflicts with the pin is refused.
 
 ## 0.3.0
 

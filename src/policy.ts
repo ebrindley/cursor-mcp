@@ -291,8 +291,8 @@ export function environmentBindingProblems(profile: Profile): string[] {
  * Resolve a named-environment target, refusing one the profile does not name.
  *
  * Match is exact after trim: environment names are Cursor identifiers, not
- * GitHub paths, so they are not case-folded. An empty or omitted list permits
- * nothing — the same fail-closed rule as `repos`.
+ * GitHub paths, so they are not case-folded. Without account access, an empty
+ * or omitted list permits nothing — the same fail-closed rule as `repos`.
  */
 export function resolveEnvironmentBinding(
   profile: Profile | undefined,

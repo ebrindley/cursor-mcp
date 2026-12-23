@@ -181,9 +181,14 @@ the wrong problem.
 
 ## Resumption
 
-Pass the last event ID to resume. Cursor returns only later events. A malformed or
-unknown ID returns `400 invalid_last_event_id`; drop the ID and replay. Without an
-ID, every connection replays the whole run.
+Pass the `lastEventId` that `cursor_tail_run` returned, not the last ID seen in the
+text. Cursor returns only events after the ID it receives. When a read was cut short,
+the tool may return an earlier ID so that no event is skipped, and some events can
+repeat. If `replayRequired` is true, there is no ID to resume from. If `pagingBlocked`
+is true, repeating the same call cannot advance; follow `nextStep`.
+
+A malformed or unknown ID returns `400 invalid_last_event_id`; drop the ID and replay.
+Without an ID, every connection replays the whole run.
 
 IDs are not unique, so they order events but cannot deduplicate them. The `status`
 event carries no ID and repeats on every connection, so a consumer must accept it

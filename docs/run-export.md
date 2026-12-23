@@ -15,9 +15,11 @@ The tool only reads from Cursor, but it creates persistent local files, and
 `read:*` never grants local writes. It carries `LOCAL_WRITE`:
 
 - `readOnlyHint: false` keeps `read:*` and no-policy read-only mode from granting it.
-- `destructiveHint: false`, because an export never removes or replaces a file. It
-  does not need `deleteEnabled`, which gates permanent deletion of cloud state.
-- `idempotentHint: false`, because a second identical call is refused. See section 3.
+- `destructiveHint: false`, because an export never overwrites an earlier export or
+  discards captured raw data. It does not need `deleteEnabled`, which gates permanent
+  deletion of cloud state.
+- `idempotentHint: false`, because a repeated call is refused while an earlier export or
+  retained partial exists. See section 3.
 - `openWorldHint: true`, because it calls Cursor.
 
 Registration requires **both** of:

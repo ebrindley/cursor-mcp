@@ -98,8 +98,8 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   is permanent and is the normal end for a finished VM. Delete runs under a separate
   [cleanup profile](#the-cleanup-profile) rather than the everyday one.
 - `activationEnabled` — a second gate, off by default, for one operation: the non-draft
-  rebuild (`cursor_trigger_build` with `kind: "rebuild"`), whose successful Build is what new
-  agents boot from. It also needs `confirmNonDraft: true` on the call, and the handler
+  rebuild (`cursor_trigger_build` with `kind: "rebuild"`), whose successful Build can become
+  what new agents boot from. It also needs `confirmNonDraft: true` on the call, and the handler
   refuses without either before it reads anything. It does not enable Build activation,
   deactivation, or rollback, which stay owner actions.
 - `exportRoot` — an absolute directory where `cursor_export_run` may write. Absent is the
@@ -221,9 +221,9 @@ tools, then rerun.
 
 There is no cap on concurrent agents. The server keeps no durable state and Cursor
 cannot attribute an existing agent to a profile, so a cap could not be enforced. Working
-state is held only in this process and a restart discards it: the agent allowlist cache,
-bulk jobs, cleanup plans, delegated-read resume handles, and terminal command and session
-handles. A stale resume handle is refused.
+state is held only in this process and a restart discards it. It includes the agent
+allowlist cache, bulk jobs, cleanup plans, delegated-read resume handles, and terminal
+command and session handles. A stale resume handle is refused.
 
 **Optional client hooks.** An operator may separately configure a Claude Code
 `PreToolUse` hook to ask before mutating `cursor_*` calls. This repository does not
@@ -281,8 +281,9 @@ runs and environment-lifecycle launches do not take images.
 
 Launches accept one `repo`, up to 20 `repos`, or one named `environment`; those target
 forms are mutually exclusive. With all target/source options absent, a launch-enabled
-profile permits a no-repository VM unless `allowNoRepository: false` denies it. Named environments must
-be listed under `profiles.*.environments`, and every repository Cursor reports attaching
+profile permits a no-repository VM unless `allowNoRepository: false` denies it. Unless the profile
+sets `environmentAccess: "account"`, named environments must be listed under
+`profiles.*.environments`. Every repository Cursor reports attaching
 must also be listed under `profiles.*.repos`. Create results report the exact environment,
 repository set, and starting refs Cursor returned. `targetVerified`, `sourcePinned`, and
 `metadataVerified` distinguish readback proof from a requested option.
@@ -426,7 +427,8 @@ Verify detached tmux support before relying on it. After launch, if
 8 seconds within your deadline. Stop on cancellation, readiness or any other
 result. Do not replay the launch or automatically submit a paid follow-up.
 A signaled wake may not restore the terminal within 45 seconds.
-Check readiness separately. A minimal follow-up run restored access.
+Check readiness separately. A minimal follow-up run can restore access and may incur
+Cursor charges.
 Uploads require GNU `gmv` or `mv` for exact destination semantics. Sleep ends
 processes and terminal sessions. Reconnect and start new processes after wake.
 
@@ -768,7 +770,7 @@ reported `requestedRefs` and actual `repoCommits` when available.
 
 **A gated non-draft rebuild.** `kind: "rebuild"` submits `{"draft": false}` with no refs, so
 every repository builds its default branch from the saved configuration, and a successful
-Build is then what new agents boot from. It needs `activationEnabled` in the policy and
+Build can then become what new agents boot from. It needs `activationEnabled` in the policy and
 `confirmNonDraft: true` on the call; `confirm` alone does not authorize it. Before the
 single POST it records the predecessor active Build (`GET .../builds/active`) and the
 recent Build ids, and withholds if an agent run or an in-progress Build is visible. The
@@ -1228,7 +1230,8 @@ It never grants tools that the profile does not permit. When omitted, profiles
 without the create tool retain their previous access. `repos: []` permits no
 repository targets but does not disable repository-free VMs; `repos: ["*"]`
 permits any repository the Cursor account can access without naming each one.
-Named environments still require their own allowlist entries.
+Without `environmentAccess: "account"`, named environments still need their own
+allowlist entries.
 
 Repository launches may select a saved repository environment. Named-environment
 launches select that environment explicitly. No-repository mode requests neither;
@@ -1346,7 +1349,8 @@ renamed, an input or output schema change, or a change to the policy file's sche
 semantics bumps the minor version; a behavior fix with no contract change bumps the patch;
 docs, tests, and refactors bump nothing. The bump lands in the same commit as the change, so
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
-use `v0.x.y`. The [changelog](../CHANGELOG.md) lists changes and migration steps.
+use `v0.x.y`. The [changelog](../CHANGELOG.md) lists changes and migration steps, and
+release notes describe incompatible changes and policy updates.
 
 ## Preparing a package
 

@@ -124,7 +124,8 @@ export type EnvironmentEntry = z.infer<typeof EnvironmentEntrySchema>;
  * ambient authority once a policy file exists.
  *
  * One rule governs the lists below, without exception: **an empty list
- * permits nothing.** Widening is always explicit.
+ * permits nothing.** Widening is always explicit; `environmentAccess: "account"`
+ * is how a profile permits environments it does not list.
  */
 export const ProfileSchema = z
   .strictObject({
@@ -279,7 +280,7 @@ export const PolicySchema = z.strictObject({
   deleteEnabled: z.boolean().default(false),
   /**
    * Gates the non-draft rebuild of `cursor_trigger_build` (`kind: "rebuild"`),
-   * whose successful Build becomes what new agents boot from. It does not
+   * whose successful Build can become what new agents boot from. It does not
    * enable Build activation, deactivation or rollback.
    */
   activationEnabled: z.boolean().default(false),
