@@ -246,7 +246,14 @@ the repository arrays show only the first attachments. Optional echoes may be om
 and the URL may be empty if it does not fit. Use the returned IDs for follow-up reads.
 A repository entry may carry `prUrl` to work on an existing pull request; it must be
 a GitHub PR on that same repository, and it excludes `startingRef`, which Cursor would
-ignore. `cursor_create_agent` intentionally exposes no `envVars`, inline MCP-server
+ignore. By default Cursor pushes to a new `cursor/...` branch based on the PR's base, so
+`prUrl` does not update the PR itself. `workOnCurrentBranch: true` pushes to `startingRef`
+instead and is refused with `prUrl`: the URL does not say whether the PR's head branch is
+in a fork, which neither the allowlist nor the launch readback would catch. To update a PR
+from the same repository, pass its head branch as `startingRef`. Cursor documents
+`workOnCurrentBranch` only for the first entry in `repos`, and the server requires a
+`startingRef` only there. Launch readback compares each `startingRef` you pass with
+the one Cursor reports, if any. `cursor_create_agent` intentionally exposes no `envVars`, inline MCP-server
 configuration, or provider credential fields. Credential-bearing VM bootstrap is a privileged host-side
 operation, not a model-facing MCP argument. Use this server for ordinary launches and for
 run lifecycle, usage, and artifact operations after a privileged launcher has created an

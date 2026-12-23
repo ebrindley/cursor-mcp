@@ -683,9 +683,12 @@ function repositoryLaunch(
     }
     seen.add(key);
   }
+  // prUrl does not qualify, although Cursor accepts it: a pull request URL names only the base
+  // repository, so a push to a fork's head branch would escape the allowlist and launch readback.
   if (workOnCurrentBranch === true && repos[0]?.startingRef === undefined) {
     throw new PolicyError(
-      "workOnCurrentBranch requires a startingRef Cursor can push to; without it source pinning cannot be honored",
+      "workOnCurrentBranch requires a startingRef naming the branch to push to; to update a pull request, pass its " +
+        "head branch as startingRef instead of prUrl, but only if that branch is in this repository, not a fork",
     );
   }
   return workOnCurrentBranch === undefined

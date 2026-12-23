@@ -126,7 +126,8 @@ What the readback does and does not settle, for all three:
   overridden — the quickstart pins it to `true`, `policy.example.json` to `false`. Omit
   the field to inherit whatever your profile pins. A pinned `model` behaves the same way.
 - Do not combine `startingRef` with `prUrl` (Cursor ignores the ref; the server refuses
-  the pair), and do not pass `prUrl` alongside an `environment` target.
+  the pair), and do not pass `prUrl` alongside `workOnCurrentBranch: true` or an
+  `environment` target.
 - `metadata` is an optional convenience for your own bookkeeping. Nothing here requires it,
   and no campaign or grouping feature reads it. Keep it non-sensitive: it is caller text
   persisted on the agent, so no keys, tokens, or private task content.
@@ -160,24 +161,34 @@ report is not a run of your CI.
 
 ### Rust: review an existing pull request
 
-Useful for a second pass on a PR that is already open — the agent works on that PR's
-branch instead of starting a new one.
+Useful for a second pass on a PR that is already open. Cursor documents that a `prUrl`
+launch pushes to a new `cursor/...` branch based on the PR's base branch, so the checkout
+may not contain the PR's changes. The prompt has the agent fetch them first.
 
 ```json
 {
   "repo": "OWNER/REPO",
   "prUrl": "https://github.com/OWNER/REPO/pull/123",
-  "prompt": "Review this pull request for correctness and unsound assumptions in the changed modules, then report findings. Build and test using the repository's declared tooling and its committed toolchain and feature configuration; do not assume a default command set or a stable-toolchain default. Comment findings on the pull request; do not push behavior changes and do not merge.",
+  "prompt": "Your checkout may be the pull request's base branch. First run `git fetch origin pull/123/head` and `git checkout FETCH_HEAD`, and stop and report if either fails. Review this pull request for correctness and unsound assumptions in the changed modules, then report findings. Build and test using the repository's declared tooling and its committed toolchain and feature configuration; do not assume a default command set or a stable-toolchain default. Comment findings on the pull request; do not push behavior changes and do not merge.",
   "name": "PR 123 review"
 }
 ```
 
-No `startingRef` here: the PR supplies the source. Expect `repoDetails` carrying that
-`prUrl` — if it does not, the launch result is refused, and the run Cursor already
+No `startingRef` here: Cursor ignores it when `prUrl` is set. Expect `repoDetails`
+carrying that `prUrl` — if it does not, the launch result is refused, and the run Cursor already
 created is still yours to settle: take the two IDs out of the error and follow the
 readback rule above. To
 find this agent later without the IDs, filter by the same `prUrl` through
 [`cursor_list_agents`](#start-from-a-pull-request-link).
+
+This launch does not update the PR. If a Cursor agent opened it,
+[find that agent](#start-from-a-pull-request-link) and send it a follow-up. Otherwise, if
+the PR's head branch is in `OWNER/REPO`, replace `prUrl` with
+`"startingRef": "PR_HEAD_BRANCH"` and `"workOnCurrentBranch": true`, and write a new prompt:
+the one above checks out a detached commit and forbids pushing changes. Cursor documents that
+commits then go straight to that branch, so it must be a branch, not a commit or a tag.
+Never do this for a PR from a fork: `startingRef` names a branch of `OWNER/REPO`, so a
+fork's `main` would mean your own `main`.
 
 ### Investigate a failing repository test or CI run
 

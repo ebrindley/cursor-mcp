@@ -496,6 +496,13 @@ describe("create-agent targeting", () => {
     expect(() =>
       resolveCreateAgentLaunch(profile, {
         repo: "ExampleOrg/ExampleRepo",
+        prUrl: "https://github.com/ExampleOrg/ExampleRepo/pull/88",
+        workOnCurrentBranch: true,
+      }),
+    ).toThrow(/head branch as startingRef instead of prUrl/);
+    expect(() =>
+      resolveCreateAgentLaunch(profile, {
+        repo: "ExampleOrg/ExampleRepo",
         repos: [{ url: "ExampleOrg/Other" }],
       }),
     ).toThrow(/ambiguous/);

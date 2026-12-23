@@ -99,7 +99,7 @@ const PrUrlArg = z
   .min(1)
   .max(512)
   .describe(
-    "Existing pull request on this repository (https://github.com/<owner>/<name>/pull/<n>) for the agent to work on. Cursor ignores startingRef when set.",
+    "Existing pull request on this repository (https://github.com/<owner>/<name>/pull/<n>) for the agent to work on. Cursor pushes to a new cursor/ branch based on the PR's base, not to the PR, so tell the agent to fetch pull/<n>/head. Cursor ignores startingRef when set.",
   );
 
 /**
@@ -1159,7 +1159,7 @@ export function registerAgentTools(
             "Branch or commit for `repo`. Not honored with environment or with `repos`.",
           ),
         prUrl: PrUrlArg.optional().describe(
-          "Existing pull request on `repo` for the agent to work on. Not honored with environment or with `repos`.",
+          "Existing pull request on `repo` for the agent to work on. Cursor pushes to a new cursor/ branch based on the PR's base, not to the PR, so tell the agent to fetch pull/<n>/head. To update the PR, see workOnCurrentBranch. Not honored with environment or with `repos`.",
         ),
         agentId: z
           .string()
@@ -1171,7 +1171,9 @@ export function registerAgentTools(
         workOnCurrentBranch: z
           .boolean()
           .optional()
-          .describe("Push to startingRef instead of a new cursor/ branch. Requires startingRef."),
+          .describe(
+            "Push to startingRef instead of a new cursor/ branch. Requires startingRef, which must be a branch. To update a PR, pass its head branch as startingRef without prUrl, only if that branch is in this repository, not a fork.",
+          ),
         metadata: z
           .record(z.string().min(1), z.string())
           .optional()
