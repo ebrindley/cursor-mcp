@@ -259,14 +259,16 @@ export function ok(args: {
   text: string;
   structured: Record<string, unknown>;
   fenced?: Record<string, FencedField>;
+  /** Set when the caller already dropped entries to fit, so the cut is still reported. */
+  truncated?: boolean;
   policy: Policy;
 }): ToolResult {
-  const { source, text, structured, fenced, policy } = args;
+  const { source, text, structured, fenced, truncated, policy } = args;
   const sanitized = sanitizeDeep(structured, policy.maxResponseBytes);
   const content: Array<{ type: "text"; text: string }> = [
     { type: "text", text: wrap(source, text, policy.maxResponseBytes) },
   ];
-  if (sanitized.truncated) {
+  if (sanitized.truncated || truncated) {
     // Outside the fence, because this sentence is ours and not Cursor's. A cap
     // that is not reported reads as a complete result.
     content.push({

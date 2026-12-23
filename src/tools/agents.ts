@@ -84,7 +84,7 @@ import {
 import { capBytes, sanitize } from "../untrusted.js";
 import { CANCEL, CREATE, READ } from "./annotations.js";
 import { defineTool } from "./register.js";
-import { fitsStructuredResponse, ok, structuredCost, type FencedField } from "./result.js";
+import { fitsStructuredResponse, ok, sanitizeDeep, structuredCost, type FencedField } from "./result.js";
 import type { TerminalStatusProbe } from "./terminal.js";
 
 const SteerResponse = z.discriminatedUnion("delivery", [
@@ -719,7 +719,7 @@ export function registerAgentTools(
       return ok({
         source,
         text: runText(run),
-        structured: runStructured(run),
+        ...fitBranches(runStructured(run), policy.maxResponseBytes),
         fenced: runReply(source, run),
         policy,
       });
@@ -1053,7 +1053,7 @@ export function registerAgentTools(
             ? `still ${run.status} after ${elapsedMs}ms; call cursor_wait_run again with the same ids`
             : `terminal after ${elapsedMs}ms`,
         ].join("\n"),
-        structured: { ...runStructured(run), timedOut, polls, elapsedMs },
+        ...fitBranches({ ...runStructured(run), timedOut, polls, elapsedMs }, policy.maxResponseBytes),
         fenced: runReply(source, run),
         policy,
       });
@@ -1840,6 +1840,23 @@ function runStructured(run: Run): {
       ? {}
       : { resultBytes: Buffer.byteLength(run.result, "utf8") }),
   };
+}
+
+/**
+ * Drop whole branch entries until the result fits. Left to `ok`, the cut lands inside an
+ * entry, where a shortened pull request link names a different pull request, and every
+ * field after the list is lost.
+ */
+function fitBranches<T extends { branches: unknown[] }>(
+  result: T,
+  maxBytes: number,
+): { structured: T; truncated: boolean } {
+  // Sanitizing can lengthen or shorten a branch name, so measure what `ok` will send.
+  const structured = sanitizeDeep(result, Number.MAX_SAFE_INTEGER).value as T;
+  const { branches } = structured;
+  let over = structuredCost(structured) - maxBytes;
+  while (over > 0 && branches.length > 0) over -= structuredCost([branches.pop()]);
+  return { structured, truncated: branches.length < result.branches.length };
 }
 
 /**

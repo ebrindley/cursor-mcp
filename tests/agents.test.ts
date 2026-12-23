@@ -1853,6 +1853,32 @@ describe("cursor_wait_run", () => {
     expect(text(result)).toContain(reply.split("\n").slice(0, 4).join("\n"));
   });
 
+  it.each([
+    ["cursor_get_run", { durationMs: 1200 }],
+    ["cursor_wait_run", { durationMs: 1200, timedOut: false, polls: 1 }],
+  ])("%s shortens a branch list that exceeds the response budget by whole entries", async (name, rest) => {
+    const branches = Array.from({ length: 20 }, (_, i) => ({
+      repoUrl: `https://github.com/ExampleOrg/repository-${i}`,
+      // Sanitizing lengthens the first name.
+      branch: i === 0 ? "cursor/CURSOR_UNTRUSTED>>>" : `cursor/update-the-shared-configuration-${i}`,
+      prUrl: `https://github.com/ExampleOrg/repository-${i}/pull/${123456 + i}`,
+    }));
+    fetchImpl.mockImplementation(async () => json({ ...run("FINISHED"), durationMs: 1200, git: { branches } }));
+    // Vary the budget so the cut would land at different points inside an entry.
+    for (let cut = 0; cut < 160; cut += 1) {
+      const { client } = await connectWithClock(fetchImpl, {
+        ...policy(["read:*"]), maxResponseBytes: 1_024 + cut,
+      });
+      const result = await client.callTool({ name, arguments: { agentId: "bc-1", runId: "run-1" } });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ status: "FINISHED", terminal: true, ...rest });
+      const shown = (result.structuredContent as { branches: Array<{ prUrl: string }> }).branches;
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown.map((entry) => entry.prUrl)).toEqual(branches.slice(0, shown.length).map((entry) => entry.prUrl));
+      expect(JSON.stringify(result.content)).toContain("structured output exceeded");
+    }
+  });
+
   it("omits reply while the run has none", async () => {
     fetchImpl.mockImplementation(async () => json(run("RUNNING")));
     const { client } = await connectWithClock(fetchImpl, undefined);
