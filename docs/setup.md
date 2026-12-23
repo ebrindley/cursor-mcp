@@ -150,10 +150,9 @@ For failures, see [troubleshooting](first-task.md#troubleshooting).
 
 ## Installation and updates
 
-The GitHub installer works independently of any personal plugin. Its interactive
-mode reads confirmation from the terminal, so it can also be invoked by the
-one-line command in the quickstart. Use `--yes` only when installation has already
-been authorized. Missing prerequisites are reported before building.
+The installer reads confirmation from the terminal, so the one-line command in the
+quickstart can also run it interactively. Use `--yes` only when installation has
+already been authorized. Missing prerequisites are reported before building.
 
 Installation registers detected Claude Code, Codex and Grok clients.
 Use `install --host claude` (or `codex` / `grok`, repeatable) to select clients or
@@ -189,8 +188,8 @@ unchanged. Run `unpin` explicitly before returning to upstream updates. Existing
 development checkouts are preserved when registrations migrate to the installed
 release. Local build identity is reported by `current/dist/bin.js --version`.
 
-An optional external scheduler can invoke `update --unattended` for an existing
-installation. Cursor MCP does not require a scheduler or a Claude Code plugin.
+A scheduler can run `update --unattended` for an existing installation. None is
+required.
 See [Development](reference.md#development) for manual source builds.
 
 

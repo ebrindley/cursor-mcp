@@ -254,10 +254,7 @@ from the same repository, pass its head branch as `startingRef`. Cursor document
 `workOnCurrentBranch` only for the first entry in `repos`, and the server requires a
 `startingRef` only there. Launch readback compares each `startingRef` you pass with
 the one Cursor reports, if any. `cursor_create_agent` intentionally exposes no `envVars`, inline MCP-server
-configuration, or provider credential fields. Credential-bearing VM bootstrap is a privileged host-side
-operation, not a model-facing MCP argument. Use this server for ordinary launches and for
-run lifecycle, usage, and artifact operations after a privileged launcher has created an
-agent. Legacy empty `allowedEnvVars` and `allowedMcpServers` arrays are accepted and ignored
+configuration, or provider credential fields. Legacy empty `allowedEnvVars` and `allowedMcpServers` arrays are accepted and ignored
 so an older policy file still starts; remove those keys when next editing the file. Non-empty
 values are rejected because no corresponding control exists.
 

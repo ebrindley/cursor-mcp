@@ -70,7 +70,7 @@ For jobs that must outlive the local MCP process, verify detached session suppor
 
 On 2026-09-16, probes observed an AttachPty WebSocket closing after approximately 60 seconds without frames in either direction (abnormal closure 1006) while the VM, PTY, and process remained healthy. Cursor MCP sends a gateway heartbeat every five seconds on an open socket. Because the heartbeat is one-way, a streaming request with no traffic for 20 seconds also gets a ListPtys liveness probe. Two consecutive probe timeouts without an intervening frame indicate a half-open socket. Its streams fail as `gateway_disconnected`, which command recovery reattaches and interactive sessions treat as a detach, and the socket is closed. Other probe failures reset the count. This is not a Cursor timing or availability guarantee. Keepalives do not extend command deadlines or preserve MCP-local handles and output across restart. Cleanup after an unrecoverable stream loss is unchanged.
 
-This server does not create or manage tmux sessions; the reasoning and the conditions for revisiting it are recorded in `.build-project/planning/tmux-durability-decision.md`.
+This server does not create or manage tmux sessions.
 
 ## File transfer
 

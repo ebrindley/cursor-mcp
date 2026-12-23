@@ -67,5 +67,4 @@ them. The [REST reference](https://docs.grok.com/build/agents-window/cloud-agent
 and [OpenAPI contract](https://docs.grok.com/build/agents-window/cloud-agents-openapi.yaml)
 describe HTTP writes, while the [HTTP guide](https://docs.grok.com/build/agents-window/cloud-agent/http-secrets)
 says they are unavailable and cannot be narrowed by repository. Confirm with
-a separately authorized disposable test before enabling them. Keep private
-desktop APIs, brokers and local vault integrations separate.
+a separately authorized disposable test before enabling them.
