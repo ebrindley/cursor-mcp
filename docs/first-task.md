@@ -111,15 +111,14 @@ What the readback does and does not settle, for all three:
   none, the *launch result* is refused: you get an error instead of a success, but the
   agent and the run already exist in your account. The refusal names both IDs, and it
   says whether cancellation was requested or could not be confirmed — cancellation here
-  is best-effort, and a requested cancel is never proof a run stopped (one 200 was
-  followed by `FINISHED`). Keep the IDs from the error, read `cursor_get_run` until the
-  status is terminal, and cancel again yourself if it is not.
+  is best-effort, and a requested cancel is never proof a run stopped. Keep the IDs from
+  the error, read `cursor_get_run` until the status is terminal, and cancel again yourself
+  if it is not.
 - A requested `startingRef` is *reported*, not enforced: `sourcePinned: false` means
   Cursor did not confirm the pin. `metadata` is confirmed the same way, via
   `metadataVerified`.
-- `name` is not verified at all — there is no `nameVerified` — and on 2026-09-08 supplied
-  names were observed absent from readback. Use it as a label you may not get back, never
-  as the way you find an agent again.
+- `name` is not verified, and Cursor may omit it from readback. Do not rely on it to find
+  an agent again.
 - Requesting `autoCreatePR: true` is a request. It is not proof a PR was produced; read
   `cursor_get_run` for a reported PR link, and review the PR yourself. A profile may pin
   `autoCreatePR`, and passing the opposite value is refused rather than silently
@@ -128,8 +127,7 @@ What the readback does and does not settle, for all three:
 - Do not combine `startingRef` with `prUrl` (Cursor ignores the ref; the server refuses
   the pair), and do not pass `prUrl` alongside `workOnCurrentBranch: true` or an
   `environment` target.
-- `metadata` is an optional convenience for your own bookkeeping. Nothing here requires it,
-  and no campaign or grouping feature reads it. Keep it non-sensitive: it is caller text
+- `metadata` is optional and for your own bookkeeping. Keep it non-sensitive: it is caller text
   persisted on the agent, so no keys, tokens, or private task content.
 
 Retain the returned `agentId` and `runId` in all three cases. Those are the authoritative

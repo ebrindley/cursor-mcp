@@ -113,7 +113,7 @@ when present; treat subtype and tool names as open strings.
 Read requests can be throttled. Exports are serialized with bounded retries;
 usage-exhaustion errors are not retried as congestion.
 
-## The one that matters: a truncated stream looks successful
+## A truncated stream can look successful
 
 A server can send a complete event, then half of another, then **cleanly
 terminate the chunked encoding**. At the transport layer that is a fully
@@ -121,11 +121,10 @@ successful, well-framed HTTP response: `done: true`, no error, no way to tell.
 Only the application layer knows an event was cut in half. Any proxy or ingress
 that closes a stream at an idle timeout produces exactly this.
 
-This is the protection we *lose* by moving off `response.text()`. undici enforces
-`Content-Length` and chunked framing and rejects truncation — verified — but SSE
+undici rejects a response that breaks `Content-Length` or chunked framing, but SSE
 framing is application-level and undici cannot validate it.
 
-Three guards, because they catch different things:
+Three guards catch different cases:
 
 1. **Require the terminal `done` event.** A clean EOF without it is a failure,
    never a finished run.
@@ -171,13 +170,6 @@ the wrong problem.
   even a healthy stream at its absolute ceiling. It does not reset the deadline on
   activity and does not need a separate idle timer for this short-lived read.
 - **Chain the MCP client's cancellation in**: `AbortSignal.any([extra.signal, absolute])`. Without it a cancelled tool call leaves the stream running.
-- A **separate dispatcher** was going to be required here, on the grounds that one
-  long stream holds a connection from a bounded per-origin pool and can starve REST
-  calls. Measured on Node 24: eight simultaneously held open streams delayed a REST
-  call to the same origin not at all, returning in 2 ms. The default global agent
-  does not bound connections per origin the way that assumed. Skipped, since it
-  would also mean adding `undici` as this client's first HTTP dependency. Revisit if
-  starvation ever actually shows up.
 - **Send `Accept-Encoding: identity`.** undici sends `gzip, deflate` by default;
   a server that does not flush the compressor buffers every event until close, so
   progress arrives all at once with no error raised, and an idle timeout then
@@ -189,25 +181,16 @@ the wrong problem.
 
 ## Resumption
 
-This section previously concluded **not** to resume, on the general grounds that
-`Last-Event-ID` can miss and duplicate events and that the spec offers no gap
-detection. Measurement reverses that, because it also showed the alternative is
-worse: since every fresh connection replays the entire run, not resuming means
-every follow-up call re-reads everything seen so far.
+Pass the last event ID to resume. Cursor returns only later events. A malformed or
+unknown ID returns `400 invalid_last_event_id`; drop the ID and replay. Without an
+ID, every connection replays the whole run.
 
-Resumption works, and it is exclusive of the id given: passing the last id from a
-previous connection returned events strictly after it, with no repeat. A malformed
-or foreign id returns `400 invalid_last_event_id` in the application error
-envelope, so a bad id fails loudly instead of silently restarting from the top.
-That failure mode is recoverable by dropping the id and replaying.
+IDs are not unique, so they order events but cannot deduplicate them. The `status`
+event carries no ID and repeats on every connection, so a consumer must accept it
+more than once.
 
-The general warning still applies where it is actually true. Ids are not unique, so
-they order events but cannot deduplicate them. The `status` event carries no id and
-repeats on every connection, so any consumer has to be idempotent on it.
-
-The retention header reported 86,400 seconds (observed 2026-08-22 and again on
-2026-09-08, epoch unverified — see above), after which the endpoint returns
-`410 stream_expired`. Treat that as "read terminal state over REST", not as
+The retention header has reported 86,400 seconds, without saying when that period
+starts. After it, the endpoint returns `410 stream_expired`. Treat that as "read terminal state over REST", not as
 retryable.
 
 ## Timeout ceiling

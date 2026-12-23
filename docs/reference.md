@@ -42,8 +42,8 @@ only local effects.
 The display title, server instructions and tool descriptions clarify these
 boundaries. The registration key `cursor` and `cursor_*` tool names stay unchanged,
 so some clients still show the shorter name. This is guidance, not an execution
-router or a guarantee of correct assistant selection. Existing host approvals
-and server policy remain the execution controls; this change adds no gate.
+router or a guarantee of correct assistant selection. Host approvals and server
+policy remain the execution controls.
 
 ## Design
 
@@ -219,9 +219,8 @@ tools, terminal `execute`, `session_create` and `session_input`, and `overwrite`
 and the tools and stops; review them and set `deleteEnabled` yourself, or remove the
 tools, then rerun.
 
-There is deliberately no cap on concurrent agents. One was specified and removed: the
-server keeps no durable state, Cursor cannot attribute an existing agent to a profile, and
-the field would have looked like a control while enforcing nothing. Working
+There is no cap on concurrent agents. The server keeps no durable state and Cursor
+cannot attribute an existing agent to a profile, so a cap could not be enforced. Working
 state is held only in this process and a restart discards it: the agent allowlist cache,
 bulk jobs, cleanup plans, delegated-read resume handles, and terminal command and session
 handles. A stale resume handle is refused.
@@ -419,15 +418,14 @@ exact verification. Capacity, Privacy Mode, CMEK and account restrictions can
 prevent startup. Check the catalog before repeating any uncertain write.
 
 On macOS, repositories live under `/agent/repos/<repo>`. Use explicit working
-directories and Bash 3.2 syntax. In a December 2026 pilot, commands started in
-`/tmp`. The test directory there disappeared across sleep and resume, while
-a file in `/opt/cursor/artifacts` survived and could be read through MCP.
-No VM-local path is guaranteed durable. Download deliverables promptly.
+directories and Bash 3.2 syntax. Commands can start in `/tmp`, which may not survive
+sleep and resume. Save deliverables under `/opt/cursor/artifacts`, where they can be
+read through MCP, and download them promptly. No VM-local path is guaranteed durable.
 Verify detached tmux support before relying on it. After launch, if
 `cursor_vm_status` reports `gateway_unavailable`, check again after 1, 2, 4 and
 8 seconds within your deadline. Stop on cancellation, readiness or any other
 result. Do not replay the launch or automatically submit a paid follow-up.
-A signaled wake did not restore the terminal within 45 seconds in this pilot.
+A signaled wake may not restore the terminal within 45 seconds.
 Check readiness separately. A minimal follow-up run restored access.
 Uploads require GNU `gmv` or `mv` for exact destination semantics. Sleep ends
 processes and terminal sessions. Reconnect and start new processes after wake.
@@ -618,10 +616,8 @@ database-managed Save, and for a repository-file managed environment it
 reports the default-branch commit of that file to make (this server does not write your
 repository), stopping rather than guessing when `environmentJsonPath` is unknown. The
 others each return a row from `cursor_list_owner_actions` with the exact owner action and
-the exact readback that would prove it — never a silent no-op and never a fake success —
-and they were deliberately removed as callable verbs, because a verb that can only ever
-answer "do it in the dashboard" costs a tool slot and, worse, invited a paid delegated
-read first. The rows keep the distinctions the verbs enforced: deactivation names no
+the exact readback that would prove it. They are not callable tools, because this server
+can only point to the dashboard for them. Deactivation names no
 replacement, so it is not the inverse of activation, and Restore is never offered as an
 equivalent to Build rollback, because it changes saved Install/Start and may mint a *new*
 Build id. `activationEnabled` gates only the non-draft rebuild described below; activation,
@@ -741,8 +737,8 @@ universal image, `not_granted` without `cursor_get_active_build` access, or
 The universal image means no Build is active. Neither observation tells you
 whether a new Build is queued.
 
-In a December 2026 trial the saved version changed, but no Build appeared in
-six minutes of checks. This tool never requests a rebuild automatically.
+A Save can change the version without a Build appearing within several minutes.
+This tool never requests a rebuild automatically.
 Check `cursor_list_builds` before requesting a rebuild to avoid duplicating
 work. Monitor a candidate ID with `cursor_get_build` and confirm that exact ID
 with `cursor_get_active_build`. If no suitable Build appears, an authorized
@@ -1020,12 +1016,10 @@ that the filter applied, and an empty one says so without claiming no agent ever
 pull request — Cursor decides what matches, pages may remain, and hidden items are not
 counted.
 
-**`cursor_inspect_runs` reads many runs you already hold ids for.** Monitoring a campaign
-of dozens of agents through `cursor_get_run` alone means dozens of MCP round trips and
-assembling the answers by hand. This tool takes up to 64 explicit `{agentId, runId}` pairs
-and answers them in your order, at your indices. It removes round trips, not upstream
+**`cursor_inspect_runs` reads many runs you already hold ids for.** It takes up to 64
+explicit `{agentId, runId}` pairs and answers them in your order, at your indices. It removes round trips, not upstream
 requests: each distinct pair is still one `GET`, run sequentially. It is a batch read and
-nothing more — no scheduler, no stored campaign, no summary product, and no transcript. It
+nothing more: it stores nothing and returns no transcript. It
 takes exact pairs only: it will not resolve an agent's latest run for you, so a recorded run
 can never be silently replaced by a newer one. Repeats are read once upstream and reported
 at every index you gave them.
@@ -1071,8 +1065,8 @@ making any request, naming `maxResponseBytes` — a budget that could hold only
 none of them is a call that can only be made again.
 
 `read:*` includes it. An explicit tool list must name `cursor_inspect_runs` for it to be
-registered at all — the quickstart policy does not, so add it there when you start
-monitoring campaigns.
+registered at all — the quickstart policy does not, so add it there when you monitor
+many agents.
 
 **`cursor_get_usage` reports cost, not just tokens.** Alongside the REST-documented token
 counts, the endpoint returns a `cost` object omitted from the REST OpenAPI and endpoint
@@ -1148,9 +1142,8 @@ Windows and macOS require preview access. Linux and Windows can request nested v
 `baseInstall` runs after checkout and before `install` during a Build and must terminate.
 Inspection summarizes it by digest. Local validation cannot confirm account eligibility.
 
-Check executable selection in the actual task shell. In a December 2026 trial,
-the Build installed Node 24 under `$HOME/.local/bin`, but the default VM shell
-still selected Node 22. Check `command -v node` and `node --version` where the
+Check executable selection in the actual task shell. The default VM shell can select
+a different version from the one the Build installed. Check `command -v node` and `node --version` where the
 task runs. Use an absolute path or set `PATH` in that process when the version
 matters. An export during installation only affects that shell and its children.
 

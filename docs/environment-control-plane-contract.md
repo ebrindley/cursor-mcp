@@ -77,10 +77,6 @@ Future adapter changes must establish these independently:
   persisted install/start readback is **unavailable** on the delegated surface
   when `environment-info.environmentJson` is owner-restricted, so the version id
   is the only delegated persistence signal;
-- ~~returned `buildId`, trigger type, and initial status after Build trigger~~ —
-  established 2026-08-29: the delegated trigger returns `buildId`, `isDraft`, and
-  `createdDraftEnvironment`, but **not** trigger type or initial status, which
-  require a list readback;
 - cancellable-state and terminal Build readback for Build cancel — still
   unproven; no delegated cancel operation exists to readback against;
 - expected-current and resulting active Build for activate/deactivate —
@@ -88,6 +84,9 @@ Future adapter changes must establish these independently:
 - source and resulting environment-version ids for Restore — likewise blocked;
 - separate Build and environment-version rollback semantics;
 - conflict, idempotency, authorization, and audit behavior.
+
+The delegated Build trigger returns `buildId`, `isDraft`, and `createdDraftEnvironment`
+(observed 2026-08-29). Trigger type and initial status require a list readback.
 
 See "Activation, restoration, and rollback" below for the remaining limits and the
 per-operation residual shapes.

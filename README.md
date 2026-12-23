@@ -1,7 +1,5 @@
 # Cursor Cloud Agents & VMs
 
-See the [waiting standard](docs/waiting.md) for deadlines, cancellation, and resuming accepted work.
-
 An MCP server that lets Claude Code, Codex, and Grok launch and manage Cursor
 Cloud Agents, use their VM terminals, and manage associated environments.
 It is not a general local coding or research runner. Choose which repositories
@@ -145,6 +143,7 @@ See the [first-task guide][first-task] for examples and resuming after a restart
 - [Client configuration, custom policies, diagnostics, and updates][setup]
 - [First task, follow-ups, recovery, and examples][first-task]
 - [Run activity and streaming][activity]
+- [Deadlines, cancellation, and resuming accepted work](docs/waiting.md)
 - [Technical reference][reference]: [architecture][design], [permissions][guardrails],
   [configuration][configuration], and [tool catalog][tools]
 - [Development and runtime compatibility][development], [version identity][version],

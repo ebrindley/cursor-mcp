@@ -235,9 +235,8 @@ cancellation. Return the residual instead:
 }
 ```
 
-In-progress cancellation remains **unproven rather than failed**: the triggered
-Build reached a terminal state in about 159 seconds, so no cancellable window
-was exercised.
+In-progress cancellation is **unproven rather than failed**. It has not been tried
+while a Build was running.
 
 ## Fail-closed rules
 

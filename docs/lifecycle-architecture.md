@@ -2,89 +2,28 @@
 
 The [waiting standard](waiting.md) defines shared budgets, cancellation, and uncertain outcomes.
 
-Architecture of the supported tool domains and their authority boundaries.
-See [the capability reference](cursor-capabilities.md) for evidence labels.
+The supported tool domains, their authority boundaries, and the rules every tool
+follows. See [the capability reference](cursor-capabilities.md) for the evidence labels
+used below, and [Guardrails](reference.md#guardrails) for policy.
 
-## Context
+## Domains
 
-cursor-mcp exposes Cloud Agent operations through a thin custom client. The
-planned scope adds named environments, environment definitions, Builds,
-snapshots, activation, rollback, freshness, and selected workspace controls.
-Cursor may expose those capabilities through different integration surfaces over
-time. Callers must operate in Cursor domain terms, not REST, SDK, Cloud MCP, or
-dashboard terms.
+1. **Agent Lifecycle**: agents, runs, named-environment launch, archive, delete.
+2. **Environment Definition**: local and proposed install/start documents.
+3. **Environment Operations**: inspect, create, save, build, qualify and delete, plus
+   owner guidance for cancel, activate, restore and rollback.
+4. **Workspace Controls**: identity, models, connected repositories, and the
+   Cloud Agent settings that affect a launch.
 
-The capability reference classifies authority. This architecture uses those
-labels as `documented`, `observed`, `uncertain`,
-`manual-only`, or `unavailable`. It does not speculate an adapter or write path
-before the supported contract establishes the available authority.
-
-## Decision
-
-Organize the public surface around four Cursor domains:
-
-1. **Agent Lifecycle** — agents, runs, named-environment launch, archive, delete.
-2. **Environment Definition** — local and proposed install/start documents.
-3. **Environment Operations** — inspect, build, qualify, save, activate, restore,
-   rollback, cancel.
-4. **Workspace Controls** — identity, models, connected repositories, and the
-   Cloud Agent settings that actually affect a launch.
-
-Use internal adapters only where **two proven, non-browser integration paths**
-exist for the same public operation. Today that bar is not met. The API-key
-client remains the only host transport. Delegated Cloud MCP is a distinct
-authority class, not a second adapter behind the same tools.
-
-Initially model four persistent resources:
-
-- Environment;
-- Environment definition / version;
-- Build;
-- active Build reference.
-
-Represent snapshots as fields on those resources unless Cursor exposes an
-independently addressable snapshot that requires its own type. Qualification
-evidence and mutation outcomes are operation results, not stored resources.
-
-Extend the existing policy model with an environment-name allowlist and a second
-gate for activation or rollback. Keep the existing tool allowlist. Do not add a
-second authorization framework.
-
-## Alternatives considered
-
-- **Organize tools by REST, SDK, Cloud MCP, or dashboard surface.** Rejected:
-  transport boundaries are not the product. A caller that learned
-  `list-environment-builds` would break if the same capability later arrived on
-  the API key.
-- **SDK integration.** The server uses its HTTP client for shared authentication,
-  retries, timeouts, origin checks, and parsing. `@cursor/sdk` is not a dependency;
-  see the [dated SDK coverage](cursor-capabilities.md#cursorsdk-coverage).
-- **Create a generic workflow or receipt engine first.** Rejected: atomic
-  operations do not exist yet. Composition is a later thin layer over those
-  operations, not infrastructure they depend on.
-- **Mirror every dashboard section.** Rejected: dashboard grouping does not prove
-  a supported programmable capability. This server uses only its explicitly
-  supported programmatic authorities.
-
-## Consequences
-
-- Atomic tools remain the primary contract. A later end-to-end workflow may
-  compose them; it must not replace them.
-- Backend-specific limitations are internal capability details. The caller sees
-  a Cursor operation plus a precise residual when the operation cannot run.
-- Save, activation, rollback, and Build cancellation remain **required
-  capabilities** even though every current programmatic authority classifies
-  them `manual-only`. They return structured owner-action residuals, never a
-  silent no-op and never a fake success.
-- Persistent workflow state, mutation databases, and broad workspace
-  administration remain deferred.
+Tools use Cursor domain terms, not REST, SDK, Cloud MCP, or dashboard terms, so a
+tool keeps its name if its integration changes. Atomic tools are the contract. The
+API-key client is the main transport. An optional Cursor CLI adapter handles
+publication, Save and deletion where an operator configures it. Delegated Cloud MCP
+is a separate authority class, not a second adapter behind the same tools.
 
 ## Public surface
 
-Tool names are Cursor capabilities. They stay stable if an internal integration
-changes. Descriptions stay one line; this document holds the workflow.
-
-Existing tools keep their names. New tools follow `cursor_<verb>_<resource>`.
+New tools follow `cursor_<verb>_<resource>`. Descriptions stay short.
 
 ### Agent Lifecycle
 
@@ -93,10 +32,11 @@ Existing tools keep their names. New tools follow `cursor_<verb>_<resource>`.
 | List / get agents | `cursor_list_agents`, `cursor_get_agent` | API-key `observed`. Status is an open string; `IDLE` is follow-up eligibility, not run success. |
 | List / get runs | `cursor_list_runs`, `cursor_get_run` | API-key `observed`. Run status is the execution ledger. |
 | Usage | `cursor_get_usage` | API-key `observed`. |
-| Artifacts | `cursor_list_artifacts`, `cursor_get_artifact_url` | API-key `observed`. Presigned URL only; no second origin. |
+| Artifacts | `cursor_list_artifacts`, `cursor_get_artifact_url`, `cursor_read_artifact` | API-key `observed`. A presigned URL, or bounded UTF-8 text read from it. |
 | Launch (repository) | `cursor_create_agent` | API-key `observed`. One or multiple repositories; exact target and source-pin readback are reported. |
 | Launch (named environment) | `cursor_create_agent` | API-key `documented`, implemented. Same tool, mutually exclusive target arguments, both allowlists. |
 | Follow up | `cursor_create_run` | API-key `observed`. |
+| Steer | `cursor_steer_run` | API-key `documented`. May queue a paid follow-up if the turn has ended. |
 | Keep awake | `cursor_vm_keep_awake` | A terminal status read, one follow-up run with a fixed minimal prompt and no `mode` (the conversation keeps its current mode) through the `cursor_create_run` path, then a second terminal status read. Scheduling is the caller's. |
 | Cancel run | `cursor_cancel_run` | API-key `observed`. A request, not a stop. Never a Build cancel. |
 | Archive / unarchive | `cursor_archive_agent`, `cursor_unarchive_agent` | API-key `observed`. List hygiene only. |
@@ -106,7 +46,8 @@ No-repository launch is the default when all target/source options are absent
 and the profile permits the create tool. `noRepository: true` selects it explicitly;
 `allowNoRepository: false` opts the profile out. The same decision covers existing
 no-repository agents across sessions. Explicit targets retain their allowlists;
-invalid or denied targets never fall back. See the README's migration notes.
+invalid or denied targets never fall back. See
+[No-repository VMs by default](reference.md#no-repository-vms-by-default).
 
 ### Environment Definition
 
@@ -130,22 +71,22 @@ never Install/Start text and never a `buildId`.
 
 ### Environment Operations
 
-| Operation | Planned tool | Classification |
+| Operation | Tool | Classification |
 |---|---|---|
 | Inspect environment | `cursor_inspect_environment` | Delegated diagnostic; active state stays unreadable in that report. Saved-environment list/configuration/history use separate API-key tools. |
 | List / inspect Builds | `cursor_list_builds`, `cursor_get_build`, `cursor_get_active_build` | API-key reads: paginated list, exact Build, and active boot selection. |
 | Build logs | `cursor_get_build_logs` | API-key `documented` read of the cursor-paged logs endpoint; text; untrusted; readable while the Build runs. |
-| Trigger Build | `cursor_trigger_build` | `documented` public draft POST after confirmation. The earlier in-run draft trigger was `observed` on Cloud MCP. The adapter keeps non-draft manual Builds owner-only. |
+| Trigger Build | `cursor_trigger_build` | `documented` public POST after confirmation: one draft, or one non-draft rebuild behind `activationEnabled`. A host-wide manual Build stays owner-only. |
 | Cancel Build | `cursor_list_owner_actions` row | `manual-only` (`CANCEL_BUILD`). Run cancel must not substitute. No verb is registered; the catalog carries the owner action. |
 | Qualify | `cursor_qualify_environment` | Three independent layers: prepared Build disk, Start execution, task shell. |
-| Save / synchronize | `cursor_save_environment` | Database-managed: configured adapter Save or dashboard Save verification. Repository-file: `repo-commit` of `.cursor/environment.json`. Proposal is not Save. |
+| Create / delete | `cursor_create_environment`, `cursor_delete_environment` | Opt-in personal REST writes; deletion can also use the configured CLI. |
+| Save / synchronize | `cursor_save_environment` | Database-managed: opt-in personal REST Save, configured CLI Save, or dashboard Save verification. Repository-file: `repo-commit` of `.cursor/environment.json`. Proposal is not Save. |
 | Activate / deactivate | `cursor_list_owner_actions` rows | `manual-only`: no activation write. Active boot selection is separately readable. |
 | Restore version | `cursor_list_owner_actions` row | `manual-only`. Distinct resource from Build rollback. |
 | Roll back Build | `cursor_list_owner_actions` row | `manual-only`. Exact prior `buildId` only; never guessed. |
 | Bounded lifecycle | `cursor_run_environment_lifecycle` | Planning and owner guidance only; returns `PLANNING_ONLY` for lifecycle execution. Atomic tools remain independent. |
 
-`cursor_trigger_build` submits one draft with the API key. Its `kind: "manual"`
-path returns `TRIGGER_BUILD` for the owner.
+`cursor_trigger_build` with `kind: "manual"` returns `TRIGGER_BUILD` for the owner.
 
 ### Workspace Controls
 
@@ -158,8 +99,8 @@ path returns `TRIGGER_BUILD` for the owner.
 | One control, read | `cursor_get_workspace_control` | Supported controls fetch live. Others return `unverified`. A `plan_required` / `feature_unavailable` / `role_forbidden` read is `unavailable-on-plan`. |
 | One control, write | `cursor_list_workspace_controls` row | `unsupported` until a proven contract exists. No write verb is registered; the row records the capability. |
 
-Defaults, network, secret *names*, MCP policy, and team follow-up stay addressable
-as capability results. Writes wait for a proven contract and never fake success.
+Defaults, network, MCP policy, and team follow-up stay addressable as capability
+results. Secret *names* and metadata are live reads. Writes are unsupported.
 Secret *values* are never a read or write surface. Slack, Origin, billing, and
 self-hosted fleets stay out of scope.
 
@@ -205,9 +146,6 @@ ActiveBuildRef
 - `take-environment-snapshot` / `check-environment-snapshot` produce an
   **operation result** (snapshot-operation id plus readiness), not a stored
   Snapshot type.
-
-Promote a Snapshot resource only if a supported contract shows an independently
-addressable snapshot that is neither a Build field nor a base-snapshot input.
 
 **Not resources:**
 
@@ -288,7 +226,7 @@ predecessor, never an implicit inverse and never environment-version Restore.
 |---|---|---|
 | inspect | Environment identity, managed type, current version, Build history, current-run Build. Active Build only if readable. | `environmentPublicId`, version identity, Build rows. `cursor_get_active_build` separately reads active boot selection. |
 | validate | Local definition is schema-legal and safe enough to propose. | Schema result; safety warnings distinct from errors. |
-| synchronize | Persist the definition. Database-managed: owner Save. Repository-file: default-branch commit. | New `environmentVersionPublicId` after Save; commit SHA is not present on delegated Build objects. Proposal echo is not persistence. |
+| synchronize | Persist the definition. Database-managed: Save. Repository-file: default-branch commit. | New `environmentVersionPublicId` after Save; commit SHA is not present on delegated Build objects. Proposal echo is not persistence. |
 | build | Prepare a disk from the saved configuration with a confirmed REST draft trigger. | Exact `buildId` row to a terminal `status`. `SKIPPED` is terminal and consumes the trigger budget. |
 | qualify | Three layers, independently. A pass on disk is not a pass on Start or the task shell. | Structured layer results. `get-events` empty is indeterminate, not failed. |
 | activate | Make a qualified successful promotable Build the Build new agents boot from. | Readable through `cursor_get_active_build`; use the dashboard to activate a Build. |
@@ -315,8 +253,8 @@ stays independently usable; unsupported steps are never reported as completed.
 5. **Managed-type discrimination** uses `environmentJsonPath` only. Never probe
    by submitting `environmentJson` to a trigger.
 6. **Empty allowlists permit nothing.** The repository list accepts an explicit
-   `"*"` meaning Cursor's own installation boundary; the environment list has no
-   wildcard. These lists govern their named target classes; no-repository VMs
+   `"*"` meaning Cursor's own installation boundary. The environment list has no
+   wildcard, and names match exactly after trimming, without case folding. These lists govern their named target classes; no-repository VMs
    independently default to create-tool permission. A missing policy file is read-only.
 7. **Named-environment selection is a secrets-and-egress grant**, not merely VM
    routing. Both the environment allowlist and the attached-repository allowlist
@@ -328,11 +266,10 @@ stays independently usable; unsupported steps are never reported as completed.
 
 ## Transport invariants
 
-The custom client keeps these rules for every new operation:
+The HTTP client keeps these rules for every operation:
 
 - Origin confinement: `Authorization` never follows an API-supplied URL off
-  `api.cursor.com`. Artifact download remains a presigned URL handed to the
-  caller.
+  `api.cursor.com`. Artifact text is read from its presigned URL without it.
 - One response budget (`maxResponseBytes`) for the whole structured payload.
   Required identifiers are emitted before optional free text.
 - Writes are not retried. Safe reads may retry on 429 within the backoff ceiling.
@@ -346,176 +283,7 @@ The custom client keeps these rules for every new operation:
 Delegated Cloud MCP output is agent-authored untrusted evidence. It is never the
 sole authority for a high-impact mutation when independent readback exists.
 
-## Adapters
-
-```
-caller
-  → MCP tools (Cursor domain)
-    → policy + scope
-      → CursorClient          # API-key paths including environment/Build reads and the draft trigger
-      → capability residual   # manual-only / unavailable / uncertain
-      → (later) delegated run # only for Cloud MCP operations with supported contracts
-```
-
-Do **not** introduce an `EnvironmentBackend` / `BuildAdapter` interface now.
-Dashboard integration is outside this server's supported programmatic authorities.
-A generic adapter appears only when the same public operation has two proven
-non-browser authorities and mapping between them would otherwise leak into
-tool handlers.
-
-Bounded environment-scoped delegation (launch a credential-free canary to call
-Cloud MCP) is an Environment Operations implementation detail, not a public
-adapter and not a generalized delegation framework. Launching that delegate is
-itself a secrets-and-egress grant and uses Agent Lifecycle policy.
-
-## Policy
-
-Keep one policy file, one tool allowlist, registration-time gating.
-
-| Addition | Shape | Default |
-|---|---|---|
-| `profiles.*.environments` | array of environment **names**, or bindings `{name, publicId, scope, repos}` | omitted / empty → no named environment may be targeted |
-| `activationEnabled` | boolean, same pattern as `deleteEnabled` | `false`; even `tools: ["*"]` does not register activate, deactivate, or rollback |
-
-Activation and rollback also require a caller-supplied `confirm: true` argument.
-That is confirmation, not a second permission model.
-
-Environment names match `env.name` exactly after trim. No case folding, no
-wildcard. Public environment ids are runtime identifiers, not policy keys.
-
-`deleteEnabled` continues to gate `destructiveHint` tools. Activation is a
-separate high-impact class so granting deletion does not grant promotion.
-
-Existing repository allowlists, `autoCreatePR` pinning, and credential
-exclusions (`envVars`, inline MCP servers) are unchanged.
-
-## SDK
-
-The server uses its HTTP client for API operations and has no `@cursor/sdk`
-dependency. Dated SDK coverage and environment/Build capability limits are
-recorded in [cursor-capabilities.md](./cursor-capabilities.md#cursorsdk-coverage).
-
-## Scenario walkthroughs
-
-Classifications below are current as of 2026-08-29. They are the implementation
-contract, not a hope that a later dashboard click will become an API.
-
-### Cold setup
-
-A caller wants a new or empty named environment to become the boot image for
-future agents.
-
-1. **inspect** — the delegated diagnostic returns identity, managed type,
-   version, and Build history, with active Build `readable: false` in that report.
-   Saved configuration and active boot selection have separate REST read tools. If no
-   environment exists yet, that is an inspect result, not a bootstrap from a
-   hardcoded repository.
-2. **validate** — local `.cursor/environment.json` or a proposed document.
-   Schema errors ≠ safety warnings ≠ capability limits.
-3. **synchronize** — database-managed: configured adapter Save or a dashboard Save
-   with version readback. Repository-file:
-   tell the caller to commit the file; this MCP does not git-push.
-4. **build** — after Save, Cursor may fire `CONFIG_CHANGE` itself. The MCP can
-   request a draft through REST. An owner can activate it separately. A
-   non-draft manual request returns `TRIGGER_BUILD`.
-5. **qualify** — wait for exact `buildId` terminal status, then the three
-   layers. `FAILED` stops the lifecycle; the prior active Build is not claimed
-   preserved because this qualification step does not read active state.
-6. **activate** — `ACTIVATE_BUILD` residual. `SUCCEEDED` is not activation.
-7. **verify** — re-inspect and read active boot selection separately. Do not
-   infer active-state invariance from a draft Build result.
-
-No customer name, repository, or bootstrap script is in this path.
-
-### Warm launch
-
-An allowed named environment already exists.
-
-1. `cursor_create_agent` sends `env: { type: "cloud", name }` and omits explicit repositories.
-2. Read back the attached environment name **and** repositories. Enforce both
-   allowlists. Treat this as a secrets-and-egress grant.
-3. Follow-up eligibility uses agent status (`IDLE` / `ACTIVE`, not `ARCHIVED`)
-   plus run terminal state. `IDLE` is not `FINISHED`.
-4. `environment-info.build.buildId` is this run's boot provenance. It is not
-   proof of the environment-wide active Build.
-
-Repository-mode launch remains the same `cursor_create_agent` path and now accepts
-multiple repository entries. The create response must read back the exact requested set.
-
-### Failed Build
-
-1. Trigger (draft) or observe a `CONFIG_CHANGE` / recurring row.
-2. Monitor the exact `buildId` until `FAILED` (or `SKIPPED`).
-3. Surface `failureType` when present. Do not activate. Do not retry the
-   trigger. Do not claim the previous active Build is still active; report
-   active state unverified.
-4. Logs, if fetched, go through the untrusted / byte-cap path. Mid-flight logs
-   may be empty; that is not a fetch error.
-
-### Cancellation
-
-- **Run:** `cursor_cancel_run` remains the proven request. Confirm with
-  `cursor_get_run`. A 200 is not `CANCELLED`.
-- **Build:** `cursor_list_owner_actions` returns the `CANCEL_BUILD` row. Required
-  readback is that Build's row in a terminal cancelled status. The row exists so
-  the capability stays addressable when a later authority appears; a verb that
-  could only ever answer "do it in the dashboard" was removed.
-
-### Activation
-
-Caller supplies exact `environmentPublicId`, exact `buildId`, and `confirm: true`.
-
-Refuse as a client error if the Build is failed, skipped, in progress, draft,
-in the wrong environment, or otherwise unqualified. If it *would* be eligible,
-return `ACTIVATE_BUILD` with `activeBuildReadable: false` and
-`expectedActiveBuildId: null`. Do not call the dashboard. Do not treat
-`isDraft: false` on a host row as a proven activate verb.
-
-### Rollback
-
-Caller supplies the predecessor `buildId` they want to become active. This MCP
-does not remember a predecessor across calls.
-
-Same eligibility checks as activate. Residual is `ROLLBACK_BUILD` with
-`supersededBuildId` and a null proven-active predecessor. Never offer
-`RESTORE_ENVIRONMENT_VERSION` as an equivalent option in the same result:
-Restore changes saved Install/Start and may mint a new Build.
-
-## Out of scope
-
-- Persistent workflow or mutation-receipt storage.
-- Generalized authorization beyond the policy file.
-- Browser, cookie, or CSRF integration.
-- Guessed API-key environment/Build routes.
-- Wholesale `@cursor/sdk`.
-- Hardcoded customer, repository, environment, runtime, or CLI lists.
-- Secret values, Slack, Cursor Origin, self-hosted fleets, billing admin.
-- Treating the dashboard host surface as a supported backend.
-
-## Key decisions
-
-1. **Public surface is four Cursor domains**, not transports. Tool names survive
-   an internal integration change.
-2. **Four resources only** at the start. Snapshots are fields or operation
-   results. Qualification and mutation outcomes are not stored.
-3. **Atomic tools first.** Composition is optional and later.
-4. **Manual-only is still a capability.** Required mutations always exist as
-   tools that fail closed with a residual.
-5. **No adapter until two proven paths exist.** One client, plus residuals, plus
-   later bounded Cloud MCP delegation as an implementation detail.
-6. **Policy grows an environment allowlist and `activationEnabled`.** The tool
-   allowlist stays the only permission list.
-7. **Shared HTTP client.** API operations use consistent authentication, retries,
-   timeouts, origin checks, and parsing.
-8. **Fail closed on unreadable active Build.** A future activate verb without
-   read-your-write is not implementable.
-9. **Preserve transport invariants** (origin, budget, write retry, loose
-   schemas, untrusted envelope) for every new operation.
-10. **No customer-specific bootstrap.** Inspect/validate/synchronize/build work
-    from caller-supplied identifiers and local files.
-
-
-### Late environment discovery
+## Late environment discovery
 
 A repository launch can inherit a prepared environment and its secrets even when
 POST readback omits the environment. `targetVerified` confirms the requested

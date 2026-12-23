@@ -2,30 +2,23 @@
 
 `cursor_export_run` writes one terminal run's complete SSE replay to a local file,
 verbatim, and derives two sidecars from it: a structured tool-call index and a
-readable terminal log. It exists because `cursor_tail_run` deliberately cannot do
-this — that tool is a bounded excerpt for live monitoring (1 MiB, 200 events, text
-into the caller's context), and recovering one multi-megabyte run through it takes
-dozens of calls and puts the whole run in the model's context. Nothing about the
-tail tool changes here.
+readable terminal log. `cursor_tail_run` returns only a bounded excerpt for live
+monitoring (1 MiB and 200 events, as text in the caller's context), so it cannot
+recover a long run.
 
-This document is the contract, decided before implementation, for the three
-questions the export raises: who authorizes the disk writes, where the exported
-bytes stop, and what a second call does.
+This contract covers who authorizes the disk writes, where the exported bytes
+stop, and what a second call does.
 
 ## 1. Authorization: two explicit operator acts, never `read:*`
 
-The tool reads Cursor state, so its Cursor-side risk is a read — but it creates
-persistent local files, and no read grant in this server has ever implied that.
-So it is not annotated `READ`, and it is not covered by `read:*`.
+The tool only reads from Cursor, but it creates persistent local files, and
+`read:*` never grants local writes. It carries `LOCAL_WRITE`:
 
-It carries `LOCAL_WRITE` (`readOnlyHint: false`, `destructiveHint: false`,
-`idempotentHint: false`, `openWorldHint: true`). The hints are load-bearing in two
-directions: `readOnlyHint: false` is what keeps `read:*` and no-policy read-only
-mode from granting it, and `destructiveHint: false` is honest — an export creates
-files and never removes or replaces one, so it must not be pushed behind
-`deleteEnabled`, which is the gate for permanent deletion of cloud state.
-`idempotentHint: false` is the truth from section 3: a second identical call does
-not repeat quietly, it refuses.
+- `readOnlyHint: false` keeps `read:*` and no-policy read-only mode from granting it.
+- `destructiveHint: false`, because an export never removes or replaces a file. It
+  does not need `deleteEnabled`, which gates permanent deletion of cloud state.
+- `idempotentHint: false`, because a second identical call is refused. See section 3.
+- `openWorldHint: true`, because it calls Cursor.
 
 Registration requires **both** of:
 
@@ -39,11 +32,6 @@ Missing either one means the tool is never registered: it does not appear in
 `tools/list` and cannot be called. A relative or empty root is refused — from the
 policy file at startup, so a typo cannot silently widen or narrow anything, and
 from the environment by declining to register plus one warning on stderr.
-
-A separate `exportEnabled` switch was considered and rejected. It would be a third
-gate over the same decision the two above already express, and the operator act
-that actually matters — naming a directory this server may write into — has no
-default and cannot be arrived at by accident.
 
 Agent-scope checks are identical to every other Cursor read: `scope.assert` on the
 agent id before anything else, so a profile's repository allowlist governs which
@@ -261,5 +249,4 @@ redaction and is not treated as any.
 expected byte, event and tool-call counts. The generator invents every payload
 value and uses explicit synthetic tool mixes. Coverage includes interleaved calls,
 duplicate event IDs, incomplete calls, malformed tool payloads, and a seeded fake
-credential that must stay out of tool responses. No private replay or campaign
-measurements are included.
+credential that must stay out of tool responses.

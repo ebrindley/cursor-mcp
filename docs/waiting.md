@@ -7,8 +7,7 @@ to reconcile accepted work.
 
 `src/wait.ts` owns deadline scopes, bounded observation, cancellable sleep,
 monotonic clocks, and disposable scheduling. `src/request-context.ts` carries
-the request signal, scope, and progress reporter. No production dependency or
-persistent job registry is added.
+the request signal, scope, and progress reporter.
 
 ## Rules
 
@@ -115,20 +114,3 @@ observation stop. Terminal wrappers allow five seconds to serialize known
 results. Accepted terminal RPCs keep their original ten-second owner window;
 this does not extend the RPC deadline. Delegate archival runs independently
 with a five-second allowance and does not delay the collected report.
-
-## Migration and validation
-
-The shared mechanics cover request/HTTP, CLI and local I/O, run/Build/delegated
-observation, activity/export, terminal transport and owners, bulk/lifecycle,
-progress, and developer probes. Deliberate fixture timers and third-party SDK
-internals stay outside the migration. Wall-clock preview and persisted backoff
-values remain wall-clock values.
-
-Focused tests exercise depleted budgets, ignored cancellation, late settlement,
-independent owners, zero waits, partial output, and publication uncertainty.
-The existing CI remains the release gate; no parallel timeout gate is added.
-
-The migration replaces 27 direct timing sites with one shared scheduler and one
-installer process-boundary watchdog. The terminal completion-versus-stream-loss
-race remains event multiplexing. CLI duration settings increase from one to two;
-retry authority, tool permissions, and CI gates remain unchanged.
