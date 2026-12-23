@@ -3,6 +3,11 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.30.1
+
+The startup warnings for a 0.20 policy no longer say that support ends with 0.24.x. The
+server still accepts the old settings and tool names.
+
 ## 0.30.0
 
 `cursor_trigger_build` with `kind: "manual"` and a `cursor_save_environment` call with nothing

@@ -369,7 +369,7 @@ export function bulkSettings(policy: Policy): BulkSettings {
   return policy.bulk ?? BulkSchema.parse({});
 }
 
-/** Tool names that moved to `cursor_vm_*` in 0.21.0; accepted in profiles with a warning through 0.24.x. */
+/** Tool names that moved to `cursor_vm_*` in 0.21.0; still accepted in profiles, with a warning. */
 const LEGACY_TOOL_NAMES: Readonly<Record<string, string>> = {
   cursor_terminal_status: "cursor_vm_status",
   cursor_terminal_wake: "cursor_vm_wake",
@@ -441,7 +441,7 @@ export function normalizeLegacyPolicy(
     else policy.terminal = rest;
     warn(
       `policy: terminal.${present.join(", terminal.")} moved to the vm block in 0.21.0 ` +
-        "(inputRoot is vm.files.inputRoot); the legacy form is accepted through 0.24.x",
+        "(inputRoot is vm.files.inputRoot); the legacy form still loads",
     );
   }
 
@@ -465,7 +465,7 @@ export function normalizeLegacyPolicy(
       warn(
         "policy: renamed tools in profiles: " +
           [...renamed].map((old) => `${old} -> ${LEGACY_TOOL_NAMES[old]}`).join(", ") +
-          "; old names are accepted through 0.24.x",
+          "; old names are still accepted",
       );
     }
     policy.profiles = profiles;
