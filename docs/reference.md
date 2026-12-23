@@ -506,9 +506,10 @@ this server never performs them and never accepts a value, so the write row stay
   included, is left out whole and the returned `nextCursor` fetches it again. A stopped read
   reports `inventory.complete: false`, `stoppedBecause` (`page_cap`, `time_budget`,
   `size_budget`, `cursor_repeat`, or `interrupted`), and `nextCursor`; pass it back as `cursor`
-  with the same scope arguments to continue. If the first page alone is over budget (a long
-  team or environment list, which is not paginated), a prefix is returned with
-  `inventory.omitted` counting the versions that did not fit. A page-1 failure is an error,
+  with the same scope arguments to continue. If the first page alone is over budget, a prefix is
+  returned with `inventory.omitted` counting the versions that did not fit. That can happen with
+  a long environment list, which Cursor returns in one page, or a long team list, which Cursor
+  can page but this server requests whole. A page-1 failure is an error,
   not a partial list. If `maxResponseBytes` cannot hold even an empty inventory, the result is a
   short statement to that effect with no inventory.
 - Documented refusals are capability results, not errors, and carry `apiErrorCode`:
