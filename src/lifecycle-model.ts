@@ -282,7 +282,10 @@ export function ownerActionResidual(args: {
       "No authoritative active-Build read exists, so a predecessor cannot be proven";
   }
 
-  return residual;
+  // Identifiers before prose: a small response budget is spent in key order, and a
+  // shortened version ID would read as a different version.
+  const { reason, requiredReadback, nextSteps, ...identity } = residual;
+  return { ...identity, reason, requiredReadback, nextSteps };
 }
 
 /** Current-run / boot provenance is not the environment's active Build. */

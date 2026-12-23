@@ -274,6 +274,19 @@ const RESULT_OUT = {
   activeBuild: Block.optional(),
 };
 
+/** Owner guidance a tool returns as an error. A client that checks output rejects undeclared fields. */
+const OWNER_ACTION_OUT = {
+  action: z.string().optional(),
+  authority: z.string().optional(),
+  environmentPublicId: z.string().optional(),
+  environmentVersionPublicId: z.string().optional(),
+  reason: z.string().optional(),
+  requiredReadback: z.string().optional(),
+  nextSteps: z.array(z.string()).optional(),
+  activeBuildReadable: z.boolean().optional(),
+  expectedActiveBuildId: z.string().nullable().optional(),
+};
+
 export interface DelegationOut {
   agentId: string;
   runId: string;
@@ -877,7 +890,7 @@ export function registerEnvironmentOperationTools(
       },
       outputSchema: {
         ...RESULT_OUT,
-        authority: z.literal("api-key").optional(),
+        ...OWNER_ACTION_OUT,
         trigger: Block.optional(),
         build: Block.optional(),
         monitor: Block.optional(),
@@ -1140,6 +1153,7 @@ export function registerEnvironmentOperationTools(
       },
       outputSchema: {
         ...RESULT_OUT,
+        ...OWNER_ACTION_OUT,
         verification: Block.optional(),
         result: Block.optional(),
       },

@@ -836,6 +836,32 @@ describe("cursor_trigger_build", () => {
     expect(starts).toEqual([]);
   });
 
+  it.each([
+    ["cursor_trigger_build", { environment: ENV_NAME, kind: "manual" }],
+    ["cursor_save_environment", { environmentJsonPath: null, environmentVersionPublicId: "ver-1" }],
+    ["cursor_save_environment", { environmentJsonPath: ".cursor/environment.json" }],
+    ["cursor_save_environment", {}],
+  ])("delivers %s owner guidance to a client that checks declared output", async (name, args) => {
+    const client = await connect(WRITE, reporting({ mission: "inspect" }).runner);
+    await client.listTools();
+    const result = await client.callTool({ name, arguments: { environmentPublicId: ENV_ID, ...args } });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toHaveProperty("nextSteps");
+  });
+
+  it("keeps the owner guidance identifiers whole under the smallest response budget", async () => {
+    const identity = {
+      environmentPublicId: "env-12345678-1234-1234-1234-123456789abc",
+      environmentVersionPublicId: "ver-12345678-1234-1234-1234-123456789abc",
+    };
+    const client = await connect({ ...WRITE, maxResponseBytes: 1_024 }, reporting({ mission: "inspect" }).runner);
+    await client.listTools();
+    const result = await client.callTool({ name: "cursor_save_environment", arguments: {
+      ...identity, environmentJsonPath: null,
+    } });
+    expect(result.structuredContent).toMatchObject(identity);
+  });
+
   it("refuses a host-wide manual Build before launching anything", async () => {
     const { runner, starts } = reporting({ mission: "trigger-build" });
     const result = await invoke(WRITE, runner, "cursor_trigger_build", {

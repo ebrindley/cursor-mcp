@@ -1298,6 +1298,24 @@ docs, tests, and refactors bump nothing. The bump lands in the same commit as th
 a machine tracking the branch tip never runs a mislabeled build. Published release tags
 use `v0.x.y`, with release notes describing incompatible changes and policy updates.
 
+### Changes in 0.30.0
+
+`cursor_trigger_build` with `kind: "manual"` and a `cursor_save_environment` call with nothing
+it can save now declare the fields of the owner guidance they return: `action`, `authority`,
+`nextSteps` and related details. A client that checks declared output used to reject that
+answer and show a schema error instead. Three smaller corrections came in 0.29.1 to 0.29.3:
+
+- 0.29.1: the documentation, tool descriptions and refusal no longer say that a `prUrl`
+  launch works on the pull request's own branch, and explain how to update a pull request.
+  Which launches are accepted is unchanged.
+- 0.29.2: `cursor_get_environment_configuration` lists an environment's repository file as
+  an unread candidate, and Cursor's saved copy as a separate `database` candidate. The digest
+  was attributed to the file before, so a caller that reads the first candidate's digest must
+  now read the `database` one.
+- 0.29.3: when a run's branch list exceeds the response budget, `cursor_wait_run` returns
+  the result instead of an error. It and `cursor_get_run` now shorten the list by whole
+  entries, because a pull request link cut short can name a different pull request.
+
 ### Changes in 0.29.0
 
 This version covers REST environment creation, saving, Build settings and deletion,
