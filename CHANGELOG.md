@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.31.0
+
+When a VM keep-awake request returns HTTP 429, clients can read the operation,
+reason and available retry and quota counters from `_meta["cursor/keepAwake"]`.
+The tool still reports an error and sends no automatic second run.
+
 ## 0.30.1
 
 The startup warnings for a 0.20 policy no longer say that support ends with 0.24.x. The

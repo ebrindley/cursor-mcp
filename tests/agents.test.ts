@@ -4402,6 +4402,36 @@ describe("cursor_vm_keep_awake", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["rate_limit_exceeded", "rate-limited"],
+    ["usage_limit_exceeded", "usage-limited"],
+    ["unexpected", "unknown"],
+  ])("keeps safe %s diagnostics separate from the error text without retrying", async (code, reason) => {
+    api({ post: () => new Response(JSON.stringify({ error: { code, message: "untrusted body" } }), {
+      status: 429,
+      headers: { "Retry-After": "42", "X-RateLimit-Limit": "30", "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "123456", "X-Private": "private" },
+    }) });
+    const result = await keepAwake(await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready));
+    expect(result.isError).toBe(true);
+    expect(result._meta?.["cursor/keepAwake"]).toEqual({
+      status: 429, operation: "create-run", reason, retryAfterMs: 42000, limit: 30, remaining: 0, reset: 123456,
+    });
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("reports a scope read limit before submission and ignores malformed counters", async () => {
+    fetchImpl.mockImplementation(async () => new Response("busy", {
+      status: 429, headers: { "Retry-After": "20", "X-RateLimit-Remaining": "-1", "X-RateLimit-Limit": "1.5" },
+    }));
+    const client = await connect(fetchImpl, policy(["cursor_vm_keep_awake"], ["ExampleOrg/ExampleRepo"]), true);
+    const result = await keepAwake(client);
+    expect(result._meta?.["cursor/keepAwake"]).toEqual({
+      status: 429, operation: "scope-read", reason: "unknown", retryAfterMs: 20000,
+    });
+    expect(posts()).toHaveLength(0);
+  });
+
   it("surfaces any other creation error unchanged and never retries it", async () => {
     api({ post: () => json({ error: { code: "forbidden", message: "no" } }, 403) });
     const client = await connectKeepAwake(policy(["cursor_vm_keep_awake"]), ready);

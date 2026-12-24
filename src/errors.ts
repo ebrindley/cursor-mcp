@@ -21,6 +21,8 @@ export class CursorApiError extends Error {
      * callers read it, so it is never overwritten by a verdict we derived.
      */
     readonly classification?: ErrorClassification,
+    /** Only numeric counters, never the response headers themselves. */
+    readonly rateWindow?: { limit?: number; remaining?: number; reset?: number },
   ) {
     super(message);
     this.name = "CursorApiError";
@@ -43,6 +45,7 @@ export class CursorUsageExhaustedError extends CursorApiError {
       upstream.code,
       upstream.retryAfterMs,
       "usage-limited",
+      upstream.rateWindow,
     );
     this.name = "CursorUsageExhaustedError";
   }

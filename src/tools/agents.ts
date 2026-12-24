@@ -84,7 +84,7 @@ import {
 import { capBytes, sanitize } from "../untrusted.js";
 import { CANCEL, CREATE, READ } from "./annotations.js";
 import { defineTool } from "./register.js";
-import { fitsStructuredResponse, ok, sanitizeDeep, structuredCost, type FencedField } from "./result.js";
+import { fitsStructuredResponse, keepAwakeLimit, ok, sanitizeDeep, structuredCost, type FencedField } from "./result.js";
 import type { TerminalStatusProbe } from "./terminal.js";
 
 const SteerResponse = z.discriminatedUnion("delivery", [
@@ -1620,6 +1620,8 @@ export function registerAgentTools(
           refusal = "already_active";
         } else if (error instanceof CursorApiError && error.status === 409 && error.code === "agent_archived") {
           refusal = "agent_archived";
+        } else if (error instanceof CursorApiError && error.status === 429) {
+          return keepAwakeLimit(error, policy, sending);
         } else {
           throw error;
         }

@@ -286,6 +286,22 @@ export function ok(args: {
   return { content, structuredContent: out };
 }
 
+/** Keep scheduling data out of the fenced body, which clients can truncate. */
+export function keepAwakeLimit(error: CursorApiError, policy: Policy, sending: boolean): ToolResult {
+  const result = fail(error, policy);
+  const retry = error.retryAfterMs;
+  result._meta = {
+    "cursor/keepAwake": {
+      status: error.status,
+      operation: sending ? "create-run" : "scope-read",
+      reason: error.classification ?? "unknown",
+      ...(Number.isSafeInteger(retry) ? { retryAfterMs: retry } : {}),
+      ...error.rateWindow,
+    },
+  };
+  return result;
+}
+
 /**
  * A failed result.
  *

@@ -570,6 +570,7 @@ export class CursorClient {
           code,
           retryAfterMs(response.headers.get("retry-after")),
           classification,
+          response.status === 429 ? rateWindow(response.headers) : undefined,
         );
       }
 
@@ -711,6 +712,15 @@ function retryAfterMs(header: string | null): number | undefined {
   if (Number.isNaN(date)) return undefined;
   // A date already in the past legitimately means "retry now".
   return Math.max(date - Date.now(), 0);
+}
+
+function rateWindow(headers: Headers) {
+  const counts: NonNullable<CursorApiError["rateWindow"]> = {};
+  for (const key of ["limit", "remaining", "reset"] as const) {
+    const raw = headers.get("x-ratelimit-" + key);
+    if (raw !== null && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw))) counts[key] = Number(raw);
+  }
+  return counts;
 }
 
 const DELAY_SECONDS = new RegExp("^\\d+$");
