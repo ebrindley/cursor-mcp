@@ -8,6 +8,7 @@ import { currentRequestScope } from "../request-context.js";
 import { sanitize, wrap } from "../untrusted.js";
 import { READ } from "./annotations.js";
 import { defineTool } from "./register.js";
+import { changeInput, changeOutput, readChanges } from "./changes.js";
 import { fitsStructuredResponse, ok } from "./result.js";
 
 const agentId = z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/);
@@ -229,5 +230,15 @@ export function registerExperimentalReads(server: McpServer, policy: Policy,
       return startup(await authorized(args.agentId), args, policy);
     },
   })) names.push(startupName);
+  const changesName = "cursor_agent_changes";
+  if (grants.changes && isToolAllowed(profile, changesName, false) && defineTool(server, policy, profile, {
+    name: changesName,
+    config: {
+      title: "Experimental agent changes",
+      description: "List reported changes, or request hunks for one exact path. Use expectedHash from the summary to reject a stale selection. Patch text may contain sensitive code.",
+      annotations: READ, inputSchema: changeInput, outputSchema: changeOutput,
+    },
+    handler: async (args: z.infer<typeof changeInput>) => readChanges(await authorized(args.agentId), args, policy),
+  })) names.push(changesName);
   return names;
 }

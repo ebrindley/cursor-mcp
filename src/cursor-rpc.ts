@@ -14,10 +14,10 @@ export function postCursorJson(fetcher: typeof fetch, path: string, token: strin
 }
 
 type ReadMethod = "GetMachineResourceUsage" | "GetBackgroundComposerTimings" | "GetBackgroundComposerInfo"
-  | "GetMachine" | "GetCursorFilesUrl";
+  | "GetMachine" | "GetCursorFilesUrl" | "GetBackgroundComposerChangesHash" | "GetOptimizedDiffDetails";
 type Failure = "unauthenticated" | "forbidden" | "unsupported" | "unavailable" | "rate_limited"
   | "invalid_response" | "too_large" | "deadline" | "cancelled" | "asleep" | "not_ready" | "worker_offline"
-  | "machine_changed" | "unsupported_file_endpoint";
+  | "machine_changed" | "unsupported_file_endpoint" | "changes_moved";
 
 /** Only fixed labels cross the tool boundary. Connect details and fetch errors may contain credentials. */
 export class ReadFailure extends Error {

@@ -16,7 +16,7 @@ const policy = (tools: string[], experimental?: object) => PolicySchema.parse({
   defaultProfile: "p", profiles: { p: { tools, repos: ["acme/app"], experimental } }, maxResponseBytes: 1024,
 });
 
-function fixture(p: Policy, routes: Record<string, Response> = {}, readback = agent) {
+function fixture(p: Policy, routes: Record<string, Response | Response[]> = {}, readback = agent) {
   const server = new McpServer({ name: "test", version: "1" });
   const api = new CursorClient({ apiKey: "offline-key", fetchImpl: async (url, init) => {
     expect(init?.method).toBe("GET");
@@ -32,7 +32,8 @@ function fixture(p: Policy, routes: Record<string, Response> = {}, readback = ag
     const exchange = op === "exchange_user_api_key";
     expect(new Headers(init?.headers).get("authorization")).toBe(exchange ? "Bearer offline-key" : "Bearer private-access");
     if (exchange) return Response.json({ accessToken: "private-access" });
-    const response = routes[op];
+    const replies = routes[op];
+    const response = Array.isArray(replies) ? replies.shift() : replies;
     if (!response) throw new Error("Unexpected private route with private-access");
     return response;
   });
@@ -189,4 +190,63 @@ it("stops an idle log stream on the requested deadline without retrying it", asy
   expect(result.structuredContent).toMatchObject({ stoppedBy: "deadline", events: 0 });
   expect(f.fetcher).toHaveBeenCalledTimes(2);
   expect(cancel).toHaveBeenCalledOnce();
+});
+
+const changes = "cursor_agent_changes";
+const grantChanges = policy(["*"], { changes: true });
+const edited = { from: "old.ts", to: "new.ts", added: 2, removed: 1, beforeFileContents: "secret-field",
+  chunks: [{ lines: ["-old", "+new", "+next"], oldStart: 3, oldLines: 1, newStart: 3, newLines: 2 }] };
+const others = [{ to: "added.ts", chunks: [{ content: "+secret-field" }] }, { from: "deleted.ts", to: "/dev/null" }];
+function changeClient(diffs: object[], after = "v1") {
+  return fixture(grantChanges, {
+    GetBackgroundComposerChangesHash: [Response.json({ hash: "v1" }), Response.json({ hash: after })],
+    GetOptimizedDiffDetails: Response.json({ diff: { diffs, fileContentsOmitted: true },
+      submoduleDiffs: [{ relativePath: "secret-field" }] }),
+  });
+}
+
+it("projects metadata by default and only selected hunks by exact name", async () => {
+  expect(fixture(policy(["read:*"], { changes: true })).names).not.toContain(changes);
+  expect(fixture(policy(["*"])).names).not.toContain(changes);
+  const summary = await changeClient([edited, ...others]).call(changes);
+  expect(summary.structuredContent).toMatchObject({ hash: "v1", fileCount: 3, submodulesOmitted: 1,
+    files: [{ kind: "renamed", path: "new.ts", previousPath: "old.ts", additions: 2, deletions: 1 },
+      { kind: "added" }, { kind: "deleted" }] });
+  expect(JSON.stringify(summary)).not.toContain("+new");
+  const f = changeClient([edited, ...others]);
+  const choice = await f.call(changes, { path: "new.ts", expectedHash: "v1" });
+  expect(choice.structuredContent).toMatchObject({ patchStatus: "included",
+    patch: expect.stringMatching(/CURSOR_UNTRUSTED.*@@ -3,1 \+3,2 @@.*\+next/s) });
+  expect(JSON.parse(String(f.fetcher.mock.calls[2]![1]?.body))).toEqual({ bcId: id, excludeBeforeAfterDiffs: true });
+});
+
+it("resumes bounded summaries only against the same file inventory", async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => ({ to: "path-" + i }));
+  const first = await changeClient(rows).call(changes);
+  const page = first.structuredContent as { nextCursor: string; files: object[] };
+  expect(page.nextCursor).toBeTruthy();
+  const next = await changeClient(rows).call(changes, { cursor: page.nextCursor });
+  expect(next.structuredContent).toHaveProperty("files.0.path", "path-" + page.files.length);
+  expect((await changeClient(rows.slice(1)).call(changes, { cursor: page.nextCursor })).isError).toBe(true);
+});
+
+it("drops stale observations and refuses an ambiguous selection", async () => {
+  const moved = await changeClient([edited], "v2").call(changes);
+  expect(moved.isError).toBe(true);
+  expect(JSON.stringify(moved)).not.toContain("new.ts");
+  const stale = changeClient([edited]);
+  expect((await stale.call(changes, { path: "new.ts", expectedHash: "old" })).isError).toBe(true);
+  expect(stale.fetcher).toHaveBeenCalledTimes(2);
+  expect((await changeClient([edited, edited]).call(changes, { path: "new.ts" })).isError).toBe(true);
+});
+
+it.each([
+  { from: ".env", content: "secret-field", status: "redacted" },
+  { from: "new.ts", content: "Bearer private-access", status: "redacted" },
+  { from: "new.ts", content: "", status: "unavailable" },
+  { from: "new.ts", content: "x".repeat(2048), status: "truncated" },
+])("reports $status patch evidence", async ({ from, content, status }) => {
+  const result = await changeClient([{ from, to: "new.ts", chunks: [{ content }] }]).call(changes, { path: "new.ts" });
+  expect(result.structuredContent).toHaveProperty("patchStatus", status);
+  if (status !== "truncated") expect(result.structuredContent).not.toHaveProperty("patch");
 });

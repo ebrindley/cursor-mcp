@@ -345,6 +345,7 @@ The key is read from the environment only.
 | `cursor_tail_agent` | [Bounded activity across runs](streaming.md#activity-across-runs) via `GET /v1/agents/{id}/stream` | |
 | `cursor_vm_resource_usage` | [Experimental resource samples](#experimental-reads) for an existing managed agent | |
 | `cursor_agent_startup` | [Experimental timing, boot information and setup logs](#experimental-reads) | |
+| `cursor_agent_changes` | [Experimental file summaries and selected patches](#experimental-reads) | |
 | `cursor_export_run` | `GET /v1/agents/{id}/runs/{runId}` then `.../stream`, whole replay to disk | yes, writes local files; needs a configured export root |
 | `cursor_get_usage` | `GET /v1/agents/{id}/usage` | |
 | `cursor_list_artifacts` | `GET /v1/agents/{id}/artifacts` | |
@@ -656,6 +657,20 @@ For [experimental direct downloads](terminal.md#experimental-single-file-downloa
 set `experimental.directDownloads` to an object containing a compatible Cursor
 `commit`. This changes no existing download unless the caller explicitly
 selects `transport: "direct"`. The normal VM and file grants still apply.
+
+Grant `experimental.changes: true` and `cursor_agent_changes` to read a
+summary of the changes Cursor reports for `agentId`. Follow `nextCursor` as
+`cursor` with the same agent. A changed file inventory invalidates a split page.
+To request patch text, send one exact `path` from the summary with the
+`expectedHash` from its `hash` field. A rename uses the new path. A deletion
+uses the old path. The tool checks the hash around each read and discards a
+moving result. This is a point-in-time observation, not a complete Git audit.
+
+The tool requests no full file copies. `patchStatus` distinguishes included,
+truncated, unavailable and redacted hunks. It withholds patches for known
+secret paths, including rename sources. Submodule bodies are excluded and
+counted in `submodulesOmitted`. Diff text can contain sensitive code. Grant
+access only to clients allowed to receive it.
 
 ### Environment inspection
 

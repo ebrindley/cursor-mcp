@@ -164,6 +164,7 @@ export const ProfileSchema = z
     experimental: z.strictObject({
       vmResources: z.boolean().optional(),
       startup: z.boolean().optional(),
+      changes: z.boolean().optional(),
       directDownloads: z.union([z.literal(false), z.strictObject({
         commit: z.string().regex(/^[a-f0-9]{40}$/),
       })]).optional(),
