@@ -362,7 +362,7 @@ The key is read from the environment only.
 | `cursor_get_environment_configuration` | `GET /v1/environments/{id}` | |
 | `cursor_list_environment_history` | `GET /v1/environments/{id}/history` | |
 | `cursor_publish_environment` | configured Cursor CLI | yes, creates one pull request after preview and confirmation |
-| `cursor_inspect_environment` | delegated run in the named environment | yes, it launches one |
+| `cursor_inspect_environment` | [Saved environment and Builds](#environment-inspection) via REST, or an explicitly requested runtime diagnostic | only a new `mode: "runtime"` request launches a paid agent |
 | `cursor_list_builds` | `GET /v1/environments/{id}/builds` | no |
 | `cursor_get_build` | `GET /v1/environments/{id}/builds/{buildId}` | no |
 | `cursor_get_active_build` | `GET /v1/environments/{id}/builds/active` | no |
@@ -588,8 +588,30 @@ buffered from earlier pages. A
 `resume` handle from the old delegated read returns `DELEGATION_RETIRED` with its
 agent and run ids; nothing is launched, read, or cancelled.
 
+### Environment inspection
+
+`cursor_inspect_environment` defaults to `mode: "saved"`. It needs the existing
+inspection grant (by name or `*`) and an allowed environment. Neither `read:*`
+nor a missing policy grants it. A failed saved read never starts a paid run.
+
+| Field | Saved inspection via public API | Explicit runtime inspection |
+|---|---|---|
+| Identity | Checks the exact name, ID, owner and repository grants. `identityGate` reports whether a declared or pinned ID matched. | Compares the delegate's report with the declared or pinned ID. |
+| Version | `versionId` of the saved copy, when present | `environmentVersionPublicId` reported in the run |
+| Management and configuration | `managedAs` and saved-copy readability. An indicated repository file is not read. Use the configuration tool for digests and settings. | `environmentJsonPath` and the delegate's view of readability |
+| Build rows | ID, status, trigger, draft flag, failure and timing when available | Can also include internal version and snapshot identifiers |
+| Pagination | `page.nextCursor` for the same target, filters, limit and page count | Separate Cloud MCP cursors. Keep the original mode. |
+| Active Build | Current selection or default image if `cursor_get_active_build` is granted | Unreadable on this authority |
+| Boot Build and snapshot | Unknown. Current selection can differ from the one an earlier VM used. | `currentRunBuildId` and `currentRunSnapshotId` when reported |
+| Snapshot update authority and deletion | No inference from saved configuration or access errors | Reported when available |
+| Delegation | No handle | `resume` observes an existing diagnostic, including older handles in the same server process |
+
+Use `mode: "runtime"` for the boot evidence of a new paid diagnostic.
+`waitMs` controls only delegated observation. Use `cursor_qualify_environment`
+for an explicit paid check of the working shell, commands and tool versions.
+
 **Delegated environment diagnostics launch paid cloud work.**
-Inspection and qualification use a bounded agent mission
+Runtime inspection and qualification use a bounded agent mission
 in the selected environment. Saved-environment catalog/configuration/history, Build
 list/get/active reads, and Build logs use REST without launching an agent. Each delegated launch is a
 secrets-and-egress grant: the environment must be listed under `profiles.*.environments`,

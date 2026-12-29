@@ -31,13 +31,17 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AgentScope } from "../agent-scope.js";
-import { CursorCancelledError, type CursorClient } from "../client.js";
+import { CursorCancelledError, seg, type CursorClient } from "../client.js";
+import { environmentRepositoryVisibility, resolveEnvironmentTarget } from "../environment-api.js";
+import { ActiveBuildSchema, BuildPageSchema, publicBuildView } from "../public-build.js";
+import { managedAsFromPath } from "../lifecycle-model.js";
+import { fitInventoryPage, inventoryPosition } from "./inventory-page.js";
 import { createPersonal, deletePersonal, type CreateRequest } from "../rest-environments.js";
 import { RestChanges, saveEnvironmentRest } from "../rest-save.js";
 import { DraftRefs, startDraftBuild, startRebuild } from "../draft-build.js";
 import { USAGE_LIMITED_CLASS } from "../api-errors.js";
 import type { Policy } from "../config.js";
-import { activeProfile } from "../config.js";
+import { activeProfile, isToolAllowed } from "../config.js";
 import { cursorCliRunner, type CliRunner } from "../cursor-cli.js";
 import {
   BUILD_STATUS_FILTERS,
@@ -270,7 +274,7 @@ const RESULT_OUT = {
   identityGate: z.string().optional(),
   declaredEnvironmentPublicId: z.string().optional(),
   reportedEnvironmentPublicId: z.string().optional(),
-  /** Always `{ readable: false }` today, and never omitted: see the reason field. */
+  /** Only saved inspection can read the current selection. */
   activeBuild: Block.optional(),
 };
 
@@ -600,6 +604,73 @@ function assertPublicVersionId(value: string | undefined, field: string): void {
   }
 }
 
+interface Inspection {
+  environment: string;
+  environmentPublicId?: string;
+  mode?: "saved" | "runtime";
+  statuses?: string[];
+  limit?: number;
+  cursor?: string;
+  pages?: number;
+  resume?: { agentId: string; runId: string };
+  waitMs?: number;
+}
+
+async function inspectSaved(client: CursorClient, policy: Policy, call: Inspection, declared?: string) {
+  const profile = activeProfile(policy);
+  const env = await resolveEnvironmentTarget(client, profile, call);
+  if (env.name !== call.environment.trim()) throw new PolicyError("Environment name could not be verified.");
+  const path = `/v1/environments/${seg(env.id)}/builds`;
+  const activeBuild = isToolAllowed(profile, "cursor_get_active_build", true)
+    ? { readable: true, ...await client.get(path + "/active", ActiveBuildSchema) }
+    : { readable: false, reason: "Active Build read is outside the profile." };
+  const environment = {
+    environmentPublicId: env.id, name: env.name, owner: env.owner, trust: "api-key",
+    ...(env.versionId && { versionId: env.versionId }),
+    managedAs: managedAsFromPath(env.repoFile?.path ?? (env.environmentJson === undefined ? undefined : null)),
+    configuration: env.environmentJson === undefined ? "unknown" : "readable",
+  };
+  const limit = call.limit ?? 25, pages = call.pages ?? 1;
+  const position = inventoryPosition("inspection", call.cursor);
+  const visible = environmentRepositoryVisibility(profile, env);
+  const rows = [];
+  const ids: string[] = [];
+  let cursor = position[0] ?? undefined, pagesRead = 0;
+  do {
+    const status = call.statuses?.length === 1 ? call.statuses[0] : undefined;
+    const page = await client.get(path, BuildPageSchema, { query: { status, limit, cursor } });
+    for (const item of page.items) {
+      const row = publicBuildView(item, env, visible);
+      if (call.statuses?.length && !call.statuses.includes(row.status)) continue;
+      ids.push(row.buildId);
+      const { buildId, environmentPublicId, status, isDraft, triggerType, source, failureType,
+        createdAtMs, completedAtMs, durationMs, outcome, terminal, trust } = row;
+      const basic = { buildId, environmentPublicId, status, isDraft, triggerType };
+      const text = `${buildId}  ${status}`;
+      rows.push({ text, data: { ...basic, source, failureType, createdAtMs, completedAtMs, durationMs, outcome, terminal, trust },
+        compact: { text, data: { ...basic, compact: true } } });
+    }
+    cursor = page.nextCursor;
+    pagesRead++;
+  } while (cursor && pagesRead < pages);
+
+  const fitted = fitInventoryPage({
+    tool: "inspection", position, identity: [env.id, call.statuses, limit, pages, ids], rows,
+    next: cursor, maxBytes: policy.maxResponseBytes,
+    render: (items, hasMore) => ({
+      structured: { status: "INSPECTED", authority: "api-key", identityGate: declared ? "verified" : "ungated",
+        environment, activeBuild, builds: items.map(item => item.data),
+        page: { pagesRead, limit, hasMore, returned: items.length } },
+      text: [`Saved environment ${env.name} (${env.id}), version ${env.versionId ?? "unknown"}.`,
+        `Current selection: ${JSON.stringify(activeBuild)}. No boot evidence or paid run.`,
+        ...items.map(item => item.text)].join("\n"),
+    }),
+  });
+  const { nextCursor, ...result }: Record<string, unknown> = fitted.structured;
+  return ok({ source: "Cursor REST saved environment", policy, text: fitted.text,
+    structured: { ...result, page: { ...Block.parse(result.page), ...(typeof nextCursor === "string" ? { nextCursor } : {}) } } });
+}
+
 /* ------------------------------------------------------------------ registration */
 
 export function registerEnvironmentOperationTools(
@@ -762,20 +833,22 @@ export function registerEnvironmentOperationTools(
 
   define({
     name: "cursor_inspect_environment",
-    waitBudgetMs: null,
+    waitBudgetMs: (call: Inspection) => call.resume || call.mode === "runtime" ? null : 45_000,
     config: {
       title: "Cursor Cloud: inspect environment",
       description:
-        "Launch or rejoin a Cloud Agent diagnostic to report an environment's identity, managed type, version, Build history, and boot Build. Active Build is unreadable.",
+        "Read saved configuration metadata and Builds through REST by default. Only mode=runtime starts a paid diagnostic with environment secrets and network access to identify its boot Build. Resume rejoins a previous diagnostic.",
       inputSchema: {
-        environment: EnvironmentArg,
-        environmentPublicId: DeclaredIdArg.optional(),
+        environment: EnvironmentArg.describe("Exact name of an allowed cloud environment."),
+        environmentPublicId: TargetIdArg.optional(),
+        mode: z.enum(["saved", "runtime"]).optional(),
         ...PageArgs,
         resume: ResumeArg,
         waitMs: WaitArg,
       },
       outputSchema: {
         ...RESULT_OUT,
+        authority: z.string().optional(),
         environment: Block.optional(),
         snapshot: Block.optional(),
         builds: z.array(Block).optional(),
@@ -783,17 +856,10 @@ export function registerEnvironmentOperationTools(
       },
       annotations: DELEGATED_READ,
     },
-    handler: async (call: {
-      environment: string;
-      environmentPublicId?: string;
-      statuses?: string[];
-      limit?: number;
-      cursor?: string;
-      pages?: number;
-      resume?: { agentId: string; runId: string };
-      waitMs?: number;
-    }) => {
+    handler: async (call: Inspection) => {
       const declared = pinnedTarget(call);
+      if (call.resume && call.mode === "saved") throw new PolicyError("A resume handle identifies a runtime diagnostic.");
+      if (!call.resume && call.mode !== "runtime") return inspectSaved(client, policy, call, declared);
       const collected = await collectMission({
         runner,
         environment: call.environment,

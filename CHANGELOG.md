@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.35.0
+
+`cursor_inspect_environment` uses REST by default. Request `mode: "runtime"`
+for paid boot evidence. Pending runtime handles still resume without a new
+launch. The tool retains its existing grant requirements.
+
 ## 0.34.0
 
 Both activity tools can include a compact list of observed status changes and

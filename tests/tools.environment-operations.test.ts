@@ -125,7 +125,10 @@ async function invoke(
 ) {
   const client = await connect(p, runner, cliRunner);
   const delegated = ["cursor_inspect_environment", "cursor_trigger_build", "cursor_qualify_environment"].includes(name);
-  const result = await client.callTool({ name, arguments: { ...(delegated ? { waitMs: 1 } : {}), ...args } });
+  const runtime = name === "cursor_inspect_environment" && !args.resume;
+  const result = await client.callTool({ name, arguments: {
+    ...(delegated && { waitMs: 1 }), ...(runtime && { mode: "runtime" }), ...args,
+  } });
   return {
     isError: result.isError === true,
     structured: (result.structuredContent ?? {}) as Record<string, unknown>,
@@ -448,6 +451,70 @@ describe("delegation lifecycle", () => {
 });
 
 describe("cursor_inspect_environment", () => {
+  const name = "cursor_inspect_environment";
+  const target = { environment: ENV_NAME, environmentPublicId: ENV_ID };
+
+  it("preserves inspection grants even for readers with an allowed environment", async () => {
+    const { runner } = reporting({});
+    for (const p of [{ ...WRITE, profiles: {}, defaultProfile: undefined }, policy(["read:*"]), policy([name]), WRITE]) {
+      const client = await connect(p, runner);
+      const names = (await client.listTools()).tools.map(t => t.name);
+      expect(names.includes(name)).toBe(Boolean(p.profiles.p?.tools.some(t => t === name || t === "*")));
+      await client.close();
+    }
+  });
+
+  it("uses REST by default and separates active selection from runtime evidence", async () => {
+    const api = draftApi({
+      "GET /v1/environments/env-public": { ...draftEnvironment, environmentJson: '{"install":"private script"}' },
+      [`GET ${buildPath}/active`]: { type: "build", buildId: "bld-active" },
+      [`GET ${buildPath}?status=SUCCEEDED&limit=1`]: { items: [draftRow], nextCursor: "second" },
+      [`GET ${buildPath}?status=SUCCEEDED&limit=1&cursor=second`]: { items: [{ ...draftRow, id: "bld-2" }] },
+    });
+    const { runner, starts } = reporting({});
+    const client = await connect(WRITE, runner, undefined, api.client);
+    const result = await client.callTool({ name, arguments: { ...target, pages: 2, limit: 1, statuses: ["SUCCEEDED"] } });
+    expect(result.structuredContent).toMatchObject({
+      status: "INSPECTED", authority: "api-key", identityGate: "verified",
+      environment: { environmentPublicId: ENV_ID, versionId: "version-1", managedAs: "database" },
+      activeBuild: { readable: true, buildId: "bld-active" },
+      builds: [{ buildId: draftRow.id }, { buildId: "bld-2" }], page: { hasMore: false, pagesRead: 2 },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private script|currentRunBuildId|currentRunSnapshotId|delegation/);
+    expect(starts).toEqual([]);
+    expect(api.writes()).toEqual([]);
+  });
+
+  it("paginates by whole Build under a tight budget without granting active selection", async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => ({ ...draftRow, id: "bld-" + i }));
+    const api = draftApi({ [`GET ${buildPath}?limit=25`]: { items: rows } });
+    const client = await connect(policy([name], 1024), reporting({}).runner, undefined, api.client);
+    const ids = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < rows.length; i++) {
+      const result = await client.callTool({ name, arguments: { ...target, cursor } });
+      expect(result.structuredContent).toMatchObject({ activeBuild: { readable: false } });
+      expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(1024);
+      const data = result.structuredContent as { builds: { buildId: string }[]; page: { nextCursor?: string } };
+      ids.push(...data.builds.map(b => b.buildId));
+      cursor = data.page.nextCursor;
+      if (!cursor) break;
+    }
+    expect(ids).toEqual(rows.map(row => row.id));
+    expect(api.calls.some(({ route }) => route.endsWith("/active"))).toBe(false);
+  });
+
+  it.each([Response.json({}, { status: 403 }), { ...draftEnvironment, name: "other" },
+    { ...draftEnvironment, repos: [{ url: "https://github.com/other/repo" }] }])(
+    "never falls back to paid inspection when a saved read fails", async response => {
+      const api = draftApi({ "GET /v1/environments/env-public": response });
+      const { runner, starts } = reporting({});
+      const client = await connect(WRITE, runner, undefined, api.client);
+      expect((await client.callTool({ name, arguments: target })).isError).toBe(true);
+      expect(api.calls).toEqual([{ route: "GET /v1/environments/env-public" }]);
+      expect(starts).toEqual([]);
+    });
+
   it("reports identity, managed type, Builds, and an unreadable active Build", async () => {
     const { runner } = reporting({
       mission: "inspect",

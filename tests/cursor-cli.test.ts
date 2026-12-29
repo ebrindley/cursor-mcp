@@ -205,6 +205,7 @@ describe("capability detection", () => {
     const { readiness } = await readinessFor("root-help.mjs");
     if (readiness.ready) throw new Error("expected an unavailable readiness");
     expect(readiness.nextSteps.join(" ")).toMatch(/does not fall back to a delegated run/);
+    expect(readiness.nextSteps.join(" ")).toContain('paid runtime inspection, call cursor_inspect_environment with mode: "runtime"');
     expect(readiness.nextSteps.join(" ")).toMatch(/cursor_list_agents/);
   });
 });

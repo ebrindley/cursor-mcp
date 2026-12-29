@@ -1259,8 +1259,8 @@ export type CliReadiness =
     };
 
 const NO_VM_FALLBACK =
-  "This read does not fall back to a delegated run. Delegated inspection is a distinct authority; " +
-  "call cursor_inspect_environment explicitly if you want it.";
+  "This read does not fall back to a delegated run. " +
+  'For paid runtime inspection, call cursor_inspect_environment with mode: "runtime".';
 
 /**
  * The inventory that does exist without a CLI. Named in every unavailable

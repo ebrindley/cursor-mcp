@@ -73,7 +73,7 @@ never Install/Start text and never a `buildId`.
 
 | Operation | Tool | Classification |
 |---|---|---|
-| Inspect environment | `cursor_inspect_environment` | Delegated diagnostic; active state stays unreadable in that report. Saved-environment list/configuration/history use separate API-key tools. |
+| Inspect environment | `cursor_inspect_environment` | Saved state via REST by default. Explicit runtime inspection launches a diagnostic to observe the boot Build. Only the saved read can report active selection. |
 | List / inspect Builds | `cursor_list_builds`, `cursor_get_build`, `cursor_get_active_build` | API-key reads: paginated list, exact Build, and active boot selection. |
 | Build logs | `cursor_get_build_logs` | API-key `documented` read of the cursor-paged logs endpoint; text; untrusted; readable while the Build runs. |
 | Trigger Build | `cursor_trigger_build` | `documented` public POST after confirmation: one draft, or one non-draft rebuild behind `activationEnabled`. A host-wide manual Build stays owner-only. |
