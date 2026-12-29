@@ -3,6 +3,11 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.34.0
+
+Both activity tools can include a compact list of observed status changes and
+tool calls when it fits alongside the excerpt and cursor.
+
 ## 0.33.0
 
 `cursor_tail_agent` follows public activity across runs with a separate agent

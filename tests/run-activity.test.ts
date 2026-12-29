@@ -204,6 +204,38 @@ describe("cursor_tail_agent", () => {
   });
 });
 
+describe("structured activity", () => {
+  it.each(["cursor_tail_agent", "cursor_tail_run"])("projects only complete metadata on %s", async name => {
+    const data = frame("1", "status", '{"status":"RUNNING"}').repeat(8) +
+      frame("2", "tool_call", '{"callId":"c1","name":"shell","status":"running","args":{"cmd":"private"}}') +
+      frame("3", "tool_call", "malformed") + frame("4", "status", '{"status":"FINISHED"}') + frame("5", "done", "{}");
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(stream(data)).mockResolvedValueOnce(json(run));
+    const { client, server } = await connect(fetchImpl, { ...policy, maxResponseBytes: 4096,
+      profiles: { p: { repos: ["O/R"], tools: [name] } } });
+    try {
+      const args = { agentId: agent.id, ...(name === "cursor_tail_run" && { runId: run.id }) };
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.structuredContent).toMatchObject({
+        activity: { earlierOmitted: 2, recent: [
+          ...Array(6).fill({ type: "status", status: "RUNNING" }),
+          { type: "tool_call", callId: "c1", name: "shell", status: "running" },
+          { type: "status", status: "FINISHED" },
+        ] },
+        ...(name === "cursor_tail_run" ? { status: "CANCELLED", statusVerified: true } : { statusVerified: false }),
+      });
+      expect(result.structuredContent).not.toHaveProperty("activity.recent.6.args");
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("withholds metadata for a partially delivered event", async () => {
+    const clipped = frame("1", "tool_call", JSON.stringify({ callId: "c", name: "shell", status: "running", args: "x".repeat(900) }));
+    const tail = await consumeRunStream(stream(clipped), new AbortController().signal, 256);
+    expect(tail.truncated).toBe(true);
+    expect(tail.observations).toBeUndefined();
+  });
+});
+
 describe("cursor_tail_run", () => {
   it("reports observed retention without inventing an expiration time", async () => {
     const response = stream(frame("1", "done", "{}"));

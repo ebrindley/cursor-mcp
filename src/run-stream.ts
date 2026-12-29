@@ -7,8 +7,29 @@ import { createWaitScope, within } from "./wait.js";
 export const MAX_STREAM_BYTES = 1_048_576;
 export const RESUME_ID = /^[\x21-\x7e]{1,256}$/;
 export type TailStop = "done" | "eof" | "time-limit" | "byte-limit" | "event-limit" | "interrupted" | "expired" | "resume-rejected";
+type Activity =
+  | { type: "status"; status: string }
+  | { type: "tool_call"; callId: string; name: string; status: string };
+
+// Project complete frames only. An excerpt can contain embedded newlines or a clipped payload.
+function activityOf(event: SseEvent): Activity | undefined {
+  const { type } = event;
+  if (type !== "status" && type !== "tool_call") return;
+  let payload: unknown;
+  try { payload = JSON.parse(event.data); } catch { return; }
+  if (payload === null || typeof payload !== "object") return;
+  const { status, name, callId } = payload as Record<string, unknown>;
+  if (typeof status !== "string" || !/^[A-Za-z_-]{1,64}$/.test(status)) return;
+  if (type === "status") return { type, status };
+  if (typeof name === "string" && /^[\w.:-]{1,128}$/.test(name) &&
+      typeof callId === "string" && RESUME_ID.test(callId) && sanitize(callId) === callId) {
+    return { type, callId, name, status };
+  }
+}
+
 export interface StreamTail {
   text: string;
+  observations?: { end: number; activity: Activity }[];
   /** Completed event-ID groups usable when the final response envelope needs less text. */
   boundaries?: { id: string; end: number }[];
   retentionSeconds?: number;
@@ -85,6 +106,8 @@ export async function consumeRunStream(
       // An oversized event is explicitly clipped. A partial result resumes
       // before its last ID group, since multiple events can share one ID.
       result.text += clipped.text;
+      const activity = clipped.truncated ? undefined : activityOf(event);
+      if (activity) (result.observations ??= []).push({ end: result.text.length, activity });
       outputBytes += clipped.size;
       result.eventsRead += 1;
       if (RESUME_ID.test(event.lastEventId)) {

@@ -108,6 +108,15 @@ the model's context. Notifications do not extend this server's monitoring bounds
 the server does not rely on them resetting a client's request timeout. Clients
 that ignore notifications still receive the same tool results.
 
+## Structured activity
+
+When space remains, both tails include `activity.recent`, up to eight complete
+status and tool observations from the delivered excerpt, in order.
+`earlierOmitted` counts earlier recognized observations in that excerpt.
+Tool entries include the public call ID, name and status. Arguments and results
+stay in the fenced excerpt. Unrecognized events stay there too. Observations may
+repeat on replay. Only a verified REST read establishes the run's final status.
+
 ## Replay semantics and limits
 
 The endpoint is `GET /v1/agents/{id}/runs/{runId}/stream` with `Accept:

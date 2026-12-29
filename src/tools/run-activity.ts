@@ -8,13 +8,20 @@ import { isTerminal, RunSchema } from "../schemas.js";
 import { defineTool } from "./register.js";
 import { PolicyError } from "../errors.js";
 import { READ } from "./annotations.js";
-import { ok } from "./result.js";
+import { fitsStructuredResponse, ok } from "./result.js";
 import { capBytes, sanitize, wrap } from "../untrusted.js";
 import { requestScope, withWaitScope } from "../request-context.js";
 import { within } from "../wait.js";
 
 const durationMs = z.number().int().min(1).max(30_000).default(10_000);
 const output = {
+  activity: z.object({
+    earlierOmitted: z.number().int(),
+    recent: z.array(z.discriminatedUnion("type", [
+      z.object({ type: z.literal("status"), status: z.string() }),
+      z.object({ type: z.literal("tool_call"), callId: z.string(), name: z.string(), status: z.string() }),
+    ])),
+  }).optional(),
   excerpt: z.string().optional(), pagingBlocked: z.literal(true).optional(), nextStep: z.string().optional(),
   retentionSeconds: z.number().optional(), eventsRead: z.number(), bytesRead: z.number(),
   done: z.boolean(), truncated: z.boolean(), stopReason: z.string(), replayRequired: z.boolean(),
@@ -109,7 +116,7 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
         }
       }
       if (observation.stopReason() !== undefined && observation.stopReason() !== "deadline") throw new CursorCancelledError("Run activity read cancelled; the cloud run was not cancelled");
-      const { text, boundaries = [], lastEventId, ...counts } = tail;
+      const { text, boundaries = [], observations = [], lastEventId, ...counts } = tail;
       const source = agentWide ? `agent activity ${args.agentId}` : `run activity ${args.agentId}/${args.runId}`;
       const render = (excerpt: string, id: string | undefined, limited: boolean, stalled = false) => {
         const usable = id && sanitize(id) === id ? id : undefined;
@@ -141,13 +148,24 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
           (tail.retentionSeconds === undefined ? "" : `Stream header reports ${tail.retentionSeconds}s retention. Expiry time unknown.\n`) +
           `Activity: ${stopReason}; ${truncated ? "incomplete or clipped excerpt" : "stream done"}.\n` + note;
         const field = { source: `${kind} activity excerpt`, text: excerpt };
-        const result = ok({ source, policy, text: summary + excerpt, fenced: { excerpt: field },
-          structured: { ...(cursor ? { [cursorName]: position } : {}), ...(agentWide && { runAttribution: "unknown" }), ...(blocked ? { pagingBlocked: true } : {}), ...(nextStep ? { nextStep } : {}),
-            ...counts, done, truncated, stopReason,
-            replayRequired: !cursor, statusVerified: status !== undefined,
-            ...(status === undefined ? {} : { status, terminal: isTerminal(status) }) } });
+        const structured: Record<string, unknown> = {
+          ...(cursor ? { [cursorName]: position } : {}), ...(agentWide && { runAttribution: "unknown" }),
+          ...(blocked && { pagingBlocked: true }), ...(nextStep && { nextStep }),
+          ...counts, done, truncated, stopReason, replayRequired: !cursor, statusVerified: status !== undefined,
+          ...(status === undefined ? {} : { status, terminal: isTerminal(status) }),
+        };
+        const envelope = wrap(field.source, excerpt, policy.maxResponseBytes);
+        const visible = observations.filter(entry => entry.end <= excerpt.length);
+        if (visible.length) {
+          const recent = visible.slice(-8).map(entry => entry.activity);
+          const activity = { recent, earlierOmitted: visible.length - recent.length };
+          if (fitsStructuredResponse({ ...structured, activity, excerpt: envelope }, policy.maxResponseBytes)) {
+            structured.activity = activity;
+          }
+        }
+        const result = ok({ source, policy, text: summary + excerpt, fenced: { excerpt: field }, structured });
         const fits = Buffer.byteLength(sanitize(summary + excerpt)) <= policy.maxResponseBytes &&
-          result.structuredContent?.excerpt === wrap(field.source, excerpt, policy.maxResponseBytes);
+          result.structuredContent?.excerpt === envelope;
         return { result, fits };
       };
       const full = render(text, lastEventId, false);
