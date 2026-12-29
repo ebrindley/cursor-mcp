@@ -685,7 +685,7 @@ nor a missing policy grants it. A failed saved read never starts a paid run.
 | Management and configuration | `managedAs` and saved-copy readability. An indicated repository file is not read. Use the configuration tool for digests and settings. | `environmentJsonPath` and the delegate's view of readability |
 | Build rows | ID, status, trigger, draft flag, failure and timing when available | Can also include internal version and snapshot identifiers |
 | Pagination | `page.nextCursor` for the same target, filters, limit and page count | Separate Cloud MCP cursors. Keep the original mode. |
-| Active Build | Current selection or default image if `cursor_get_active_build` is granted | Unreadable on this authority |
+| Active Build | Current selection or default image when verified. Missing permission, unavailable selection or an invalid reply gives `readable: false` with a reason. | Unreadable on this authority |
 | Boot Build and snapshot | Unknown. Current selection can differ from the one an earlier VM used. | `currentRunBuildId` and `currentRunSnapshotId` when reported |
 | Snapshot update authority and deletion | No inference from saved configuration or access errors | Reported when available |
 | Delegation | No handle | `resume` observes an existing diagnostic, including older handles in the same server process |

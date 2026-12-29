@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.41.1
+
+Saved inspection keeps verified environment and Build history when the
+optional active selection is refused, unavailable or malformed. It reports
+that selection as unreadable. Standalone active Build reads are unchanged.
+
 ## 0.41.0
 
 `cursor_agent_changes` reports a bounded list of changed files and selected

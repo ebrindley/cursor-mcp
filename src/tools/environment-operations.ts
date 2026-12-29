@@ -87,7 +87,7 @@ import {
   type MonitorResult,
   type SaveCandidateRow,
 } from "../environment-operations.js";
-import { CursorApiError, CursorTransportError, PolicyError } from "../errors.js";
+import { CursorApiError, CursorContractError, CursorTransportError, PolicyError } from "../errors.js";
 import { CapabilityError } from "../lifecycle-model.js";
 import { assertEnvironmentIdentity, resolveEnvironmentBinding } from "../policy.js";
 import { MeSchema } from "../schemas.js";
@@ -616,14 +616,28 @@ interface Inspection {
   waitMs?: number;
 }
 
+async function inspectActiveBuild(client: CursorClient, path: string) {
+  try {
+    return { readable: true, ...await client.get(path + "/active", ActiveBuildSchema, { retry: false }) };
+  } catch (error) {
+    if (error instanceof CursorContractError) {
+      return { readable: false, reason: "The active Build response was invalid." };
+    }
+    if (error instanceof CursorTransportError && !(error instanceof CursorCancelledError)) {
+      return { readable: false, reason: "The active Build request could not be completed." };
+    }
+    if (error instanceof CursorApiError && ([403, 404, 429].includes(error.status) || error.status >= 500)) {
+      return { readable: false, reason: `Active Build unavailable (HTTP ${error.status}).` };
+    }
+    throw error;
+  }
+}
+
 async function inspectSaved(client: CursorClient, policy: Policy, call: Inspection, declared?: string) {
   const profile = activeProfile(policy);
   const env = await resolveEnvironmentTarget(client, profile, call);
   if (env.name !== call.environment.trim()) throw new PolicyError("Environment name could not be verified.");
   const path = `/v1/environments/${seg(env.id)}/builds`;
-  const activeBuild = isToolAllowed(profile, "cursor_get_active_build", true)
-    ? { readable: true, ...await client.get(path + "/active", ActiveBuildSchema) }
-    : { readable: false, reason: "Active Build read is outside the profile." };
   const environment = {
     environmentPublicId: env.id, name: env.name, owner: env.owner, trust: "api-key",
     ...(env.versionId && { versionId: env.versionId }),
@@ -654,6 +668,10 @@ async function inspectSaved(client: CursorClient, policy: Policy, call: Inspecti
     pagesRead++;
   } while (cursor && pagesRead < pages);
 
+  // Keep the optional selection lookup outside the required identity and history checks.
+  const activeBuild = isToolAllowed(profile, "cursor_get_active_build", true)
+    ? await inspectActiveBuild(client, path)
+    : { readable: false, reason: "Active Build read is outside the profile." };
   const fitted = fitInventoryPage({
     tool: "inspection", position, identity: [env.id, call.statuses, limit, pages, ids], rows,
     next: cursor, maxBytes: policy.maxResponseBytes,

@@ -10,9 +10,9 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AgentScope } from "../src/agent-scope.js";
-import { CursorClient } from "../src/client.js";
+import { CursorCancelledError, CursorClient } from "../src/client.js";
 import type { Policy } from "../src/config.js";
 import { matchWriteBinding, resolveWriteTarget } from "../src/cursor-cli-environments.js";
 import { CursorCliSchema, type CliRunner } from "../src/cursor-cli.js";
@@ -486,6 +486,56 @@ describe("cursor_inspect_environment", () => {
     expect(JSON.stringify(result)).not.toMatch(/private script|currentRunBuildId|currentRunSnapshotId|delegation/);
     expect(starts).toEqual([]);
     expect(api.writes()).toEqual([]);
+  });
+
+  it.each([
+    ["403", Response.json({ error: { message: "private failure" } }, { status: 403 })],
+    ["404", Response.json({ error: { code: "environment_not_found" } }, { status: 404 })],
+    ["429", Response.json({}, { status: 429 })],
+    ["503", Response.json({}, { status: 503 })],
+    ["invalid reply", Response.json({ type: "build" })],
+    ["reset", new TypeError("private failure")],
+    ["timeout", new DOMException("private failure", "TimeoutError")],
+    ["broken body", new Response(new ReadableStream({ start(c) { c.error(new Error("private failure")); } }))],
+  ] as const)("keeps saved inspection when optional active selection is unreadable (%s)", async (_, reply) => {
+    const api = draftApi({
+      [`GET ${buildPath}?limit=25`]: { items: [draftRow] },
+      [`GET ${buildPath}/active`]: reply,
+    });
+    const { runner, starts } = reporting({});
+    const client = await connect(WRITE, runner, undefined, api.client);
+    const result = await client.callTool({ name, arguments: target });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "INSPECTED", environment: { environmentPublicId: ENV_ID },
+      builds: [{ buildId: draftRow.id }], activeBuild: { readable: false, reason: expect.any(String) },
+    });
+    expect(result.structuredContent).not.toHaveProperty("activeBuild.type");
+    expect(JSON.stringify(result)).not.toContain("private failure");
+    expect(api.calls.filter(c => c.route.endsWith("/active"))).toHaveLength(1);
+    expect(api.writes()).toEqual([]);
+    expect(starts).toEqual([]);
+  });
+
+  it("propagates cancellation during the optional active selection read", async () => {
+    const api = draftApi();
+    const get = vi.spyOn(api.client, "get").mockResolvedValueOnce(draftEnvironment)
+      .mockResolvedValueOnce({ items: [draftRow] }).mockRejectedValueOnce(new CursorCancelledError("cancelled by caller"));
+    const { runner, starts } = reporting({});
+    const client = await connect(WRITE, runner, undefined, api.client);
+    const result = await client.callTool({ name, arguments: target });
+    expect(get.mock.calls.at(-1)?.[0]).toBe(buildPath + "/active");
+    expect(result.isError).toBe(true);
+    expect(starts).toEqual([]);
+  });
+
+  it("does not substitute a partial result for denied Build history", async () => {
+    const api = draftApi({ [`GET ${buildPath}?limit=25`]: Response.json({}, { status: 403 }) });
+    const { runner, starts } = reporting({});
+    const client = await connect(WRITE, runner, undefined, api.client);
+    expect((await client.callTool({ name, arguments: target })).isError).toBe(true);
+    expect(api.calls.map(c => c.route)).toEqual(["GET /v1/environments/env-public", `GET ${buildPath}?limit=25`]);
+    expect(starts).toEqual([]);
   });
 
   it("paginates by whole Build under a tight budget without granting active selection", async () => {
