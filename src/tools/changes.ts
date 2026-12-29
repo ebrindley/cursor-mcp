@@ -17,10 +17,15 @@ const file = z.object({
     oldStart: lineNumber, oldLines: lineNumber, newStart: lineNumber, newLines: lineNumber,
   })).default([]),
 });
-const details = z.object({
-  diff: z.object({ diffs: z.array(file).max(10_000).default([]), fileContentsOmitted: z.boolean().optional() }),
-  submoduleDiffs: z.array(z.unknown()).optional(),
-});
+const submoduleDiffs = z.array(z.object({})).optional();
+const details = z.union([
+  z.object({
+    diff: z.object({ diffs: z.array(file).max(10_000).default([]), fileContentsOmitted: z.boolean().optional() }),
+    submoduleDiffs,
+  }),
+  // An absent primary diff is valid only on an empty or submodule-only reply.
+  z.strictObject({ submoduleDiffs }).transform(row => ({ ...row, diff: { diffs: [], fileContentsOmitted: false } })),
+]);
 export const changeInput = z.strictObject({
   agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/),
   path: path.optional(), expectedHash: hash.optional(), cursor: z.string().min(1).max(512).optional(),

@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.41.2
+
+`cursor_agent_changes` accepts an empty or submodule-only response when the
+primary diff is absent. It still checks the revision and reports how many
+submodule results it omitted.
+
 ## 0.41.1
 
 Saved inspection keeps verified environment and Build history when the

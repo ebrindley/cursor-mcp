@@ -668,8 +668,9 @@ moving result. This is a point-in-time observation, not a complete Git audit.
 
 The tool requests no full file copies. `patchStatus` distinguishes included,
 truncated, unavailable and redacted hunks. It withholds patches for known
-secret paths, including rename sources. Submodule bodies are excluded and
-counted in `submodulesOmitted`. Diff text can contain sensitive code. Grant
+secret paths, including rename sources. An omitted primary diff reports
+zero primary files. Submodule bodies are excluded and counted separately in
+`submodulesOmitted`. Diff text can contain sensitive code. Grant
 access only to clients allowed to receive it.
 
 ### Environment inspection

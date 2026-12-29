@@ -197,13 +197,35 @@ const grantChanges = policy(["*"], { changes: true });
 const edited = { from: "old.ts", to: "new.ts", added: 2, removed: 1, beforeFileContents: "secret-field",
   chunks: [{ lines: ["-old", "+new", "+next"], oldStart: 3, oldLines: 1, newStart: 3, newLines: 2 }] };
 const others = [{ to: "added.ts", chunks: [{ content: "+secret-field" }] }, { from: "deleted.ts", to: "/dev/null" }];
-function changeClient(diffs: object[], after = "v1") {
+function changeReply(body: object, after = "v1") {
   return fixture(grantChanges, {
     GetBackgroundComposerChangesHash: [Response.json({ hash: "v1" }), Response.json({ hash: after })],
-    GetOptimizedDiffDetails: Response.json({ diff: { diffs, fileContentsOmitted: true },
-      submoduleDiffs: [{ relativePath: "secret-field" }] }),
+    GetOptimizedDiffDetails: Response.json(body),
   });
 }
+function changeClient(diffs: object[], after = "v1") {
+  return changeReply({ diff: { diffs, fileContentsOmitted: true },
+    submoduleDiffs: [{ relativePath: "secret-field" }] }, after);
+}
+
+it.each([
+  [{}, 0],
+  [{ diff: {} }, 0],
+  [{ diff: { diffs: [] } }, 0],
+  [{ submoduleDiffs: [{ relativePath: "secret-field" }] }, 1],
+] as const)("reports zero primary files for %j", async (body, submodulesOmitted) => {
+  const result = await changeReply(body).call(changes);
+  expect(result.isError).not.toBe(true);
+  expect(result.structuredContent).toMatchObject({ hash: "v1", files: [], fileCount: 0, submodulesOmitted });
+});
+
+it("rejects malformed or moving replies instead of reporting an empty diff", async () => {
+  for (const body of [{ error: "secret-field" }, { diff: null }, { diff: { diffs: {} } }, { submoduleDiffs: true }, { submoduleDiffs: [null] }]) {
+    expect((await changeReply(body).call(changes)).isError).toBe(true);
+  }
+  expect((await changeReply({}, "v2").call(changes)).isError).toBe(true);
+  expect((await changeReply({}).call(changes, { path: "missing.ts" })).isError).toBe(true);
+});
 
 it("projects metadata by default and only selected hunks by exact name", async () => {
   expect(fixture(policy(["read:*"], { changes: true })).names).not.toContain(changes);
