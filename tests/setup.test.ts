@@ -123,14 +123,19 @@ describe("capability onboarding", () => {
     const path = await destination();
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => json(catalog));
     const opts = { terminal: true, model: "example-model", fast: "false" };
-    expect(await setup("O/R", path, { ...opts, preview: true }, { CURSOR_API_KEY: key }, fetchImpl)).toContain("nothing written");
+    const preview = await setup("O/R", path, { ...opts, preview: true }, { CURSOR_API_KEY: key }, fetchImpl);
+    expect(preview).toContain("nothing written");
+    expect(preview).toContain('"allowShell": true');
+    expect(preview).toContain('"allowFileOverwrite": false');
+    expect(preview).toContain('"deleteEnabled": false');
     await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
     await setup("O/R", path, opts, { CURSOR_API_KEY: key }, fetchImpl);
     const p = await loadPolicy(path, true);
     expect(p.vm).toMatchObject({ targets: "profile", maxTargets: 16 });
     expect(p.terminal).toEqual({ executeEnabled: true });
-    expect(p.deleteEnabled).toBe(true);
+    expect(p.deleteEnabled).toBe(false);
     const profile = p.profiles[p.defaultProfile!]!;
+    expect(profile).toMatchObject({ allowShell: true, allowFileOverwrite: false });
     expect(profile.tools.filter(n => n.startsWith("cursor_terminal_"))).toHaveLength(11);
     expect(profile.tools).toEqual(expect.arrayContaining(["cursor_vm_status", "cursor_vm_wake"]));
     expect(profile.tools.filter(n => n.includes("_file")).sort()).toEqual(["cursor_vm_get_file", "cursor_vm_put_file"]);
@@ -178,6 +183,7 @@ describe("capability onboarding", () => {
     const result = JSON.parse(await readFile(path, "utf8"));
     expect(result.vm).toEqual({ targets: "profile", maxTargets: 3, files: { enabled: true, inputRoot: "/in" } });
     expect(result.terminal).toEqual({ executeEnabled: true });
+    expect(result.profiles[result.defaultProfile].allowFileOverwrite ?? result.deleteEnabled).toBe(true);
     const tools: string[] = result.profiles[result.defaultProfile].tools;
     expect(tools).toContain("cursor_vm_put_file");
     expect(tools).not.toContain("cursor_terminal_put_file");
@@ -346,7 +352,16 @@ describe("cleanup profile setup", () => {
     expect((await loadPolicy(path, true)).profiles.dev).toMatchObject({ allowShell: true, allowFileOverwrite: false });
   });
 
-  it("judges the gate as it was before --account or --terminal turned it on", async () => {
+  it("keeps shell denials and other profiles' dormant tools intact during terminal setup", async () => {
+    const denied = await existing({ profiles: { dev: { ...dev, allowShell: false } } });
+    await expect(setup("O/R", denied, { terminal: true, yes: true })).rejects.toThrow("allowShell");
+    const dormant = await existing({ profiles: { dev, other: { tools: ["cursor_terminal_execute"], allowShell: true } } });
+    const original = await readFile(dormant, "utf8");
+    await expect(setup("O/R", dormant, { terminal: true, yes: true })).rejects.toThrow(/other.*cursor_terminal_execute/);
+    expect(await readFile(dormant, "utf8")).toBe(original);
+  });
+
+  it("checks other profiles before enabling cleanup alongside management tools", async () => {
     const dormant = await existing({ deleteEnabled: false, profiles: { dev, other: { tools: ["read:*", "cursor_delete_agent"] } } });
     const before = await readFile(dormant, "utf8");
     for (const flags of [{ account: true }, { terminal: true }]) {

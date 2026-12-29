@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.36.1
+
+New terminal setups grant shell access without enabling deletion or upload
+overwrite. Setup preserves existing overwrite grants and checks other profiles
+before changing shared VM settings.
+
 ## 0.36.0
 
 Profiles can set `allowShell` and `allowFileOverwrite` independently of deletion.

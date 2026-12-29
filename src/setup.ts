@@ -9,7 +9,7 @@ import { dirname } from "node:path";
 import { CursorClient } from "./client.js";
 import { AgentScope } from "./agent-scope.js";
 import { registerTools } from "./server.js";
-import { activeProfile, loadPolicy, type Policy, normalizeLegacyPolicy, policyPath, readApiKey, PolicySchema, ProfileSelectionError } from "./config.js";
+import { activeProfile, isToolAllowed, loadPolicy, type Policy, normalizeLegacyPolicy, policyPath, readApiKey, PolicySchema, ProfileSelectionError } from "./config.js";
 import { CursorApiError } from "./errors.js";
 import { canonicalRepo, environmentBindingProblems } from "./policy.js";
 import { MeSchema, RepositoriesSchema } from "./schemas.js";
@@ -46,29 +46,26 @@ const setupCatalog = z.object({ items: z.array(z.object({
 /** A refusal whose message names only profiles and tools, so the CLI may print it. */
 class SetupRefusal extends Error {}
 
-/**
- * What each other profile would gain if `deleteEnabled` were switched on.
- *
- * Read off the real registration gates rather than a list: registering every
- * tool with the gate off and on shows the tools it unlocks (destructive
- * annotations, including terminal execution), and an upload tool that is already
- * registered gains `overwrite`, which `deleteEnabled` also guards.
- */
-async function deleteGateGains(policy: Policy, skip: readonly string[]): Promise<string[]> {
+/** Shared VM and deletion settings must not activate dormant tools in another profile. */
+async function profileGains(previous: Policy, proposed: Policy, skip: readonly string[]): Promise<string[]> {
   const client = new CursorClient({ apiKey: "setup-offline", fetchImpl: async () => { throw new Error("Offline registration must not use HTTP"); } });
-  const registered = async (deleteEnabled: boolean, profileName: string) => {
+  const registered = async (policy: Policy, profileName: string) => {
     const probe = new McpServer({ name: "cursor-mcp-setup", version: "offline" });
     try {
-      return registerTools(probe, client, { ...policy, deleteEnabled, defaultProfile: profileName }, new AgentScope(client, policy.profiles[profileName]), "setup-offline");
+      return registerTools(probe, client, { ...policy, defaultProfile: profileName }, new AgentScope(client, policy.profiles[profileName]), "setup-offline");
     } finally { await probe.close(); }
   };
   const gains: string[] = [];
-  for (const profileName of Object.keys(policy.profiles)) {
+  for (const profileName of Object.keys(previous.profiles)) {
     if (skip.includes(profileName)) continue;
-    const before = await registered(false, profileName);
-    const gained = (await registered(true, profileName)).filter(n => !before.includes(n));
+    const before = await registered(previous, profileName);
+    // Shared VM setup also makes ordinary read:* tools available. Only count
+    // previously declared grants that work without the read-only wildcard.
+    const gained = (await registered(proposed, profileName)).filter(n =>
+      !before.includes(n) && isToolAllowed(previous.profiles[profileName], n, false));
     // Upload roots can come from the launcher, so setup cannot infer them from the policy file.
-    if (before.includes("cursor_vm_put_file") && policy.profiles[profileName]?.allowFileOverwrite === undefined) {
+    if (before.includes("cursor_vm_put_file") && !previous.deleteEnabled && proposed.deleteEnabled &&
+        proposed.profiles[profileName]?.allowFileOverwrite === undefined) {
       gained.push("cursor_vm_put_file overwrite");
     }
     if (gained.length > 0) gains.push(`profile "${profileName}" would gain ${gained.join(", ")}`);
@@ -108,8 +105,6 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   // translated to the current shape here, so the rewrite below writes the vm form.
   const raw = normalizeLegacyPolicy(JSON.parse(original ?? await setupIo(() => readFile(new URL("../policy.quickstart.json", import.meta.url), "utf8")))) as any;
   const parsed = PolicySchema.parse(raw);
-  // The gate as it stood before this run: --account and --terminal turn it on themselves.
-  const deleteWasEnabled = raw.deleteEnabled === true;
   const name = raw.defaultProfile;
   if (!name || !activeProfile(parsed)) throw new Error("A valid default profile is required.");
   if (options.cleanupProfile && name === "cleanup") throw new Error("The default profile is named cleanup; deletion tools must not be in the default profile.");
@@ -142,14 +137,19 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
     profile.environments ??= [];
     if (!profile.environments.some((e: string | { name: string }) => (typeof e === "string" ? e : e.name).trim() === environment)) profile.environments.push(environment);
   }
-  if (options.terminal || account) {
+  const enableTerminal = options.terminal || account;
+  if (enableTerminal) {
+    if (profile.allowShell === false) throw new SetupRefusal("The selected profile explicitly denies shell execution. Review allowShell before enabling the terminal.");
     if (Object.values(parsed.profiles).some(p => p.tools.includes("*"))) throw new Error("Replace wildcard tool grants in every profile before enabling terminal execution.");
     if (deletionTools.some(n => profile.tools.includes(n))) throw new Error("Remove deletion tools from the default profile before enabling terminal execution.");
     if (raw.vm && raw.vm.targets !== "profile") throw new Error("Existing pinned VM configuration conflicts; edit it separately.");
     raw.vm = { ...raw.vm, targets: "profile", maxTargets: raw.vm?.maxTargets ?? 16 };
     raw.vm.files = { ...raw.vm.files, enabled: true };
     raw.terminal = { ...raw.terminal, executeEnabled: true };
-    raw.deleteEnabled = true;
+    profile.allowShell = true;
+    const existingOverwrite = parsed.deleteEnabled && parsed.terminal?.executeEnabled &&
+      parsed.vm?.files.enabled && profile.tools.includes("cursor_vm_put_file");
+    if (!existingOverwrite) profile.allowFileOverwrite ??= false;
     profile.tools = [...new Set([...profile.tools, ...terminalTools, ...fileTools])];
   }
   if (options.fast !== undefined && (!options.model || !["false", "true"].includes(options.fast))) throw new Error("--fast requires --model and false or true.");
@@ -163,20 +163,23 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
     profile.model = { id: entry.id, ...(options.fast !== undefined ? { params: [{ id: "fast", value: options.fast }] } : {}) };
   }
   if (options.cleanupProfile) {
-    // deleteEnabled applies to every profile, so it must not widen one that is not cleanup.
-    if (!deleteWasEnabled) {
-      // Judged on the proposed policy. The default profile is exempt when this run enabled terminal
-      // execution for it, since that is the requested change and its own checks ran above.
-      const gains = await deleteGateGains(PolicySchema.parse(raw), ["cleanup", ...(options.terminal || account ? [name] : [])]);
-      if (gains.length > 0) throw new SetupRefusal(`This setup turns on deleteEnabled, which applies to every profile: ${gains.join("; ")}. Set deleteEnabled deliberately after reviewing those profiles, or remove those tools from them, then retry.`);
-    }
     raw.profiles.cleanup = { repos: ["*"], environmentAccess: "account", allowNoRepository: true, tools: [...CLEANUP_TOOLS] };
     raw.deleteEnabled = true;
   }
   const validated = PolicySchema.parse(raw);
   if (Object.values(validated.profiles).some(p => environmentBindingProblems(p).length > 0)) throw new Error("Existing environment bindings conflict; edit them separately.");
+  if (original !== undefined && (enableTerminal || options.cleanupProfile)) {
+    const skip = [...(enableTerminal ? [name] : []), ...(options.cleanupProfile ? ["cleanup"] : [])];
+    const gains = await profileGains(parsed, validated, skip);
+    if (gains.length > 0) {
+      const advice = !parsed.deleteEnabled && validated.deleteEnabled
+        ? "Set deleteEnabled deliberately after reviewing those profiles, or remove those tools from them, then retry."
+        : "Review those profiles before enabling shared VM settings.";
+      throw new SetupRefusal(`This setup affects other profiles: ${gains.join("; ")}. ${advice}`);
+    }
+  }
   const cleanup = options.cleanupProfile ? { cleanupProfile: raw.profiles.cleanup, deleteEnabled: raw.deleteEnabled } : {};
-  const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, allowShell: profile.allowShell, allowFileOverwrite: profile.allowFileOverwrite, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
+  const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, allowShell: profile.allowShell, allowFileOverwrite: profile.allowFileOverwrite, vm: raw.vm, terminal: raw.terminal, deleteEnabled: validated.deleteEnabled }, null, 2);
   const cleanupNote = options.cleanupProfile ? "\nThe cleanup profile can delete agents permanently. Use CURSOR_MCP_PROFILE=cleanup only in a private helper process that shows the preview and requires human confirmation. Do not register it with a model-facing MCP client. No other profile gains a tool from deleteEnabled." : "";
   // Cleanup-only setup does not touch the default profile, so the default-profile advisory does not apply.
   const advisory = (!cleanupOnly && Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))

@@ -220,7 +220,11 @@ This requires authentication; setup without a model selection does not.
 Pinned terminal settings, wildcard tool grants, and default-profile deletion tools
 must be resolved before enabling terminal execution. Other profiles are preserved.
 
-Terminal setup, which includes `setup --account`, also sets `vm.files.enabled: true` and
+Terminal setup sets `allowShell: true` on the selected profile. It preserves
+existing overwrite permission and leaves it off for new profiles. It never
+enables deletion. Setup refuses an explicit shell denial and checks for dormant
+grants in other profiles. Existing `read:*` profiles still see the VM read tools
+once VM access is configured. Terminal setup also sets `vm.files.enabled: true` and
 adds `cursor_vm_get_file` and `cursor_vm_put_file` to the profile. On the VM they do
 nothing terminal execution cannot. On this host they are new reach: downloads write into
 the download folders, and uploads read from the upload folders (by default the Downloads
