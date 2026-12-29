@@ -57,6 +57,7 @@ import {
 import {
   assertAgentAccess,
   assertPullRequestUrlShape,
+  MAX_LAUNCH_REPOS,
   repoKey,
   resolveAutoCreatePR,
   resolveModel,
@@ -1137,7 +1138,7 @@ export function registerAgentTools(
           ),
         repos: z
           .array(LaunchRepoInput)
-          .max(20)
+          .max(MAX_LAUNCH_REPOS)
           .optional()
           .describe("Multiple repositories. Mutually exclusive with repo and environment."),
         environment: z

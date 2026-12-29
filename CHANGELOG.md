@@ -3,6 +3,11 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.32.0
+
+`cursor_create_agent` accepts up to 500 GitHub repositories on managed launches.
+The profile must allow every repository, including entries that cannot fit in the receipt.
+
 ## 0.31.0
 
 When a VM keep-awake request returns HTTP 429, clients can read the operation,

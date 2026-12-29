@@ -279,7 +279,7 @@ structured output, errors, or logs, and any that an upstream error quotes are re
 were sent. Omitting `images` leaves the request body unchanged. Delegated
 runs and environment-lifecycle launches do not take images.
 
-Launches accept one `repo`, up to 20 `repos`, or one named `environment`; those target
+Launches accept one `repo`, up to 500 `repos`, or one named `environment`. Those target
 forms are mutually exclusive. With all target/source options absent, a launch-enabled
 profile permits a no-repository VM unless `allowNoRepository: false` denies it. Unless the profile
 sets `environmentAccess: "account"`, named environments must be listed under

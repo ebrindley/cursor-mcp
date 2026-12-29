@@ -1076,8 +1076,8 @@ describe("cursor_create_agent", () => {
     expect(body).not.toHaveProperty("repos");
   });
 
-  it("keeps the launch receipt and reports abbreviated repository readback at the minimum response budget", async () => {
-    const repos = Array.from({ length: 20 }, (_, i) => ({
+  it.each([20, 21, 500])("keeps the launch receipt for %i repositories at the minimum response budget", async count => {
+    const repos = Array.from({ length: count }, (_, i) => ({
       url: `https://github.com/ExampleOrg/repository-${i}`, startingRef: "main",
     }));
     const agentId = "bc-12345678-1234-4123-8123-123456789abc";
@@ -1089,13 +1089,25 @@ describe("cursor_create_agent", () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       agentId, requestedAgentId: agentId, agentIdHonored: true, runId: "run-1", status: "CREATING",
-      targetVerified: true, sourcePinned: true, repositoryCount: 20, repositoryDetailsTruncated: true,
+      targetVerified: true, sourcePinned: true, repositoryCount: count, repositoryDetailsTruncated: true,
     });
     expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(1024);
     const receipt = result.structuredContent as { repos: string[]; repoDetails: { url: string }[]; startingRefs: { repoUrl: string; startingRef: string }[] };
     expect(receipt.repos).toEqual(repos.slice(0, receipt.repos.length).map(r => r.url));
     expect(receipt.repoDetails).toEqual(repos.slice(0, receipt.repos.length));
     expect(receipt.startingRefs).toEqual(receipt.repos.map(repoUrl => ({ repoUrl, startingRef: "main" })));
+  });
+
+  it("rejects 501 repositories and checks the final allowed slot before launch", async () => {
+    const repos = Array.from({ length: 501 }, (_, i) => ({ url: `org/repo-${i}` }));
+    const p = policy(["cursor_create_agent"], repos.slice(0, 499).map(r => r.url));
+    expect(() => resolveCreateAgentLaunch(p.profiles.p, { repos })).toThrow(/at most 500/);
+    const client = await connect(fetchImpl, p);
+    const launch = () => client.callTool({ name: "cursor_create_agent", arguments: { repos, prompt: "inspect" } });
+    expect((await launch()).isError).toBe(true);
+    repos.pop();
+    expect(text(await launch())).toContain("org/repo-499 is not in the active profile");
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("sends multiple repositories when every target is allowed", async () => {

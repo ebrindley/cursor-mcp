@@ -116,7 +116,7 @@ Authority for this section is `api-key` unless stated otherwise.
 | Named-environment launch | `documented` | Select with `env.type = "cloud"` and `env.name`; explicit `repos` are omitted. This MCP enforces both environment and attached-repository allowlists on readback. |
 | Repository launch | `documented`, `observed` | Explicit repositories may include `startingRef`. A reported branch name does not prove a push; only `prUrl` does. |
 | No-repository launch | `documented` | Omit all target/source options, or pass `noRepository: true`. Launch-enabled profiles allow this by default; `allowNoRepository: false` opts out. The same policy covers lifecycle access across sessions; readback must show an empty repository list and no named/non-cloud environment. |
-| Multi-repository launch | `documented` | Supports up to 20 explicit repositories; every repository is authorized before launch and the exact set is verified on readback. |
+| Multi-repository launch | `documented` | Managed launches support up to 500 explicit repositories. This server checks every GitHub repository before launch and verifies the entire returned set before abbreviating the receipt. |
 | Usage | `documented`, `observed` | Token usage is published. Live REST responses also returned optional cost. |
 | Artifacts | `documented`, `observed` | Agent-scoped files written under the VM artifact directory. The REST API returns a short-lived download URL. |
 | Run stream | `documented`, `observed` | Full-history replay plus tail. REST remains the terminal-state authority; see `streaming.md`. After the retention window the endpoint may return `410 stream_expired` (`documented`); resume a dropped stream with `Last-Event-ID`. |

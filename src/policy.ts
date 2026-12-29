@@ -428,8 +428,7 @@ export function resolveModel(profile: Profile | undefined, requested: ModelInput
   return pinned ?? requested;
 }
 
-/** Cursor documents a maximum of 20 repositories on create. */
-const MAX_LAUNCH_REPOS = 20;
+export const MAX_LAUNCH_REPOS = 500;
 
 export interface LaunchRepo {
   url: string;
