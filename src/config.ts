@@ -163,6 +163,7 @@ export const ProfileSchema = z
     allowFileOverwrite: z.boolean().optional(),
     experimental: z.strictObject({
       vmResources: z.boolean().optional(),
+      startup: z.boolean().optional(),
     }).optional(),
     /** Pin `autoCreatePR`; when set, a call may not override it. */
     autoCreatePR: z.boolean().optional(),

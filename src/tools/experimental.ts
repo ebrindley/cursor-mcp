@@ -7,6 +7,7 @@ import { CursorReads, ReadFailure } from "../cursor-rpc.js";
 import { assertLivePin } from "../environment-api.js";
 import { PolicyError } from "../errors.js";
 import { currentRequestScope } from "../request-context.js";
+import { sanitize, wrap } from "../untrusted.js";
 import { READ } from "./annotations.js";
 import { defineTool } from "./register.js";
 import { fitsStructuredResponse, ok } from "./result.js";
@@ -35,6 +36,125 @@ const sample = z.object({
 const usage = z.object({
   limits, current: sample, history: z.array(sample).optional(), nextCursor: z.union([cursor, z.literal("")]).optional(),
 });
+
+const timingNames = ["UNKNOWN", "REQUEST_RECEIVED", "PREWARMED_POD_RECEIVED", "POD_REQUESTED",
+  "POD_READY", "FIRST_TOKEN", "STALE_SNAPSHOT_USED"];
+const timings = z.object({ events: z.array(z.object({
+  timestampMs: z.number().nonnegative(), turnNumber: counter.optional(),
+  event: z.union([z.string(), z.int()]).transform(value => {
+    if (typeof value === "number") return timingNames[value] ?? "UNKNOWN";
+    const name = value.replace(/^CLOUD_AGENT_TIMING_EVENT_TYPE_/, "");
+    return timingNames.includes(name) ? name : "UNKNOWN";
+  }),
+})).default([]) });
+
+const publicId = z.string().max(200).regex(/^[\w.-]+$/);
+const startupInfo = z.object({ composer: z.object({
+  composer: z.object({ bcId: agentId }),
+  usedEnvironmentVersion: z.object({ publicId: publicId.optional(), environmentPublicId: publicId.optional() }).optional(),
+  usedEnvironmentBuild: z.object({
+    bootInfo: z.object({ buildId: publicId.optional(), snapshotId: publicId.optional(), defaultImageFallback: z.boolean().optional() }).optional(),
+  }).optional(),
+  startupWarnings: z.array(z.unknown()).optional(),
+}) });
+
+const logCursor = z.strictObject({
+  agentId,
+  lastEventId: z.string().max(96).regex(/^\d+-\d+$/).optional(),
+  lastSetupEventId: z.string().max(96).regex(/^setup:[\w.:-]+$/).optional(),
+  lastDockerBuildEventId: z.string().max(96).regex(/^docker-build:[\w.:-]+$/).optional(),
+});
+const startupInput = z.strictObject({
+  agentId, part: z.enum(["timings", "provenance", "logs"]).default("timings"),
+  logCursor: logCursor.optional(), durationMs: z.int().min(1).max(10_000).default(3000),
+});
+const logMessage = z.object({
+  event: z.object({
+    eventId: z.string(),
+    event: z.record(z.string(), z.unknown()).optional(),
+    waterfallUpdate: z.object({
+      spanLog: z.object({ message: z.string() }).optional(),
+      spanStatusUpdate: z.object({ message: z.string().optional() }).optional(),
+    }).optional(),
+  }).optional(),
+  startError: z.unknown().optional(),
+});
+
+function logLine(message: NonNullable<z.infer<typeof logMessage>["event"]>): string | undefined {
+  const update = message.waterfallUpdate;
+  const span = update?.spanLog?.message ?? update?.spanStatusUpdate?.message;
+  if (span) return span;
+  for (const [key, value] of Object.entries(message.event ?? {})) {
+    if (/^(?:(?:prepare|install|verify|start|postStart)(?:Stdout|Stderr|ExitCode)|buildStatusMessage|buildExitCode)$/.test(key) &&
+        (typeof value === "string" || typeof value === "number")) return key + " " + value;
+  }
+  return undefined;
+}
+
+async function startup(rpc: CursorReads, args: z.infer<typeof startupInput>, policy: Policy) {
+  const source = "Experimental Cursor startup";
+  const base = { agentId: args.agentId, experimental: true, part: args.part };
+  const body = { bcId: args.agentId };
+  if (args.part === "timings") {
+    const { events } = await rpc.read("GetBackgroundComposerTimings", body, timings);
+    const first = events.slice(0, 100);
+    while (first.length && !fitsStructuredResponse({ ...base, events: first, omitted: events.length - first.length }, policy.maxResponseBytes)) first.pop();
+    const structured = { ...base, events: first, omitted: events.length - first.length };
+    return ok({ policy, source, structured, text: JSON.stringify(structured) });
+  }
+  if (args.part === "provenance") {
+    const { composer } = await rpc.read("GetBackgroundComposerInfo", body, startupInfo);
+    if (composer.composer.bcId !== args.agentId) throw new ReadFailure("invalid_response");
+    const structured = { ...base, version: composer.usedEnvironmentVersion, boot: composer.usedEnvironmentBuild?.bootInfo,
+      warningCount: composer.startupWarnings?.length ?? 0 };
+    if (!fitsStructuredResponse(structured, policy.maxResponseBytes)) throw new ReadFailure("too_large");
+    return ok({ policy, source, structured, text: JSON.stringify(structured) });
+  }
+  const { agentId: id, ...resume } = args.logCursor ?? { agentId: args.agentId };
+  let position = args.logCursor, excerpt = "", events = 0, startError = false;
+  let blocked = false, insideKey = false;
+  const label = "Cursor setup logs";
+  const stop = await rpc.setupLogs({ ...body, ...resume }, args.durationMs, raw => {
+    const frame = logMessage.safeParse(raw);
+    if (!frame.success) throw new ReadFailure("invalid_response");
+    if (frame.data.startError) startError = true;
+    const message = frame.data.event;
+    if (!message) return true;
+    if (events >= 100) return false;
+    const eventId = message.eventId;
+    const key = eventId.startsWith("setup:") ? "lastSetupEventId" :
+      eventId.startsWith("docker-build:") ? "lastDockerBuildEventId" : "lastEventId";
+    const next = logCursor.safeParse({ ...position, agentId: id, [key]: eventId });
+    if (!next.success) throw new ReadFailure("invalid_response");
+    if (position?.[key] === eventId) return true;
+    const line = logLine(message);
+    let redact = insideKey, nextInsideKey = insideKey;
+    for (const marker of line?.matchAll(/-----(BEGIN|END) [\w -]{0,64}PRIVATE KEY/gi) ?? []) {
+      redact = true;
+      nextInsideKey = marker[1]!.toUpperCase() === "BEGIN";
+    }
+    const safe = line && (redact || /bearer\s|:\/\/[^\s/@]+@/i.test(line) ||
+      /(?:authorization|token|password|secret|(?:api|private)[_-]?key)(?:[_-][\w-]{1,64})?["']?\s*[:=]/i.test(line)
+      ? "[redacted]" : sanitize(rpc.safeText(line)));
+    const text = safe ? excerpt + safe + "\n" : excerpt;
+    const preview = { ...base, logCursor: next.data, events: events + 1, startError: false, stoppedBy: "deadline",
+      pagingBlocked: false, excerpt: wrap(label, text, policy.maxResponseBytes) };
+    if (Buffer.byteLength(text) > policy.maxResponseBytes - 128 || !fitsStructuredResponse(preview, policy.maxResponseBytes)) {
+      blocked = events === 0;
+      return false;
+    }
+    excerpt = text;
+    insideKey = nextInsideKey;
+    position = next.data;
+    events++;
+    return true;
+  });
+  // A new page cannot infer that its first line belongs to a key on the previous page.
+  if (insideKey) throw new PolicyError("Setup logs ended inside a private key. Log data and cursor withheld.");
+  return ok({ policy, source, text: `Setup logs (${stop}, ${events} events).${blocked ? " Increase maxResponseBytes." : ""}\n${excerpt}`,
+    structured: { ...base, events, startError, stoppedBy: stop, pagingBlocked: blocked, ...(position && { logCursor: position }) },
+    fenced: { excerpt: { source: label, text: excerpt } } });
+}
 
 export function registerExperimentalReads(server: McpServer, client: CursorClient, policy: Policy,
   scope: AgentScope, apiKey: string, fetcher: typeof fetch = fetch): string[] {
@@ -92,5 +212,29 @@ export function registerExperimentalReads(server: McpServer, client: CursorClien
       }
     },
   })) names.push(name);
+  const startupName = "cursor_agent_startup";
+  if (grants.startup && isToolAllowed(profile, startupName, false) && defineTool(server, policy, profile, {
+    name: startupName,
+    config: {
+      title: "Experimental agent startup diagnostics",
+      description: "Read timing milestones (default), boot provenance or bounded setup logs for a managed agent. Logs may contain sensitive text. Resume logs with the same agent's logCursor.",
+      annotations: READ,
+      inputSchema: startupInput,
+      outputSchema: {
+        agentId, experimental: z.literal(true), part: z.string(), omitted: z.number().optional(),
+        events: z.union([z.number(), z.array(z.object({ event: z.string(), timestampMs: z.number(), turnNumber: z.number().optional() }))]).optional(),
+        version: startupInfo.shape.composer.shape.usedEnvironmentVersion,
+        boot: z.record(z.string(), z.unknown()).optional(), warningCount: z.number().optional(),
+        excerpt: z.string().optional(), logCursor: logCursor.optional(), startError: z.boolean().optional(),
+        stoppedBy: z.string().optional(), pagingBlocked: z.boolean().optional(),
+      },
+    },
+    handler: async (args: z.infer<typeof startupInput>) => {
+      if (args.logCursor && (args.part !== "logs" || args.logCursor.agentId !== args.agentId)) {
+        throw new PolicyError("Resume setup logs only for the original agent.");
+      }
+      return startup(await authorized(args.agentId), args, policy);
+    },
+  })) names.push(startupName);
   return names;
 }

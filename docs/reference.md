@@ -344,6 +344,7 @@ The key is read from the environment only.
 | `cursor_tail_run` | `GET /v1/agents/{id}/runs/{runId}/stream`, bounded excerpt; status verified over REST | |
 | `cursor_tail_agent` | [Bounded activity across runs](streaming.md#activity-across-runs) via `GET /v1/agents/{id}/stream` | |
 | `cursor_vm_resource_usage` | [Experimental resource samples](#experimental-reads) for an existing managed agent | |
+| `cursor_agent_startup` | [Experimental timing, boot information and setup logs](#experimental-reads) | |
 | `cursor_export_run` | `GET /v1/agents/{id}/runs/{runId}` then `.../stream`, whole replay to disk | yes, writes local files; needs a configured export root |
 | `cursor_get_usage` | `GET /v1/agents/{id}/usage` | |
 | `cursor_list_artifacts` | `GET /v1/agents/{id}/artifacts` | |
@@ -632,6 +633,24 @@ the response budget. `historyOmitted` counts earlier samples left out.
 Only a typed machine error establishes `asleep`, `worker_offline` or
 `not_ready`. A general outage reports `unavailable`. Use `cursor_vm_status`
 to check PTY readiness separately.
+
+Grant `experimental.startup: true` and `cursor_agent_startup` to inspect
+an existing agent by `agentId`. Choose one `part` per call.
+
+| Part | Returned evidence |
+|---|---|
+| `timings` (default) | Up to 100 timestamped milestones including pod readiness and first token. `omitted` counts later events that did not fit. |
+| `provenance` | Boot Build, snapshot and environment version identifiers when available, plus a warning count. These describe the agent's reported boot, separate from the environment's current selection. |
+| `logs` | Fenced setup output and phase messages, up to 100 events or 1 MiB of input within `durationMs` (default 3 seconds, maximum 10 seconds). |
+
+Logs can contain private source or secrets even after obvious credential
+lines are removed. Request them only when the client may receive the content.
+If a page ends inside a recognized private key block, the server withholds
+the page and cursor so the next read cannot resume inside the key.
+Pass the returned `logCursor` object unchanged to resume for the same agent.
+It keeps separate setup, Docker and general event positions. The server never
+advances past a log entry it cannot fit. If `pagingBlocked` is true, increase
+the response budget. Stream completion alone says nothing about run success.
 
 ### Environment inspection
 

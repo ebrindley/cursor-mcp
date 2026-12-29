@@ -99,3 +99,94 @@ it("fails closed on a missing measurement or unbounded response", async () => {
     expect((await f.call(resources)).isError).toBe(true);
   }
 });
+
+const startup = "cursor_agent_startup";
+const diagnostic = policy([startup], { startup: true });
+function frame(data: object, flag = 0) {
+  const payload = Buffer.from(JSON.stringify(data));
+  const header = Buffer.alloc(5);
+  header[0] = flag;
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, payload]);
+}
+function logs(...frames: Buffer[]) {
+  const data = Buffer.concat(frames);
+  return new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(data.subarray(0, 3));
+    controller.enqueue(data.subarray(3, 13));
+    controller.enqueue(data.subarray(13));
+    controller.close();
+  } }), { headers: { "content-type": "application/connect+json" } });
+}
+
+it("requests timing milestones without fetching a composer or log", async () => {
+  expect(fixture(policy(["*"], { vmResources: true })).names).not.toContain(startup);
+  const f = fixture(diagnostic, { GetBackgroundComposerTimings: Response.json({ events: [
+    { timestampMs: 100, event: "CLOUD_AGENT_TIMING_EVENT_TYPE_POD_READY" },
+    { timestampMs: 105, event: 5, turnNumber: 1 },
+  ] }) });
+  expect((await f.call(startup)).structuredContent).toMatchObject({ events: [{ event: "POD_READY" }, { event: "FIRST_TOKEN", turnNumber: 1 }] });
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
+});
+
+it.each([id, "bc-wrong"])("binds boot evidence to the requested agent and strips composer content (%s)", async bcId => {
+  const f = fixture(diagnostic, { GetBackgroundComposerInfo: Response.json({ composer: {
+    composer: { bcId }, prompt: "secret-field", startupWarnings: [{ userFacingMessage: "secret-field" }],
+    usedEnvironmentVersion: { publicId: "version", environmentPublicId: "env", environmentJson: "secret-field" },
+    usedEnvironmentBuild: { bootInfo: { buildId: "bld-test", snapshotId: "snap" } },
+  } }) });
+  const result = await f.call(startup, { part: "provenance" });
+  if (bcId !== id) expect(result.isError).toBe(true);
+  else expect(result.structuredContent).toMatchObject({ version: { publicId: "version" }, boot: { buildId: "bld-test" }, warningCount: 1 });
+});
+
+// A literal marker pair would make the fixture itself look like a leaked key.
+const keyMarker = (edge: "BEGIN" | "END") => `-----${edge} PRIVATE KEY-----`;
+
+it("keeps separate log cursors, redacts credentials and does not acknowledge clipped events", async () => {
+  const event = (eventId: string, installStdout: string) => frame({ event: { eventId, event: { installStdout } } });
+  const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+    event("setup:1", "installing"), event("docker-build:2", "TOKEN=secret-field"),
+    frame({ event: { eventId: "3-0", waterfallUpdate: { spanLog: { message: "private-access" } } } }),
+    event("setup:4", "AWS_SECRET_ACCESS_KEY=secret-field"), event("setup:5", "PRIVATE_KEY=secret-field"),
+    event("setup:6", '{"password": "secret-field"}'), event("setup:7", "https://user:secret-field@example.test"),
+    event("setup:8", keyMarker("BEGIN")), event("setup:9", "secret-field"),
+    event("setup:10", keyMarker("END")), event("setup:11", "done"),
+    event("setup:12", "x".repeat(1024)), frame({}, 2)) });
+  const result = await f.call(startup, { part: "logs", logCursor: { agentId: id, lastEventId: "2-0" } });
+  expect(result.structuredContent).toMatchObject({ stoppedBy: "limit", events: 11,
+    logCursor: { agentId: id, lastEventId: "3-0", lastSetupEventId: "setup:11", lastDockerBuildEventId: "docker-build:2" },
+    excerpt: expect.stringMatching(/CURSOR_UNTRUSTED.*installing.*redacted.*done/s) });
+  const wire = Buffer.from(f.fetcher.mock.calls[1]![1]?.body as Uint8Array);
+  expect(wire.readUInt32BE(1)).toBe(wire.length - 5);
+  expect(JSON.parse(wire.subarray(5).toString())).toEqual({ bcId: id, lastEventId: "2-0" });
+});
+
+it("never returns a resume cursor inside a private key", async () => {
+  const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+    frame({ event: { eventId: "1-0", event: { installStdout: "-----BEGIN RSA PRIVATE KEY-----" } } }), frame({}, 2)) });
+  const result = await f.call(startup, { part: "logs" });
+  expect(result.isError).toBe(true);
+  expect(result).not.toHaveProperty("structuredContent.logCursor");
+});
+
+it("refuses a foreign cursor and discards logs on a denied trailer or missing end frame", async () => {
+  for (const end of [frame({ error: { code: "permission_denied", message: "secret-field" } }, 2), Buffer.alloc(0)]) {
+    const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+      frame({ event: { eventId: "1-0", event: { installStderr: "secret-field" } } }), end) });
+    expect((await f.call(startup, { part: "logs" })).isError).toBe(true);
+  }
+  const foreign = fixture(diagnostic);
+  expect((await foreign.call(startup, { part: "logs", logCursor: { agentId: "bc-other" } })).isError).toBe(true);
+  expect(foreign.fetcher).not.toHaveBeenCalled();
+});
+
+it("stops an idle log stream on the requested deadline without retrying it", async () => {
+  const cancel = vi.fn();
+  const response = new Response(new ReadableStream({ cancel }), { headers: { "content-type": "application/connect+json" } });
+  const f = fixture(diagnostic, { AttachBackgroundComposerLogs: response });
+  const result = await f.call(startup, { part: "logs", durationMs: 30 });
+  expect(result.structuredContent).toMatchObject({ stoppedBy: "deadline", events: 0 });
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
+  expect(cancel).toHaveBeenCalledOnce();
+});
