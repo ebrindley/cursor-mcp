@@ -211,7 +211,7 @@ listing, artifact listing, bulk job and `cursor_delete_agent` tools, replaces an
 `cleanup` profile, and sets `deleteEnabled: true`. No other profile and not
 `defaultProfile` changes. It is refused when `defaultProfile` is `cleanup`, and when
 `deleteEnabled` is off and turning it on would widen another profile (see below).
-Without a policy file it creates the everyday policy as well.
+For a new policy, include `--repo OWNER/REPO` or `--account` to select the everyday scope.
 
 Run a process under it with `CURSOR_MCP_PROFILE=cleanup`. It is meant for a private
 helper process that shows the preview and requires human confirmation before

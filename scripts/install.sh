@@ -20,7 +20,8 @@ Usage: install.sh [install] [--host claude|codex|grok] [--with-cursor] [--yes]
 All mutation commands accept --dry-run (no writes or network).
 
 Installs from GitHub into ~/.local/share/cursor-mcp (CURSOR_MCP_ROOT overrides).
-New installations enable account-wide agent management and terminal access.
+New installations leave scope selection to setup --repo OWNER/REPO or setup --account.
+Add --terminal to setup for shell and file access.
 Existing policies and model selections are preserved.
 Requires Bash, Git, Node >=22.4, npm and tar; it does not install OS packages.
 Installation registers detected Claude Code, Codex and Grok clients,
@@ -238,17 +239,21 @@ if [ "$MODE" = update ]; then
   if [ -f "$existing_policy" ]; then
     terminal_rc=0
     "$NODE" -e 'let p; try { p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch { process.exit(2); } process.exit(p && (p.terminal || p.vm) ? 0 : 1);' "$existing_policy" </dev/null 2>/dev/null || terminal_rc=$?
-    [ "$terminal_rc" != 1 ] || log "Existing policy has no vm or terminal block, so the direct VM and terminal tools (status, wake, file transfer, execute and sessions) are not registered. Preview the change with: $NODE $ROOT/current/dist/bin.js setup --account --preview"
+    [ "$terminal_rc" != 1 ] || log "Existing policy has no vm or terminal block. Preview terminal access with $NODE $ROOT/current/dist/bin.js setup --repo OWNER/REPO --terminal --preview or, for account scope, setup --account --terminal --preview"
   fi
 fi
 
-# First installation configures account access; updates preserve existing policy.
+# Installation consent does not select an execution scope.
 if [ "$MODE" = install ]; then
   setup_policy="${CURSOR_MCP_POLICY:-$HOME/.config/cursor-mcp/policy.json}"
   if [ ! -e "$setup_policy" ] && [ ! -L "$setup_policy" ]; then
-    "$NODE" "$ROOT/current/dist/bin.js" setup --policy "$setup_policy" --yes </dev/null || {
-      log 'Installation succeeded; setup could not finish. Run cursor-mcp setup to retry.'
-    }
+    if [ -n "${CURSOR_MCP_POLICY:-}" ]; then
+      log 'The configured policy is missing. Create it before starting the server.'
+    else
+      log 'No policy was created. The server starts read-only.'
+    fi
+    log "Preview access with $NODE $ROOT/current/dist/bin.js setup --repo OWNER/REPO --preview. Use --account instead for account scope. Add --terminal for shell and files. Replace --preview with --yes to apply."
+  else
+    "$NODE" "$ROOT/current/dist/bin.js" doctor --offline </dev/null || log 'Installation succeeded. Check the configuration diagnostics above.'
   fi
-  "$NODE" "$ROOT/current/dist/bin.js" doctor --offline </dev/null || log 'Installation succeeded; check the configuration diagnostics above.'
 fi

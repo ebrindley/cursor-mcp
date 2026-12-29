@@ -16,8 +16,8 @@ import { MeSchema, RepositoriesSchema } from "./schemas.js";
 
 export const HELP = `Usage: cursor-mcp [--version | --help | setup [--repo OWNER/REPO | --account] [--terminal] [--cleanup-profile] [--environment NAME] [--model ID --fast false|true] [--preview | --yes] [--policy PATH] | doctor [--policy PATH] [--offline]]
 No arguments starts the stdio MCP server.
-setup defaults to account-wide agent management and terminal access, without a model pin.
---repo selects restricted setup. --account explicitly migrates an existing policy.
+Choose --repo for one repository or --account for account-wide management.
+Add --terminal to enable shell access and file transfer. No model is pinned by default.
 --cleanup-profile adds a "cleanup" profile that can delete agents and turns on deleteEnabled;
 it can run alone on an existing policy and leaves the default profile unchanged.
 CURSOR_MCP_PROFILE=NAME starts a server process under another profile. Use cleanup only from a private helper process, never as a model-facing client entry.
@@ -109,15 +109,16 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   if (!name || !activeProfile(parsed)) throw new Error("A valid default profile is required.");
   if (options.cleanupProfile && name === "cleanup") throw new Error("The default profile is named cleanup; deletion tools must not be in the default profile.");
   const profile = raw.profiles[name];
-  const account = options.account || (original === undefined && !target);
   // --cleanup-profile alone edits only the cleanup profile, so it needs no migration choice.
   const cleanupOnly = options.cleanupProfile && original !== undefined && !target && !options.account && !options.terminal
     && options.environment === undefined && options.model === undefined && options.fast === undefined;
-  if (original !== undefined && !target && !options.account && !cleanupOnly) throw new Error("Use --account explicitly to migrate an existing policy.");
+  if (!target && !options.account && !cleanupOnly) {
+    throw new SetupRefusal("Choose --repo OWNER/REPO or --account. Add --terminal for shell and file access.");
+  }
   if (original !== undefined && target && ((profile.repos ?? []).length !== 1 || profile.repos[0] === "*" || canonicalRepo(profile.repos[0]).key !== target.key)) {
     throw new Error("Existing repository scope differs; edit the scope separately before setup.");
   }
-  if (account) {
+  if (options.account) {
     profile.repos = ["*"];
     profile.environmentAccess = "account";
     delete profile.allowNoRepository;
@@ -137,8 +138,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
     profile.environments ??= [];
     if (!profile.environments.some((e: string | { name: string }) => (typeof e === "string" ? e : e.name).trim() === environment)) profile.environments.push(environment);
   }
-  const enableTerminal = options.terminal || account;
-  if (enableTerminal) {
+  if (options.terminal) {
     if (profile.allowShell === false) throw new SetupRefusal("The selected profile explicitly denies shell execution. Review allowShell before enabling the terminal.");
     if (Object.values(parsed.profiles).some(p => p.tools.includes("*"))) throw new Error("Replace wildcard tool grants in every profile before enabling terminal execution.");
     if (deletionTools.some(n => profile.tools.includes(n))) throw new Error("Remove deletion tools from the default profile before enabling terminal execution.");
@@ -168,8 +168,8 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   }
   const validated = PolicySchema.parse(raw);
   if (Object.values(validated.profiles).some(p => environmentBindingProblems(p).length > 0)) throw new Error("Existing environment bindings conflict; edit them separately.");
-  if (original !== undefined && (enableTerminal || options.cleanupProfile)) {
-    const skip = [...(enableTerminal ? [name] : []), ...(options.cleanupProfile ? ["cleanup"] : [])];
+  if (original !== undefined && (options.terminal || options.cleanupProfile)) {
+    const skip = [...(options.terminal ? [name] : []), ...(options.cleanupProfile ? ["cleanup"] : [])];
     const gains = await profileGains(parsed, validated, skip);
     if (gains.length > 0) {
       const advice = !parsed.deleteEnabled && validated.deleteEnabled
@@ -236,7 +236,7 @@ async function doctorWithin(
     add("environments", "info", profile.environmentAccess === "account" ? "Account-wide environment access; no per-name grants required." : profile.environments?.length
       ? "Environment grants configured; repository restrictions still apply."
       : "No environment grants. Agents reporting a named environment are refused; use setup --account --yes, or setup --repo OWNER/REPO --environment NAME --yes.");
-    add("terminal", "info", !loaded.vm ? "Not configured. Use setup --account --yes, or setup --repo OWNER/REPO --terminal --yes."
+    add("terminal", "info", !loaded.vm ? "Not configured. Preview setup --repo OWNER/REPO --terminal --preview or setup --account --terminal --preview."
       : !loaded.terminal?.executeEnabled || !(profile.allowShell ?? loaded.deleteEnabled) || !["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input"].every(allowed)
         ? "Configured with restricted execution permissions; live access not checked."
         : `Execution configured (${loaded.vm.targets} targets); live access not checked.`);

@@ -317,11 +317,12 @@ test('noninteractive install without consent fails without writes', t => {
 });
 
 
-test('unattended fresh install invokes default setup without a repository questionnaire', t => {
+test('unattended fresh install leaves the server read-only and offers a setup preview', t => {
   const f = fixture(t);
   const output = f.ok('install', '--yes');
-  assert.match(output, /SETUP_DEFAULT_ACCOUNT/);
-  assert.doesNotMatch(output, /setup --repo OWNER\/REPO/);
+  assert.doesNotMatch(output, /SETUP_DEFAULT_ACCOUNT/);
+  assert.match(output, /starts read-only/);
+  assert.match(output, /setup --repo OWNER\/REPO --preview/);
   assert.equal(fs.existsSync(path.join(f.home, '.config/cursor-mcp/policy.json')), false);
 });
 
@@ -357,7 +358,7 @@ test('update reports an existing policy without a terminal block and leaves it u
   f.commit('second');
   const output = f.ok('update', '--unattended');
   assert.match(output, /no vm or terminal block/);
-  assert.match(output, /setup --account --preview/);
+  assert.match(output, /setup --account --terminal --preview/);
   assert.equal(f.read(policy), original);
   fs.writeFileSync(policy, '{"defaultProfile":"dev","profiles":{"dev":{"tools":["cursor_whoami"]}},"terminal":{"targets":"profile","executeEnabled":true}}\n');
   f.commit('third');

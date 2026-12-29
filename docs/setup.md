@@ -160,9 +160,9 @@ Use `install --host claude` (or `codex` / `grok`, repeatable) to select clients 
 add one later. Cursor is opt-in with `install --with-cursor`; a new Cursor entry
 stores the supplied `CURSOR_API_KEY` in its private configuration. Existing
 registrations retain their launcher, credentials and settings; legacy `npx`
-package registrations migrate to Node. Fresh installation creates the
-account-wide policy described under [Capability setup](#capability-setup);
-existing policies are preserved. If no client is detected, the installer reports
+package registrations migrate to Node. Fresh installation leaves policy creation
+to [Capability setup](#capability-setup). Existing policies are preserved.
+If no client is detected, the installer reports
 that and can be rerun after a client is available.
 
 ```bash
@@ -196,9 +196,11 @@ See [Development](reference.md#development) for manual source builds.
 
 ### Capability setup
 
-Fresh installation runs `setup` automatically: account-wide repository and
-environment access, agent management and terminal tools, no model pin, and no
-deletion tools. Existing policies are preserved during installation and updates.
+Fresh installation leaves the server read-only when its default policy is absent.
+If `CURSOR_MCP_POLICY` names a missing file, startup fails until you create it.
+Choose `setup --repo OWNER/REPO` for one GitHub repository or `setup --account`
+for account scope. Both require `--terminal` to add shell and file access.
+Existing policies are preserved during installation and updates.
 Run `setup --account --yes` to migrate an existing default profile. `--preview`
 shows changes without writing. Model selections and unrelated settings survive
 migration. Migration removes per-environment repository limits to inherit account-wide

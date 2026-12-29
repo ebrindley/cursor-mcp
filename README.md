@@ -45,11 +45,9 @@ You need:
 - Claude Code, Codex, Grok, or Cursor as your MCP client.
 
 Installation uses GitHub source and automates dependency installation and building.
-Without a policy file, the server is read-only. On a fresh installation, the
-installer creates an account-wide policy for agent management and terminal access
-across repositories and environments your Cursor account can access. Deletion
-tools are excluded, and existing policies are preserved. For narrower access,
-see [restricted profiles][policy-setup] before launching work.
+The installer preserves existing policies. Without a policy the server starts
+read-only. Choose a repository before launching work, or explicitly grant
+account-wide access. See [restricted profiles][policy-setup].
 
 ### 1. Install the server
 
@@ -70,11 +68,16 @@ client. Cursor's documentation now links to grok.com for keys. Keep the key out 
 this checkout and shared configuration. The server does not load `.env` files
 itself. Desktop clients may need their own [environment configuration][cursor-setup].
 
-### 3. Check setup
+### 3. Choose your scope and check setup
 
-Run the installation check:
+For a new installation, replace `OWNER/REPO` with your GitHub repository.
+The repository preset requests automatic PR creation. Use `--account` in
+place of `--repo OWNER/REPO` for account-wide access. Add `--terminal` to
+both setup commands for shell and file transfer access.
 
 ```bash
+node ~/.local/share/cursor-mcp/current/dist/bin.js setup --repo OWNER/REPO --preview
+node ~/.local/share/cursor-mcp/current/dist/bin.js setup --repo OWNER/REPO --yes
 node ~/.local/share/cursor-mcp/current/dist/bin.js doctor
 ```
 

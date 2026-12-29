@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.37.0
+
+Fresh installation leaves policy creation to the operator. Choose `setup --repo
+OWNER/REPO` or `setup --account` and add `--terminal` for shell and file access.
+Unattended installation no longer grants account access. Updates preserve existing policies.
+
 ## 0.36.1
 
 New terminal setups grant shell access without enabling deletion or upload

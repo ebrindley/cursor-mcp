@@ -225,9 +225,16 @@ it("appends explicit environment grants, preserves structured bindings, and diag
 });
 
 
-it("sets up account access without a model and explicitly migrates while preserving preferences", async () => {
+it("requires a deliberate scope before creating a policy and leaves terminal access opt-in", async () => {
   const path = await destination();
-  await setup(undefined, path, {}, {});
+  for (const opts of [{}, { yes: true }, { preview: true }, { terminal: true }, { cleanupProfile: true }]) {
+    await expect(setup(undefined, path, opts)).rejects.toThrow("--repo OWNER/REPO or --account");
+  }
+  const preview = await setup(undefined, path, { account: true, preview: true });
+  expect(preview).toContain('"environmentAccess": "account"');
+  expect(preview).not.toContain("cursor_terminal_execute");
+  await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  await setup(undefined, path, { account: true }, {});
   let raw = JSON.parse(await readFile(path, "utf8"));
   let profile = raw.profiles[raw.defaultProfile];
   expect(profile.repos).toEqual(["*"]);
@@ -237,7 +244,9 @@ it("sets up account access without a model and explicitly migrates while preserv
   expect(resolveCreateAgentLaunch(profile, { noRepository: true })).toEqual({ kind: "no-repository" });
   expect(resolveAutoCreatePR(profile, false)).toBe(false);
   expect(resolveAutoCreatePR(profile, true)).toBe(true);
-  expect(profile.tools.filter((n: string) => n.startsWith("cursor_terminal_"))).toHaveLength(11);
+  expect(profile.tools).not.toContain("cursor_terminal_execute");
+  expect(raw).not.toHaveProperty("vm");
+  expect(raw).not.toHaveProperty("terminal");
   expect(profile.tools).not.toContain("cursor_delete_agent");
   expect(profile.tools).not.toContain("cursor_delete_environment");
   for (const name of ["first", "new-environment"]) {
@@ -371,7 +380,7 @@ describe("cleanup profile setup", () => {
     expect(await readFile(dormant, "utf8")).toBe(before);
     // The default profile's own requested terminal tools are not a refusal.
     const clean = await existing({ profiles: { dev, other: { tools: ["read:*"] } } });
-    await setup(undefined, clean, { account: true, cleanupProfile: true, yes: true });
+    await setup(undefined, clean, { account: true, terminal: true, cleanupProfile: true, yes: true });
     const raw = JSON.parse(await readFile(clean, "utf8"));
     expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
     expect(raw.profiles.dev.tools).toContain("cursor_terminal_execute");
@@ -396,7 +405,7 @@ describe("cleanup profile setup", () => {
   it("creates a new policy with the cleanup profile and parses the flag", async () => {
     const path = await destination();
     const out: string[] = [];
-    expect(await runSetupCommand(["setup", "--cleanup-profile", "--policy", path], (s) => out.push(s), () => {})).toBe(0);
+    expect(await runSetupCommand(["setup", "--repo", "O/R", "--cleanup-profile", "--policy", path], (s) => out.push(s), () => {})).toBe(0);
     const raw = JSON.parse(await readFile(path, "utf8"));
     expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
     expect(raw.profiles[raw.defaultProfile].tools).not.toContain("cursor_delete_agent");
