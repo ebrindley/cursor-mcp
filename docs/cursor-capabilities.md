@@ -67,11 +67,16 @@ readback.
 
 Docs-site redirect (2026-12-05, `observed`). The `cursor.com/docs/*` pages above
 now answer `308` and redirect to `docs.grok.com/build/agents-window/...`, an
-apparent Grok Build rebrand of the documentation. The OpenAPI file at
-`cursor.com/docs-static/` still downloads directly and remains the authority for
-paths and fields (OpenAPI `info.version` is still `1.0.0`). Treat the page URLs
-as unverified until the redirected pages are re-read; this refresh did not
-re-read them.
+apparent Grok Build rebrand of the documentation.
+
+On 2026-12-29 the linked Grok OpenAPI still had 41 paths and 56 operations.
+The [endpoint guide](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#automations)
+also documents `GET /v1/automations` and `GET` and `PATCH /v1/automations/{id}`.
+These are absent from the specification and outside the MCP tool surface.
+The offline checks in `tests/agents.test.ts` and `tests/tools.builds.test.ts`
+pin the published launch limits (500 repositories, 20 subagents and five images),
+the managed environment request and active Build selection. They detect local
+drift against that baseline. Compare both sources during an upstream refresh.
 
 Implementation notes are in [streaming.md](streaming.md). Labels describe
 documented or previously observed behavior, not a fresh live-service guarantee.

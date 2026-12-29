@@ -273,8 +273,9 @@ describe("public Build reads", () => {
     expect(result.structuredContent).toMatchObject({ status: "READBACK_STALE" });
   });
   it.each([{ type: "build", buildId: "bld-1" }, { type: "universal_image" }])("reports active Build selection %j", async active => {
-    const { result } = await invoke("cursor_get_active_build", { environmentPublicId: "env-alpha" },
+    const { result, calls } = await invoke("cursor_get_active_build", { environmentPublicId: "env-alpha" },
       { ...base, "/v1/environments/env-alpha/builds/active": active });
+    expect(calls).toEqual(["/v1/environments/env-alpha", "/v1/environments/env-alpha/builds/active"]);
     expect(result.structuredContent).toMatchObject({ activeBuild: { readable: true, ...active } });
   });
   it.each([{ ...build, id: "bld-other" }, { ...build, environmentId: "env-other" }])("rejects mismatched Build identity", async row => {

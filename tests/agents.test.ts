@@ -1072,7 +1072,11 @@ describe("cursor_create_agent", () => {
     const body = JSON.parse(
       String((fetchImpl.mock.calls[0]![1] as RequestInit).body),
     );
-    expect(body.env).toEqual({ type: "cloud", name: "prod" });
+    expect(new URL(String(fetchImpl.mock.calls[0]![0])).pathname).toBe("/v1/agents");
+    expect(fetchImpl.mock.calls[0]![1]?.method).toBe("POST");
+    expect(body).toMatchObject({
+      prompt: { text: "inspect the workspace" }, env: { type: "cloud", name: "prod" },
+    });
     expect(body).not.toHaveProperty("repos");
   });
 
@@ -1608,10 +1612,16 @@ describe("cursor_create_agent", () => {
     });
   });
 
-  it("does not expose provider credential fields on the launch tool", async () => {
+  it("advertises the supported v1 launch limits and omits provider credential fields", async () => {
     const client = await connect(fetchImpl, policy(["*"]));
     const { tools } = await client.listTools();
     const create = tools.find((t) => t.name === "cursor_create_agent");
+    // Independent of the implementation constants. See the capability reference for the v1 baseline.
+    expect(create?.inputSchema.properties).toMatchObject({
+      repos: { maxItems: 500, items: { required: ["url"] } },
+      customSubagents: { maxItems: 20 },
+      images: { maxItems: 5 },
+    });
     const schema = JSON.stringify(create?.inputSchema ?? {});
     expect(schema).not.toMatch(/envVars/);
     expect(schema).not.toMatch(/mcpServers/);
