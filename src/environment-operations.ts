@@ -1087,19 +1087,20 @@ export function attributeTriggeredBuild(args: {
   };
 }
 
-/** The adapter submits only drafts. A non-draft manual trigger remains an owner action. */
+/** Manual guidance is shared by the trigger tool, the catalog and the lifecycle planner. */
 export function manualTriggerResidual(environmentPublicId: string): OwnerActionResidual {
   return ownerActionResidual({
     action: "TRIGGER_BUILD",
     authority: "browser-session",
     environmentPublicId,
     reason:
-      "This adapter only submits draft Builds. A non-draft Build can change what new agents boot from.",
+      "This action provides dashboard instructions and submits no Build. A successful non-draft Build can change what new agents boot from.",
     requiredReadback:
-      "a list-environment-builds row for the new buildId with a non-draft trigger and a terminal status",
+      "the exact new buildId, its draft flag and terminal status, and a separate check of the active Build",
     nextSteps: [
       "Trigger the Build from the environment dashboard, then monitor the exact buildId here.",
-      "Or trigger a draft Build with kind=draft to test configuration without activating it.",
+      "If authorized, cursor_trigger_build with kind=rebuild requests a non-draft Build of the saved configuration. It requires activationEnabled and confirmNonDraft=true.",
+      "To test without activation, request a confirmed draft with cursor_trigger_build and kind=draft.",
     ],
   });
 }

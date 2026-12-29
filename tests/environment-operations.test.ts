@@ -757,11 +757,12 @@ describe("capability residuals", () => {
     expect(residual.requiredReadback).toContain("terminal cancelled status");
   });
 
-  it("returns TRIGGER_BUILD for a host-wide Build and offers the draft path instead", () => {
+  it("distinguishes manual guidance from a gated rebuild and a draft", () => {
     const residual = manualTriggerResidual(ENV);
     expect(residual.action).toBe("TRIGGER_BUILD");
     expect(residual.buildId).toBeUndefined();
-    expect(residual.nextSteps.join(" ")).toContain("draft");
+    expect(residual.reason).toContain("This action provides dashboard instructions and submits no Build.");
+    expect(residual.nextSteps.join(" ")).toMatch(/kind=rebuild.*activationEnabled.*confirmNonDraft=true.*kind=draft/);
   });
 });
 
