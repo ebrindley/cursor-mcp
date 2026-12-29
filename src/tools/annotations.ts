@@ -5,8 +5,7 @@
  * shared rather than restated per module: the same operation must not read as
  * read-only in one file and not in another.
  *
- * `destructiveHint` is load-bearing here, not advisory. `defineTool` refuses to
- * register a destructive tool unless the policy file sets `deleteEnabled`.
+ * `destructiveHint` also requires a shell or deletion grant at registration.
  */
 
 /** A read. Safe to repeat, changes nothing. */

@@ -337,6 +337,15 @@ describe("cleanup profile setup", () => {
     expect(await readFile(path, "utf8")).toBe(before);
   });
 
+  it("respects independent shell and overwrite permissions when enabling cleanup", async () => {
+    const path = await existing({ deleteEnabled: false, vm: { agentId: "bc-test", files: { enabled: true } },
+      terminal: { executeEnabled: true }, profiles: { dev: { ...dev, allowShell: true, allowFileOverwrite: false,
+        tools: ["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input", "cursor_vm_put_file"] } } });
+    expect((await doctor(path, true, {})).find(row => row.check === "terminal")?.message).toContain("Execution configured");
+    await setup(undefined, path, { cleanupProfile: true, yes: true });
+    expect((await loadPolicy(path, true)).profiles.dev).toMatchObject({ allowShell: true, allowFileOverwrite: false });
+  });
+
   it("judges the gate as it was before --account or --terminal turned it on", async () => {
     const dormant = await existing({ deleteEnabled: false, profiles: { dev, other: { tools: ["read:*", "cursor_delete_agent"] } } });
     const before = await readFile(dormant, "utf8");

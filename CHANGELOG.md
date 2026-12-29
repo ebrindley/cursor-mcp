@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.36.0
+
+Profiles can set `allowShell` and `allowFileOverwrite` independently of deletion.
+An omitted flag preserves the profile’s existing `deleteEnabled` behavior.
+No policy rewrite is required. Build permissions are unchanged.
+
 ## 0.35.0
 
 `cursor_inspect_environment` uses REST by default. Request `mode: "runtime"`

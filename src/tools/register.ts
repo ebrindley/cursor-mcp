@@ -75,6 +75,8 @@ export interface ToolSpec<C extends GateableConfig, A extends unknown[]> {
    * must not grant promotion.
    */
   activation?: boolean;
+  /** Destructive tools use the deletion gate unless explicitly classified as shell execution. */
+  destructiveClass?: "shell";
   /** null lets a phased adapter select its budget before admission. */
   waitBudgetMs?: number | null | ((...args: A) => number | null);
   handler: (...args: A) => Promise<ToolResult>;
@@ -95,15 +97,10 @@ export function defineTool<C extends GateableConfig, A extends unknown[]>(
     log.debug(`${spec.name} not permitted by the active profile; not registered`);
     return false;
   }
-  // A destructive tool needs `deleteEnabled` on top of the allowlist. Without
-  // this, `tools: ["*"]` -- which is what an operator writes to mean "I trust
-  // this server" -- would silently also grant irreversible deletion, and
-  // `deleteEnabled: false` would be a setting nothing read.
-  //
-  // Keyed on the annotation rather than a name list, so a destructive tool added
-  // later cannot arrive without the gate by forgetting to update this file.
-  if (spec.config.annotations?.destructiveHint === true && !policy.deleteEnabled) {
-    log.debug(`${spec.name} is destructive and deleteEnabled is off; not registered`);
+  // A shell grant never enables deletion. Keep the destructive hint visible to clients in either case.
+  const permitted = spec.destructiveClass === "shell" ? profile?.allowShell ?? policy.deleteEnabled : policy.deleteEnabled;
+  if (spec.config.annotations?.destructiveHint === true && !permitted) {
+    log.debug(`${spec.name} lacks its destructive permission`);
     return false;
   }
   // Reserved for a future promotion tool; no current registration uses it. The

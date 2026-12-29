@@ -208,10 +208,13 @@ describe("registration", () => {
   it("registers environment deletion only with the root deletion gate", () => {
     const cursor = new CursorClient({ apiKey: "sk-test", baseUrl: "https://api.example.test" });
     const delegated = fake((handle) => ({ state: "pending", handle, runStatus: "RUNNING" })).runner;
+    const granted = policy(["cursor_delete_environment"]);
+    granted.profiles.p!.allowShell = true;
+    granted.profiles.p!.allowFileOverwrite = true;
     const off = registerEnvironmentOperationTools(
       new McpServer({ name: "cursor-mcp", version: "test" }),
       cursor,
-      policy(["cursor_delete_environment"]),
+      granted,
       new AgentScope(cursor, undefined),
       delegated,
     );

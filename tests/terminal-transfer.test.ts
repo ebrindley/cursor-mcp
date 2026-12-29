@@ -532,27 +532,28 @@ test('tools register only with the grants execute needs, and put and get run thr
   } finally { await client.close(); await server.close(); f.service.close(); }
 });
 
-test('overwrite is refused before any remote command unless deleteEnabled', { timeout: 60000 }, async () => {
+test.each([undefined, false, true])('checks overwrite before remote commands with allowFileOverwrite=%s', { timeout: 60000 }, async allowFileOverwrite => {
   for (const deleteEnabled of [false, true]) {
     const f = vm(), old = randomBytes(64), next = randomBytes(64), input = localFile('data.bin', next);
     writeFileSync(f.remote('data.bin'), old);
     const server = new McpServer({ name: 'fixture', version: '1' });
     registerTerminalTools(server, PolicySchema.parse({ deleteEnabled, vm: { agentId: 'bc-test', files: { enabled: true, inputRoot: input } }, terminal: { executeEnabled: true },
-      defaultProfile: 'terminal', profiles: { terminal: { tools: ['*'] } } }), '', f.service);
+      defaultProfile: 'terminal', profiles: { terminal: { allowFileOverwrite, tools: ['*'] } } }), '', f.service);
     const client = new Client({ name: 'fixture-client', version: '1' });
     const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
     try {
       await client.callTool({ name: 'cursor_vm_status', arguments: {} });
       const before = f.commands.length;
       const put = await client.callTool({ name: 'cursor_vm_put_file', arguments: { localPath: join(input, 'data.bin'), remotePath: f.remote('data.bin'), overwrite: true } });
-      if (deleteEnabled) {
+      if (allowFileOverwrite ?? deleteEnabled) {
         expect(put.structuredContent).toMatchObject({ status: 'transferred' });
         expect(readFileSync(f.remote('data.bin')).equals(next)).toBe(true);
       } else {
-        expect(put.structuredContent).toMatchObject({ status: 'refused', reason: 'overwrite_requires_delete_enabled', overwrite: true });
+        const reason = allowFileOverwrite === false ? 'overwrite_disabled' : 'overwrite_requires_delete_enabled';
+        expect(put.structuredContent).toMatchObject({ status: 'refused', reason, overwrite: true });
         // With no destination named there is nothing to echo.
         const bare = await client.callTool({ name: 'cursor_vm_put_file', arguments: { localPath: join(input, 'data.bin'), overwrite: true } });
-        expect(bare.structuredContent).toMatchObject({ status: 'refused', reason: 'overwrite_requires_delete_enabled' });
+        expect(bare.structuredContent).toMatchObject({ status: 'refused', reason });
         expect(bare.structuredContent).not.toHaveProperty('remotePath');
         expect(f.commands.length).toBe(before);
         expect(readFileSync(f.remote('data.bin')).equals(old)).toBe(true);

@@ -99,11 +99,10 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   const artifactsReachable = isToolAllowed(profile, 'cursor_list_artifacts', true) && isToolAllowed(profile, 'cursor_get_artifact_url', true);
   /** A transfer runs many internal commands, so it has its own ceiling instead of the 45 s foreground budget. */
   const transfer = async (operation: 'put_file' | 'get_file', args: Record<string, unknown>) => {
-    // Replacing a remote file is a deletion in effect, so it keeps the deleteEnabled gate that the
-    // tool registration no longer applies. Refused before admission, so nothing is read or run.
-    if (operation === 'put_file' && args.overwrite === true && !policy.deleteEnabled) {
+    if (operation === 'put_file' && args.overwrite === true && !(profile?.allowFileOverwrite ?? policy.deleteEnabled)) {
       const agentId = typeof args.agentId === 'string' ? args.agentId : config.agentId;
-      return render(fitTransferResult({ status: 'refused', operation, reason: 'overwrite_requires_delete_enabled',
+      const reason = profile?.allowFileOverwrite === false ? 'overwrite_disabled' : 'overwrite_requires_delete_enabled';
+      return render(fitTransferResult({ status: 'refused', operation, reason,
         ...(typeof args.remotePath === 'string' ? { remotePath: args.remotePath } : {}),
         overwrite: true, stepsCompleted: [], ...(agentId ? { agentId } : {}) }, policy.maxResponseBytes));
     }
@@ -173,7 +172,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     const vmTool = VM_OPERATIONS.has(operation);
     const name = `${vmTool ? 'cursor_vm' : 'cursor_terminal'}_${operation}`;
     if (defineTool(server, policy, profile, { name, ...(operation === 'wake' || operation.endsWith('_file') ? { waitBudgetMs: null } : { waitBudgetMs: foregroundMs(operation) }), config: { title: `Cursor Cloud: ${vmTool ? 'VM' : 'VM terminal'} ${operation.replaceAll('_', ' ')}`, description, inputSchema: { agentId: z.string().max(128).regex(/^bc-[A-Za-z0-9-]+$/).optional(), ...schema }, annotations },
-      handler })) names.push(name);
+      ...(annotations.destructiveHint && { destructiveClass: 'shell' }), handler })) names.push(name);
   };
   add('status', 'Check VM availability and get its command sessionId and machineFingerprint (opaque); does not intentionally request a wake. agentId defaults to the configured target. overview lists retained targets; follow targetNextOffset.', { overview: z.boolean().default(false), targetOffset: z.number().int().min(0).max(128).default(0), targetLimit: z.number().int().min(1).max(128).default(10) }, READ);
   add('wake', 'Explicitly request VM wake once if discovery succeeds but its gateway is unavailable. Restores a dropped terminal connection, and may resume a suspended VM; if cursor_vm_status still reports gateway_unavailable afterwards, an agent run resumes it. No agent prompt or command replay. wakeOutcome is acknowledgement, not readiness; unknown must not be automatically retried. waitMs bounds readiness checks after submission (0 skips); precheck up to 30s, each HTTP request up to 10s.',
@@ -191,7 +190,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   add('reset', 'Release settled command results and rotate command sessionId. Active or unresolved results carry into the new session. Also releases a file transfer\'s unresolved private command that would otherwise keep blocking (transferReleased: true), locally and with no remote call. Old session IDs fail; interactive terminals are unaffected.', { sessionId }, CANCEL);
   const remotePath = z.string().min(1).max(1024);
   const localPath = z.string().min(1).max(4096);
-  add('put_file', 'Upload a local file or folder to the VM. localPath is absolute or relative to the working directory, inside vm.files.uploadRoots, never a secret location such as ~/.ssh. remotePath defaults to the VM home (or vm.files.remoteDir); a directory receives it under its local name. Limits: vm.files.maxFileBytes and maxFolder*. sha256-verified; a taken destination is refused unless overwrite is true (files only; needs deleteEnabled).',
+  add('put_file', 'Upload a local file or folder to the VM. localPath must be under vm.files.uploadRoots and outside secret locations. remotePath defaults to the VM home or vm.files.remoteDir. Verifies SHA-256. Replacing a file requires overwrite=true and profile permission. Folders cannot be replaced.',
     { localPath, remotePath: remotePath.optional(), overwrite: z.boolean().default(false) }, CREATE, args => transfer('put_file', args));
   add('get_file', 'Download a VM file or folder. remotePath is absolute or relative to the VM home or vm.files.remoteDir. localPath defaults to vm.files.downloadDir, inside vm.files.downloadRoots. Never overwrites: a taken name gets " (1)"; the result has the path. Limits: vm.files.maxFileBytes and maxFolder*. For job deliverables prefer artifacts (cursor_list_artifacts): no terminal grant or limit. Use this for logs or telemetry.',
     { remotePath, localPath: localPath.optional() }, LOCAL_WRITE, args => transfer('get_file', args));

@@ -97,6 +97,12 @@ writable by a tool. Default location `~/.config/cursor-mcp/policy.json`, overrid
   not appear until you set it. Archive is reversible and suits VMs you will reuse; delete
   is permanent and is the normal end for a finished VM. Delete runs under a separate
   [cleanup profile](#the-cleanup-profile) rather than the everyday one.
+- Profile `allowShell` controls execute, session creation and session input.
+  Profile `allowFileOverwrite` controls replacing a VM file with `cursor_vm_put_file`.
+  Each omitted flag inherits `deleteEnabled`. Set either flag explicitly to grant
+  or deny just that capability. Neither flag authorizes deletion. VM configuration,
+  tool names, file settings and target checks still apply. Shell commands can
+  modify files even when the upload tool cannot overwrite them.
 - `activationEnabled` — a second gate, off by default, for one operation: the non-draft
   rebuild (`cursor_trigger_build` with `kind: "rebuild"`), whose successful Build can become
   what new agents boot from. It also needs `confirmNonDraft: true` on the call, and the handler
@@ -213,9 +219,9 @@ starting a delete job. Do not register it as a server on a
 model-facing client: the model could then pass `confirm: true` itself.
 
 `deleteEnabled` is one switch for every profile, so setup refuses to turn it on when that
-would widen another profile. In the current tool set, `deleteEnabled` unlocks deletion
-tools, terminal `execute`, `session_create` and `session_input`, and `overwrite` on
-`cursor_vm_put_file`. If any other profile names one of those, setup lists the profile
+would widen another profile. It unlocks deletion tools and, for profiles
+inheriting those permissions, shell execution and file replacement.
+If another profile would gain access, setup lists the profile
 and the tools and stops; review them and set `deleteEnabled` yourself, or remove the
 tools, then rerun.
 

@@ -158,6 +158,9 @@ export const ProfileSchema = z
      * every tool, and `"read:*"` for every read-only tool.
      */
     tools: z.array(z.string().min(1)),
+    /** Absent values inherit the historical deleteEnabled requirement independently. */
+    allowShell: z.boolean().optional(),
+    allowFileOverwrite: z.boolean().optional(),
     /** Pin `autoCreatePR`; when set, a call may not override it. */
     autoCreatePR: z.boolean().optional(),
     /** Pin the supervisor model for ordinary/delegated launches and follow-up runs. */

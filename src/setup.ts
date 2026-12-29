@@ -68,7 +68,9 @@ async function deleteGateGains(policy: Policy, skip: readonly string[]): Promise
     const before = await registered(false, profileName);
     const gained = (await registered(true, profileName)).filter(n => !before.includes(n));
     // Upload roots can come from the launcher, so setup cannot infer them from the policy file.
-    if (before.includes("cursor_vm_put_file")) gained.push("cursor_vm_put_file overwrite");
+    if (before.includes("cursor_vm_put_file") && policy.profiles[profileName]?.allowFileOverwrite === undefined) {
+      gained.push("cursor_vm_put_file overwrite");
+    }
     if (gained.length > 0) gains.push(`profile "${profileName}" would gain ${gained.join(", ")}`);
   }
   return gains;
@@ -174,7 +176,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   const validated = PolicySchema.parse(raw);
   if (Object.values(validated.profiles).some(p => environmentBindingProblems(p).length > 0)) throw new Error("Existing environment bindings conflict; edit them separately.");
   const cleanup = options.cleanupProfile ? { cleanupProfile: raw.profiles.cleanup, deleteEnabled: raw.deleteEnabled } : {};
-  const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
+  const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, allowShell: profile.allowShell, allowFileOverwrite: profile.allowFileOverwrite, vm: raw.vm, terminal: raw.terminal, deleteEnabled: raw.deleteEnabled }, null, 2);
   const cleanupNote = options.cleanupProfile ? "\nThe cleanup profile can delete agents permanently. Use CURSOR_MCP_PROFILE=cleanup only in a private helper process that shows the preview and requires human confirmation. Do not register it with a model-facing MCP client. No other profile gains a tool from deleteEnabled." : "";
   // Cleanup-only setup does not touch the default profile, so the default-profile advisory does not apply.
   const advisory = (!cleanupOnly && Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))
@@ -232,7 +234,7 @@ async function doctorWithin(
       ? "Environment grants configured; repository restrictions still apply."
       : "No environment grants. Agents reporting a named environment are refused; use setup --account --yes, or setup --repo OWNER/REPO --environment NAME --yes.");
     add("terminal", "info", !loaded.vm ? "Not configured. Use setup --account --yes, or setup --repo OWNER/REPO --terminal --yes."
-      : !loaded.terminal?.executeEnabled || !loaded.deleteEnabled || !["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input"].every(allowed)
+      : !loaded.terminal?.executeEnabled || !(profile.allowShell ?? loaded.deleteEnabled) || !["cursor_terminal_execute", "cursor_terminal_session_create", "cursor_terminal_session_input"].every(allowed)
         ? "Configured with restricted execution permissions; live access not checked."
         : `Execution configured (${loaded.vm.targets} targets); live access not checked.`);
     add("cursor-cli", "info", loaded.cursorCli ? "Optional CLI configured; readiness not checked." : "Optional CLI not configured; not required for terminal access.");

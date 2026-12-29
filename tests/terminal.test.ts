@@ -443,11 +443,12 @@ test('a session_mismatch refusal marks only execute as not submitted', async () 
 test('terminal config is opt-in, unknown keys fail, and execute/cancel use their existing distinct gates', async () => {
   const server = new McpServer({ name: 'fixture', version: '1' }); expect(registerTerminalTools(server, PolicySchema.parse({}))).toEqual([]);
   expect(() => PolicySchema.parse({ unknownOption: true })).toThrow();
-  for (const deleteEnabled of [false, true]) for (const executeEnabled of [false, true]) {
+  for (const deleteEnabled of [false, true]) for (const executeEnabled of [false, true]) for (const allowShell of [undefined, true, false]) {
     const server = new McpServer({ name: 'fixture', version: '1' });
     const names = registerTerminalTools(server, PolicySchema.parse({ deleteEnabled, vm: { agentId: 'bc-test' }, terminal: { executeEnabled },
-      defaultProfile: 'terminal', profiles: { terminal: { tools: ['cursor_terminal_execute', 'cursor_terminal_cancel', 'cursor_vm_wake'] } } }));
-    expect(names.includes('cursor_terminal_execute')).toBe(deleteEnabled && executeEnabled);
+      defaultProfile: 'terminal', profiles: { terminal: { allowShell, tools: ['*'] } } }));
+    const shell = (allowShell ?? deleteEnabled) && executeEnabled;
+    for (const op of ['execute', 'session_create', 'session_input']) expect(names.includes('cursor_terminal_' + op)).toBe(shell);
     expect(names.includes('cursor_terminal_cancel')).toBe(executeEnabled);
     expect(names.includes('cursor_vm_wake')).toBe(executeEnabled);
     if (names.length) {
@@ -455,7 +456,7 @@ test('terminal config is opt-in, unknown keys fail, and execute/cancel use their
       const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
       const list = await client.listTools();
       if (executeEnabled) expect(list.tools.find(x => x.name === 'cursor_vm_wake')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
-      if (deleteEnabled && executeEnabled) expect(list.tools.find(x => x.name === 'cursor_terminal_execute')?.annotations).toMatchObject({ destructiveHint: true });
+      if (shell) expect(list.tools.find(x => x.name === 'cursor_terminal_execute')?.annotations).toMatchObject({ destructiveHint: true });
       await client.close(); await server.close();
     }
   }
