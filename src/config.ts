@@ -161,6 +161,9 @@ export const ProfileSchema = z
     /** Absent values inherit the historical deleteEnabled requirement independently. */
     allowShell: z.boolean().optional(),
     allowFileOverwrite: z.boolean().optional(),
+    experimental: z.strictObject({
+      vmResources: z.boolean().optional(),
+    }).optional(),
     /** Pin `autoCreatePR`; when set, a call may not override it. */
     autoCreatePR: z.boolean().optional(),
     /** Pin the supervisor model for ordinary/delegated launches and follow-up runs. */

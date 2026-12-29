@@ -26,6 +26,7 @@ import { registerEnvironmentLifecycleTools } from "./tools/environment-lifecycle
 import { registerEnvironmentOperationTools } from "./tools/environment-operations.js";
 import { registerLifecycleTools } from "./tools/lifecycle.js";
 import { registerRunActivityTool } from "./tools/run-activity.js";
+import { registerExperimentalReads } from "./tools/experimental.js";
 import { registerRunExportTool } from "./tools/run-export.js";
 import { registerTerminalTools, type TerminalStatusProbe } from "./tools/terminal.js";
 import { VERSION } from "./version.js";
@@ -42,6 +43,7 @@ export function registerTools(server: McpServer, client: CursorClient, policy: A
     ...registerAccountTools(server, client, policy),
     ...registerAgentTools(server, client, policy, scope, undefined, terminalProbe),
     ...registerRunActivityTool(server, client, policy, scope, runExports.length > 0),
+    ...registerExperimentalReads(server, client, policy, scope, apiKey),
     // Disk-bound replay export. Registered only when an operator has both granted
     // the tool and configured a storage root, because it is the one tool that
     // creates files on this machine.

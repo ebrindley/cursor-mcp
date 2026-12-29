@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.38.0
+
+`cursor_vm_resource_usage` reads machine metrics and availability through an
+unpublished service. It requires an explicit `experimental.vmResources` grant
+and a tool grant. Live authorization remains unverified.
+
 ## 0.37.0
 
 Fresh installation leaves policy creation to the operator. Choose `setup --repo

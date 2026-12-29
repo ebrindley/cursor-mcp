@@ -343,6 +343,7 @@ The key is read from the environment only.
 | `cursor_inspect_runs` | one `GET /v1/agents/{id}/runs/{runId}` per distinct requested pair, sequentially, plus one `GET /v1/agents/{id}` per distinct agent when a profile is active; bounded at 45 s | |
 | `cursor_tail_run` | `GET /v1/agents/{id}/runs/{runId}/stream`, bounded excerpt; status verified over REST | |
 | `cursor_tail_agent` | [Bounded activity across runs](streaming.md#activity-across-runs) via `GET /v1/agents/{id}/stream` | |
+| `cursor_vm_resource_usage` | [Experimental resource samples](#experimental-reads) for an existing managed agent | |
 | `cursor_export_run` | `GET /v1/agents/{id}/runs/{runId}` then `.../stream`, whole replay to disk | yes, writes local files; needs a configured export root |
 | `cursor_get_usage` | `GET /v1/agents/{id}/usage` | |
 | `cursor_list_artifacts` | `GET /v1/agents/{id}/artifacts` | |
@@ -593,6 +594,44 @@ returns the Build status with `LOGS_UNAVAILABLE` and the refusal code, and drops
 buffered from earlier pages. A
 `resume` handle from the old delegated read returns `DELEGATION_RETIRED` with its
 agent and run ids; nothing is launched, read, or cancelled.
+
+### Experimental reads
+
+These opt-in reads use unpublished services. Cursor 3.31.15 contains callers,
+but API-key authorization, scope preservation and live behavior remain unverified.
+The operator decides whether their agreement and key allow each capability.
+Leave it off if uncertain. No key type is assumed to support these reads.
+
+Each capability requires its own `experimental` flag on the active profile and
+the tool name or `*`. A missing policy and `read:*` alone grant none of them.
+Remove the flag or set it to false and restart the server to disable it.
+For example, this profile grants only the resource read on an allowed target.
+
+```json
+{
+  "repos": ["ExampleOrg/ExampleRepo"],
+  "tools": ["cursor_vm_resource_usage"],
+  "experimental": { "vmResources": true }
+}
+```
+
+Before exchanging the configured API key the server checks the agent through
+v1, including repository and environment access and any pinned VM target.
+The agent must report a cloud environment, which can be unnamed. If v1
+omits the environment during provisioning, retry after it appears.
+An HTTP 401 reports `unauthenticated`, 403 `forbidden`, 501 `unsupported` and
+429 `rate_limited`. Other failures give no proof of support or absence.
+No private read starts a paid run, requests a wake or retries a refusal.
+
+`cursor_vm_resource_usage` takes `agentId`. It reports the latest sample,
+timestamp, scope (host, container or pod), limits, CPU in millicores,
+memory and disk in bytes and pressure when returned. `includeHistory: true`
+requests history. Pass `nextCursor` back as `cursor` on the same agent.
+The newest part of the returned history is kept, up to 120 samples within
+the response budget. `historyOmitted` counts earlier samples left out.
+Only a typed machine error establishes `asleep`, `worker_offline` or
+`not_ready`. A general outage reports `unavailable`. Use `cursor_vm_status`
+to check PTY readiness separately.
 
 ### Environment inspection
 

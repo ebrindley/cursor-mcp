@@ -163,7 +163,7 @@ export class CursorClient {
       }));
       if (response.status !== 200) throw new CursorContractError(`Artifact download returned HTTP ${response.status}`);
       const body = response;
-      return await within(scope, () => this.#readBody(body, "GET", "artifact", scope.signal, maxBytes, true));
+      return await within(scope, () => readResponseText(body, "GET", "artifact", scope.signal, maxBytes, true));
     } catch (error) {
       if (scope.stopReason() !== undefined) throw new CursorTransportError("Artifact read cancelled or timed out");
       if (error instanceof CursorContractError) throw error;
@@ -270,7 +270,7 @@ export class CursorClient {
       // here rather than reduced to a status the caller has to guess about.
       let body = "";
       try {
-        body = await within(scope, () => this.#readBody(response, "GET", path, scope.signal));
+        body = await within(scope, () => readResponseText(response, "GET", path, scope.signal));
       } catch {
         // A refusal we could not read is still a refusal. Fall through with the
         // status alone rather than replacing it with a body-read failure.
@@ -529,7 +529,7 @@ export class CursorClient {
       // like a write that definitely did not land.
       let text: string;
       try {
-        text = await within(scope, () => this.#readBody(response, method, path, signal, response.ok ? options.maxBodyBytes ?? MAX_BODY_BYTES : MAX_BODY_BYTES));
+        text = await within(scope, () => readResponseText(response, method, path, signal, response.ok ? options.maxBodyBytes ?? MAX_BODY_BYTES : MAX_BODY_BYTES));
       } catch (error) {
         if (error instanceof CursorContractError) throw error;
         if (scope.stopReason() === "caller_cancelled" || scope.stopReason() === "shutdown") {
@@ -624,57 +624,57 @@ export class CursorClient {
     } finally { scope.dispose(); }
   }
 
-  /**
-   * Describe a failure without echoing it. A fetch error can carry the full
-   * request, headers included, in its message or cause.
-   */
-  async #readBody(response: Response, method: Method, path: string, signal?: AbortSignal, limit: number = MAX_BODY_BYTES, requireText = false): Promise<string> {
-    const declared = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > limit) {
-      // Release the connection rather than leaving an unread body pinning a
-      // keep-alive socket until the agent times it out.
-      void response.body?.cancel().catch(() => undefined);
-      throw new CursorResponseTooLargeError(
-        `${method} ${path} declared ${declared} response bytes, over the ` +
-          `${limit} limit`, response.status,
-      );
-    }
-    if (response.body === null) return "";
-
-    const reader = response.body.getReader();
-    const cancel = () => { void reader.cancel().catch(() => {}); };
-    signal?.addEventListener("abort", cancel, { once: true });
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    try { for (;;) {
-      if (signal?.aborted) throw new WaitStoppedError("caller_cancelled");
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > limit) {
-        cancel();
-        throw new CursorResponseTooLargeError(
-          `${method} ${path} exceeded the ${limit} response-byte limit`, response.status,
-        );
-      }
-      chunks.push(value);
-    }
-    const bytesRead = Buffer.concat(chunks);
-    if (!requireText) return bytesRead.toString("utf8");
-    try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytesRead);
-      if (!text.includes("\0")) return text;
-    } catch { /* Invalid UTF-8. */ }
-    throw new CursorContractError("Expected a UTF-8 text artifact. Use cursor_get_artifact_url for binary files.");
-    } finally { signal?.removeEventListener("abort", cancel); reader.releaseLock(); }
-  }
-
   #reason(error: unknown, timeoutMs: number): string {
     if (error instanceof Error && error.name === "AbortError") {
       return `timed out after ${timeoutMs}ms`;
     }
     return "transport failure";
   }
+}
+
+/**
+ * Describe a failure without echoing it. A fetch error can carry the full
+ * request, headers included, in its message or cause.
+ */
+export async function readResponseText(response: Response, method: Method, path: string, signal?: AbortSignal, limit: number = MAX_BODY_BYTES, requireText = false): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    // Release the connection rather than leaving an unread body pinning a
+    // keep-alive socket until the agent times it out.
+    void response.body?.cancel().catch(() => undefined);
+    throw new CursorResponseTooLargeError(
+      `${method} ${path} declared ${declared} response bytes, over the ` +
+        `${limit} limit`, response.status,
+    );
+  }
+  if (response.body === null) return "";
+
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try { for (;;) {
+    if (signal?.aborted) throw new WaitStoppedError("caller_cancelled");
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > limit) {
+      cancel();
+      throw new CursorResponseTooLargeError(
+        `${method} ${path} exceeded the ${limit} response-byte limit`, response.status,
+      );
+    }
+    chunks.push(value);
+  }
+  const bytesRead = Buffer.concat(chunks);
+  if (!requireText) return bytesRead.toString("utf8");
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytesRead);
+    if (!text.includes("\0")) return text;
+  } catch { /* Invalid UTF-8. */ }
+  throw new CursorContractError("Expected a UTF-8 text artifact. Use cursor_get_artifact_url for binary files.");
+  } finally { signal?.removeEventListener("abort", cancel); reader.releaseLock(); }
 }
 
 /** A documented error code is a short lowercase token such as `agent_busy`. */

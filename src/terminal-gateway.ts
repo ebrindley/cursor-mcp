@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createWaitScope, within, schedule, WaitStoppedError, type DisposableTimer } from './wait.js';
 import { independently, requestScope, withWaitScope } from './request-context.js';
+import { postCursorJson } from './cursor-rpc.js';
 
 /** Where a Cursor call failed: the RPC name and observed HTTP status. Never a URL or a body. */
 export interface FailureDetail { httpStatus?: number; operation?: string }
@@ -313,9 +314,7 @@ export class CursorTerminalConnector implements TerminalConnector {
     try {
       return await within(scope, async () => {
         submitted = true;
-        const response = await this.fetcher(`https://api2.cursor.sh${path}`, { method: 'POST', redirect: 'error',
-          headers: { 'content-type': 'application/json', 'connect-protocol-version': '1', 'x-cursor-client-type': 'cli', authorization: `Bearer ${token}` },
-          body: JSON.stringify(input), signal: scope.signal });
+        const response = await postCursorJson(this.fetcher, path, token, input, scope.signal);
         if (response.status === 401 || response.status === 403) {
           if (this.token === token) this.token = undefined;
           throw new TerminalFailure(response.status === 401 ? 'terminal_authentication_expired' : 'terminal_permission_denied', false,
