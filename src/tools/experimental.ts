@@ -1,10 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { AgentScope } from "../agent-scope.js";
-import type { CursorClient } from "../client.js";
 import { activeProfile, isToolAllowed, type Policy } from "../config.js";
 import { CursorReads, ReadFailure } from "../cursor-rpc.js";
-import { assertLivePin } from "../environment-api.js";
 import { PolicyError } from "../errors.js";
 import { currentRequestScope } from "../request-context.js";
 import { sanitize, wrap } from "../untrusted.js";
@@ -156,7 +154,7 @@ async function startup(rpc: CursorReads, args: z.infer<typeof startupInput>, pol
     fenced: { excerpt: { source: label, text: excerpt } } });
 }
 
-export function registerExperimentalReads(server: McpServer, client: CursorClient, policy: Policy,
+export function registerExperimentalReads(server: McpServer, policy: Policy,
   scope: AgentScope, apiKey: string, fetcher: typeof fetch = fetch): string[] {
   const profile = activeProfile(policy);
   const grants = profile?.experimental;
@@ -166,12 +164,7 @@ export function registerExperimentalReads(server: McpServer, client: CursorClien
   // Do not exchange a key until fresh v1 readback has established target access.
   const authorized = async (id: string) => {
     if (policy.vm?.targets === "pinned" && policy.vm.agentId !== id) throw new PolicyError("VM target mismatch.");
-    const signal = currentRequestScope()!.signal;
-    const { verdict, agent } = await scope.resolve(id, { signal });
-    if (verdict !== "allowed" || agent.id !== id || agent.env?.type !== "cloud") {
-      throw new PolicyError("Could not verify a permitted managed cloud agent.");
-    }
-    await assertLivePin(client, profile, agent.env?.name?.trim(), signal);
+    await scope.assertManagedRead(id, currentRequestScope()!.signal);
     return new CursorReads(apiKey, fetcher);
   };
 

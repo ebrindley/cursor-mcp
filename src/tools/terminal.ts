@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { activeProfile, isToolAllowed, type Policy } from '../config.js';
 import { resolveFileSettings } from '../file-settings.js';
+import { directReader } from '../direct-download.js';
 import type { AgentScope } from '../agent-scope.js';
 import { TerminalTargets } from '../terminal-targets.js';
 import { currentRequestProgress, currentRequestSignal, independently, requestScope, withWaitScope } from '../request-context.js';
@@ -37,8 +38,8 @@ const STREAM_LOSS_HINT = 'Output stream failed; see reason and cleanup. Do not r
 export interface TerminalStatusProbe { status?: (agentId: string) => Promise<string | undefined> }
 
 export function registerTerminalTools(server: McpServer, policy: Policy, apiKey = '',
-  supplied?: Pick<TerminalService, 'handle' | 'close' | 'markDelivered'>, scope?: Pick<AgentScope, 'assert'>,
-  probe?: TerminalStatusProbe): string[] {
+  supplied?: Pick<TerminalService, 'handle' | 'close' | 'markDelivered'>, scope?: Pick<AgentScope, 'assert'> & Partial<Pick<AgentScope, 'assertManagedRead'>>,
+  probe?: TerminalStatusProbe, fetcher: typeof fetch = fetch): string[] {
   const config = policy.vm;
   if (!config) return [];
   const executeEnabled = policy.terminal?.executeEnabled === true;
@@ -53,6 +54,7 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   server.server.onclose = () => { targets.close(); onclose?.(); };
   const names: string[] = [];
   const profile = activeProfile(policy);
+  const direct = profile?.experimental?.directDownloads;
   const id = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
   const sessionId = z.string().uuid();
   // Execute under profile admission gets the admission slice on top of the usual foreground budget.
@@ -83,9 +85,12 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
     if (config.targets === 'profile' && !scope) return { refusal: { status: 'scope_unavailable', agentId } };
     // Recheck discovery/new work. Owned handles stay usable for output, input and
     // cleanup during an account-API outage; the registry cannot admit them.
-    if (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create', 'put_file', 'get_file'].includes(operation)) {
+    const directGet = operation === 'get_file' && args.transport === 'direct';
+    if (directGet && (!direct || !scope?.assertManagedRead)) return { refusal: { status: 'direct_unavailable', agentId } };
+    if (directGet || (config.targets === 'profile' && ['status', 'wake', 'session_list', 'execute', 'session_create', 'put_file', 'get_file'].includes(operation))) {
       const admission = requestScope(ADMISSION_MS);
-      try { await withWaitScope(admission, () => within(admission, () => scope!.assert(agentId, { signal: admission.signal }))); }
+      try { await withWaitScope(admission, () => within(admission, () => directGet
+        ? scope!.assertManagedRead!(agentId, admission.signal) : scope!.assert(agentId, { signal: admission.signal }))); }
       catch (error) {
         if (!(error instanceof WaitStoppedError)) throw error;
         // Nothing has been submitted when admission itself runs out.
@@ -120,6 +125,9 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
             ? putFile(env, { settings, localPath: String(args.localPath), overwrite: args.overwrite === true,
               ...(typeof args.remotePath === 'string' ? { remotePath: args.remotePath } : {}) })
             : getFile(env, { settings, remotePath: String(args.remotePath),
+              ...(args.transport === 'direct' && direct && {
+                directRead: directReader(apiKey, fetcher, admitted.agentId, direct.commit, budget),
+              }),
               ...(typeof args.localPath === 'string' ? { localPath: args.localPath } : {}) }));
         } finally { runner.release(); }
       });
@@ -193,7 +201,9 @@ export function registerTerminalTools(server: McpServer, policy: Policy, apiKey 
   add('put_file', 'Upload a local file or folder to the VM. localPath must be under vm.files.uploadRoots and outside secret locations. remotePath defaults to the VM home or vm.files.remoteDir. Verifies SHA-256. Replacing a file requires overwrite=true and profile permission. Folders cannot be replaced.',
     { localPath, remotePath: remotePath.optional(), overwrite: z.boolean().default(false) }, CREATE, args => transfer('put_file', args));
   add('get_file', 'Download a VM file or folder. remotePath is absolute or relative to the VM home or vm.files.remoteDir. localPath defaults to vm.files.downloadDir, inside vm.files.downloadRoots. Never overwrites: a taken name gets " (1)"; the result has the path. Limits: vm.files.maxFileBytes and maxFolder*. For job deliverables prefer artifacts (cursor_list_artifacts): no terminal grant or limit. Use this for logs or telemetry.',
-    { remotePath, localPath: localPath.optional() }, LOCAL_WRITE, args => transfer('get_file', args));
+    { remotePath, localPath: localPath.optional(), transport: direct
+      ? z.enum(['pty', 'direct']).optional().describe('Default pty. Experimental direct mode streams one file up to 50 MiB after PTY verification. No automatic fallback.')
+      : z.literal('pty').optional() }, LOCAL_WRITE, args => transfer('get_file', args));
   const owned = { sessionId, terminalId: z.string().uuid() };
   const sequence = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);
   const dimensions = { cols: z.number().int().min(2).max(500), rows: z.number().int().min(2).max(300) };

@@ -164,6 +164,16 @@ export class AgentScope {
     return { verdict: this.classify(agent), agent };
   }
 
+  /** Private machine reads need fresh managed-agent identity before exchanging credentials. */
+  async assertManagedRead(agentId: string, signal: AbortSignal): Promise<void> {
+    if (!this.#profile) throw new PolicyError("Experimental reads require a profile.");
+    const { verdict, agent } = await this.resolve(agentId, { signal });
+    if (verdict !== "allowed" || agent.id !== agentId || agent.env?.type !== "cloud") {
+      throw new PolicyError("Could not verify a permitted managed cloud agent.");
+    }
+    await assertLivePin(this.#client, this.#profile, agent.env.name?.trim(), signal);
+  }
+
   /**
    * `signal` bounds the uncached lookup; a caller with its own deadline (such
    * as cursor_wait_run) passes it so the lookup cannot outlive that deadline.

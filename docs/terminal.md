@@ -161,7 +161,32 @@ Limits apply per call, on top of `maxFileBytes` for each file: `maxFolderFiles` 
 
 A transfer runs inside one tool call. When the host's tool timeout is shorter than the transfer budget (`timeoutMinutes` x 60 seconds, after a target check of up to 30 seconds in profile mode), the host abandons or cancels the call, and the caller gets no result either way. An interrupted upload can leave its part file `<remotePath>.cursor-mcp-<id>.part` or, for a folder, its staging folder `.<name>.cursor-mcp-<id>.partial` beside the destination on the VM, and an interrupted folder download can leave its listing file `/tmp/.cursor-mcp-list-<id>`; each `<id>` is 16 hex characters. Set the host's tool timeout at least 60 seconds above the budget; [Codex](setup.md#codex) shows how.
 
-### How a transfer runs
+### Experimental single-file downloads
+
+By default every transfer uses the PTY. To opt in to a single-file read
+through CursorFiles, grant `cursor_vm_get_file` and the usual VM and file
+permissions. In the active profile, set `experimental.directDownloads` to
+`{ "commit": "<40 lowercase hex digits>" }` with the revision of a compatible
+Cursor desktop build. Never supply a credential or server URL. The revision
+is the client's build commit, separate from the repository being downloaded.
+An omitted or false setting disables the option, including with `tools: ["*"]`.
+Only use it when authorized. Live API-key scope, server compatibility and
+throughput are unverified.
+
+Select `transport: "direct"` on `cursor_vm_get_file`. The server checks v1
+agent scope, including on a pinned VM. It uses the usual PTY preflight for
+the path, size, SHA-256 and machine fingerprint. It accepts only the standard
+HTTPS pod route under `cursorvm.com`, checks the machine before and after
+the stream and verifies the digest before publishing. In this mode one
+whole file counts as one chunk. The transfer keeps the existing command
+reservation, local path checks, collision handling and quarantine behavior.
+
+The smaller of `maxFileBytes` and 50 MiB applies. Folders, other proxy
+routes, refused access, changed files and interrupted streams do not cause
+automatic retries through the PTY. Request a separate ordinary download
+when appropriate. Uploads always use the PTY.
+
+### How a PTY transfer runs
 
 Upload sends about 8 KiB per command (roughly 10.9 KB of base64, inside the 16,384-byte source cap with its wrapper). Each chunk is a positioned write (`dd` with `seek`, no append) into `<destination>.cursor-mcp-<id>.part` in the destination's directory. The part file is created exclusively and its id is unique to this transfer, so two uploads to one path never share staging, then read back and checked by sha256. A chunk whose result was lost is sent again to the same offset, so resending cannot duplicate or shift data; each chunk is tried up to three times. After the last chunk the VM computes the whole-file sha256 and size and compares them with the local ones, and only then renames the part file onto the destination in the same directory, re-checking its size and sha256 in the same command (`mv -n -T`, or `mv -f -T` with `overwrite: true`; `-T` makes a directory that appeared at the destination an error instead of a target). The VM must have GNU `mv`; otherwise put refuses with `tool_missing`. A destination that exists is refused with `destination_exists` before any chunk moves. If the rename's acknowledgement is lost, the destination's own digest is checked before reporting failure, and a match is reported as `transferred` with `finalStepWasUncertain: true`.
 

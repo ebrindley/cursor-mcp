@@ -3,6 +3,12 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.40.0
+
+`cursor_vm_get_file` can stream one file via experimental CursorFiles with
+an explicit profile setting and `transport: "direct"`. PTY remains the default.
+Uploads, verification, destination checks and quarantine are unchanged.
+
 ## 0.39.0
 
 `cursor_agent_startup` reads timing events, boot identifiers or a bounded

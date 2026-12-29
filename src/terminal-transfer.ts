@@ -22,6 +22,8 @@ import { publish, writeFully } from './export-store.js';
 import { PolicyError } from './errors.js';
 import { getFolder, putFolder } from './folder-transfer.js';
 import type { FileSettings } from './file-settings.js';
+import { DIRECT_MAX_BYTES, type DirectRead } from './direct-download.js';
+import { ReadFailure } from './cursor-rpc.js';
 import { markDownloaded, secretPathReason } from './local-dirs.js';
 import { terminalCost } from './terminal-output.js';
 import { MAX_COMMAND_BYTES, type PinnedRun } from './terminal.js';
@@ -215,11 +217,20 @@ export interface PrimitiveOptions {
  * chunk may be resent after any uncertain attempt. The bytes are returned only when they match `size` and `digest`.
  */
 export async function downloadRemote(env: TransferEnv, pinned: Pinned, report: Report, remote: string, size: number, digest: string,
-  options: PrimitiveOptions = {}): Promise<{ ok: true; bytes: Buffer } | { ok: false; reason: string; extra: Record<string, unknown> }> {
+  options: PrimitiveOptions & { directRead?: DirectRead } = {}): Promise<{ ok: true; bytes: Buffer } | { ok: false; reason: string; extra: Record<string, unknown> }> {
   const file = quote(remote);
   const total = chunkCount(size, DOWNLOAD_CHUNK_BYTES);
   const parts: Buffer[] = [];
-  for (let index = 0; index < total; index++) {
+  if (options.directRead) {
+    if (!pinned.fingerprint) return { ok: false, reason: 'machine_unobserved', extra: {} };
+    try {
+      parts.push(await options.directRead(remote, size, pinned.fingerprint));
+    } catch (error) {
+      const reason = env.scope.stopReason() ? (env.scope.stopReason() === 'deadline' ? 'deadline' : 'cancelled')
+        : error instanceof ReadFailure ? error.reason : 'unavailable';
+      return { ok: false, reason, extra: {} };
+    }
+  } else for (let index = 0; index < total; index++) {
     const expected = Math.min(DOWNLOAD_CHUNK_BYTES, size - index * DOWNLOAD_CHUNK_BYTES);
     const command = [
       `F=${file}`,
@@ -245,8 +256,9 @@ export async function downloadRemote(env: TransferEnv, pinned: Pinned, report: R
     options.progress?.(index + 1, total);
   }
   options.steps?.push('chunks');
-  const bytes = Buffer.concat(parts);
+  const bytes = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
   if (bytes.length !== size || sha256(bytes) !== digest) return { ok: false, reason: 'digest_mismatch', extra: {} };
+  if (options.directRead) report.confirmed = 1;
   options.steps?.push('verify');
   return { ok: true, bytes };
 }
@@ -417,13 +429,13 @@ export async function putFile(env: TransferEnv, args: PutArgs): Promise<Record<s
   return report.result('transferred', { destinationVerified: true, ...(sent.finalStepWasUncertain ? { finalStepWasUncertain: true } : {}) });
 }
 
-export interface GetArgs { settings: FileSettings; remotePath: string; localPath?: string }
+export interface GetArgs { settings: FileSettings; remotePath: string; localPath?: string; directRead?: DirectRead }
 
 export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<string, unknown>> {
   const { settings } = args;
   const pinned = new Pinned(env);
   const raw = args.remotePath;
-  const base: Record<string, unknown> = { remotePath: raw };
+  const base: Record<string, unknown> = { remotePath: raw, ...(args.directRead && { transport: 'direct', experimental: true }) };
   const early = (reason: string, extra: Record<string, unknown> = {}) =>
     new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).refused(reason, extra);
   // The file's own name must be sound however the rest of the path is settled.
@@ -462,16 +474,19 @@ export async function getFile(env: TransferEnv, args: GetArgs): Promise<Record<s
     `h=$(xprefix "$n" < "$F" | cut -d' ' -f1); echo "XFER pre ok $n $h"`,
   ].join('\n'), STEP_TIMEOUT_MS);
   if (!pre.ok) return new Report('get_file', pinned, base, 0, DOWNLOAD_CHUNK_BYTES).unfinished(pre.reason);
-  if (pre.fields[1] === 'directory') return await getFolder(env, pinned, { settings, remote, localPath: args.localPath });
+  if (pre.fields[1] === 'directory') return args.directRead ? early('direct_requires_regular_file')
+    : await getFolder(env, pinned, { settings, remote, localPath: args.localPath });
   if (pre.fields[1] !== 'ok') return early(pre.fields[1] ?? 'preflight_failed', pre.fields[1] === 'remote_file_too_large' ? { maxBytes: settings.maxFileBytes } : {});
   const size = Number(pre.fields[2]), digest = pre.fields[3] ?? '';
   if (!Number.isSafeInteger(size) || size < 0 || size > settings.maxFileBytes || !/^[0-9a-f]{64}$/.test(digest)) return early('preflight_invalid');
 
-  const total = chunkCount(size, DOWNLOAD_CHUNK_BYTES);
-  const report = new Report('get_file', pinned, { ...base, bytes: size, sha256: digest }, total, DOWNLOAD_CHUNK_BYTES);
+  if (args.directRead && size > DIRECT_MAX_BYTES) return early('direct_size_limit', { maxBytes: DIRECT_MAX_BYTES });
+  const total = args.directRead ? 1 : chunkCount(size, DOWNLOAD_CHUNK_BYTES);
+  const report = new Report('get_file', pinned, { ...base, bytes: size, sha256: digest }, total, args.directRead ? size : DOWNLOAD_CHUNK_BYTES);
   report.steps.push('preflight');
   const got = await downloadRemote(env, pinned, report, remote, size, digest,
-    { steps: report.steps, progress: (done, count) => env.progress?.(`downloaded ${done}/${count} chunks`) });
+    { ...(args.directRead && { directRead: args.directRead }), steps: report.steps,
+      progress: (done, count) => env.progress?.(`downloaded ${done}/${count} chunks`) });
   if (!got.ok) return report.unfinished(got.reason, got.extra);
   const written = await writeLocalFile(target.destination, got.bytes, { stop: () => env.scope.stopReason(), valid: target.valid });
   if (!written.ok) return report.unfinished(written.reason);

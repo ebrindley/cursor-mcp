@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { PolicySchema } from '../src/config.js';
+import { connectBody } from '../src/cursor-rpc.js';
 import { MAX_COMMAND_BYTES, TerminalService } from '../src/terminal.js';
 import { machineFingerprint, terminalCost } from '../src/terminal-output.js';
 import { TerminalFailure, type TerminalConnector, type TerminalPeer } from '../src/terminal-gateway.js';
@@ -44,7 +45,7 @@ function S(over: Partial<FileSettings> = {}): FileSettings {
 const downloads = () => join(dir, 'downloads');
 
 /** A VM whose commands run in a real bash, with the PTY's CR translation applied to their output. */
-function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
+function vm(options: { maxResults?: number; gnuMv?: boolean; machineId?: string } = {}) {
   const root = join(dir, 'vm');
   mkdirSync(join(root, 'dst'), { recursive: true });
   mkdirSync(join(root, 'home'), { recursive: true });
@@ -69,7 +70,7 @@ function vm(options: { maxResults?: number; gnuMv?: boolean } = {}) {
     inventory?: () => { ptyId: string }[]; loseSpawn?: (command: string) => boolean; hangConnect?: boolean } = {};
   // PTYs whose output was lost for good: the pod no longer has their history, so a reattach finds nothing.
   const reaped = new Set<string>();
-  let machine = 'machine-1';
+  let machine = options.machineId ?? 'machine-1';
   let connects = 0, switchAfter = Infinity, ptys = 0;
   const peer = (): TerminalPeer => {
     let emit: ((event: Record<string, unknown>) => void) | undefined;
@@ -352,6 +353,76 @@ test('downloads through CR translation into the download folder, verifies locall
   expect(f.commands.length).toBe(before);
   expect(readdirSync(downloads())).toHaveLength(2);
 });
+
+test.each(['success', 'off', 'wrong-host', 'swapped', 'lost-trailer', 'corrupt', 'forbidden'])(
+  'direct download %s preserves target, digest, grants and publication', async scenario => {
+    const machineId = 'tenant/cluster/abc';
+    const f = vm({ machineId }), bytes = randomBytes(37_000), path = f.remote('out.bin');
+    writeFileSync(path, bytes);
+    mkdirSync(downloads());
+    writeFileSync(join(downloads(), 'out.bin'), 'original');
+    const commit = 'b'.repeat(40);
+    const server = new McpServer({ name: 'fixture', version: '1' });
+    const policy = PolicySchema.parse({ maxResponseBytes: 1024, vm: { agentId: 'bc-test', files: { enabled: true, downloadDir: downloads() } },
+      terminal: { executeEnabled: true }, defaultProfile: 'p', profiles: { p: { tools: ['*'],
+        experimental: { directDownloads: scenario === 'off' ? false : { commit } } } } });
+    let lookups = 0;
+    const host = 'tenant-pod-abc-1234.cluster.cursorvm.com';
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const route = new URL(String(url));
+      expect(init?.redirect).toBe('error');
+      if (route.origin === 'https://api2.cursor.sh') {
+        if (route.pathname.endsWith('exchange_user_api_key')) return Response.json({ accessToken: 'private-access' });
+        if (route.pathname.endsWith('/GetMachine')) {
+          const podId = ++lookups === 2 && scenario === 'swapped' ? 'replacement' : 'abc';
+          return Response.json({ machine: { pod: { tenantId: 'tenant', cluster: 'cluster', podId } } });
+        }
+        expect(route.pathname).toMatch(/GetCursorFilesUrl$/);
+        expect(JSON.parse(String(init?.body))).toEqual({ bcId: 'bc-test', commit });
+        return Response.json({ host: scenario === 'wrong-host' ? 'other.example' : host, port: 443,
+          connectionToken: 'private-file', headers: [{ key: 'x-test', value: 'private-routing' }] });
+      }
+      expect(route.href).toBe('https://' + host + '/cursor_files.v1.CursorFilesService/Read');
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer private-file');
+      expect(JSON.parse(Buffer.from(init?.body as Uint8Array).subarray(5).toString())).toEqual({ path, limit: String(bytes.length) });
+      if (scenario === 'forbidden') return Response.json({ message: 'private-error' }, { status: 403 });
+      const sent = scenario === 'corrupt' ? Buffer.alloc(bytes.length) : bytes;
+      const frames = [sent.subarray(0, 8000), sent.subarray(8000)].map(data =>
+        connectBody({ stamp: 'stamp', totalBytes: String(bytes.length), chunk: data.toString('base64') }));
+      if (scenario !== 'lost-trailer') { const end = connectBody({}); end[0] = 2; frames.push(end); }
+      return new Response(Buffer.concat(frames), { headers: { 'content-type': 'application/connect+json' } });
+    });
+    const check = vi.fn(async () => {});
+    registerTerminalTools(server, policy, 'private-key', f.service, { assert: check, assertManagedRead: check }, undefined, fetcher);
+    const client = new Client({ name: 'fixture-client', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st); await client.connect(ct);
+    local.mark = async () => 'set';
+    try {
+      const result = await client.callTool({ name: 'cursor_vm_get_file', arguments: { remotePath: path, transport: 'direct' } });
+      noPayload(result, bytes, machineId, 'private-access', 'private-file', 'private-key', 'private-routing', 'private-error');
+      expect(readFileSync(join(downloads(), 'out.bin'), 'utf8')).toBe('original');
+      expect(f.commands.some(cmd => cmd.includes('XFER data'))).toBe(false);
+      if (scenario === 'success') {
+        expect(check).toHaveBeenCalledOnce();
+        expect(lookups).toBe(2);
+        expect(result.structuredContent).toMatchObject({ status: 'transferred', machine: machineFingerprint(machineId), transport: 'direct',
+          sha256: sha(bytes), renamed: true, quarantine: 'set', localDigestVerified: true, stepsCompleted: ['preflight', 'chunks', 'verify', 'write'] });
+        expect(readFileSync(join(downloads(), 'out (1).bin')).equals(bytes)).toBe(true);
+      } else {
+        expect(readdirSync(downloads())).toEqual(['out.bin']);
+        if (scenario === 'off') {
+          expect(result.isError).toBe(true);
+          expect(fetcher).not.toHaveBeenCalled();
+          expect(f.commands).toEqual([]);
+        } else {
+          const reason = ({ 'wrong-host': 'unsupported_file_endpoint', swapped: 'machine_changed',
+            corrupt: 'digest_mismatch', forbidden: 'forbidden', 'lost-trailer': 'invalid_response' } as Record<string, string>)[scenario];
+          expect(result.structuredContent).toMatchObject({ status: 'unfinished', reason });
+          if (scenario === 'wrong-host') expect(fetcher).toHaveBeenCalledTimes(3);
+        }
+      }
+    } finally { await client.close(); await server.close(); f.service.close(); }
+  });
 
 test('a download needs a destination folder, and names that cannot be file names are refused', { timeout: 60000 }, async () => {
   const f = vm();

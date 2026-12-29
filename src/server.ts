@@ -43,7 +43,7 @@ export function registerTools(server: McpServer, client: CursorClient, policy: A
     ...registerAccountTools(server, client, policy),
     ...registerAgentTools(server, client, policy, scope, undefined, terminalProbe),
     ...registerRunActivityTool(server, client, policy, scope, runExports.length > 0),
-    ...registerExperimentalReads(server, client, policy, scope, apiKey),
+    ...registerExperimentalReads(server, policy, scope, apiKey),
     // Disk-bound replay export. Registered only when an operator has both granted
     // the tool and configured a storage root, because it is the one tool that
     // creates files on this machine.

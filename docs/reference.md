@@ -652,6 +652,11 @@ It keeps separate setup, Docker and general event positions. The server never
 advances past a log entry it cannot fit. If `pagingBlocked` is true, increase
 the response budget. Stream completion alone says nothing about run success.
 
+For [experimental direct downloads](terminal.md#experimental-single-file-downloads)
+set `experimental.directDownloads` to an object containing a compatible Cursor
+`commit`. This changes no existing download unless the caller explicitly
+selects `transport: "direct"`. The normal VM and file grants still apply.
+
 ### Environment inspection
 
 `cursor_inspect_environment` defaults to `mode: "saved"`. It needs the existing

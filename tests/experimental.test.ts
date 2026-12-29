@@ -36,7 +36,7 @@ function fixture(p: Policy, routes: Record<string, Response> = {}, readback = ag
     if (!response) throw new Error("Unexpected private route with private-access");
     return response;
   });
-  const names = registerExperimentalReads(server, api, p, new AgentScope(api, activeProfile(p)), "offline-key", fetcher);
+  const names = registerExperimentalReads(server, p, new AgentScope(api, activeProfile(p)), "offline-key", fetcher);
   const call = async (name: string, args: object = {}) => {
     const client = new Client({ name: "test", version: "1" });
     const [a, b] = InMemoryTransport.createLinkedPair();
