@@ -4083,15 +4083,17 @@ describe("prompt images", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "cursor-mcp-shot-")));
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     writeFileSync(join(root, "shot.png"), png);
-    writeFileSync(join(root, ".env.png"), "TOKEN=abc");
+    const invalidImage = join(root, "invalid-image.png");
+    writeFileSync(invalidImage, "plain text");
     const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
     try {
       const client = await connect(fetchImpl, policy(["*"]));
       const refused = await client.callTool({
         name: "cursor_create_run",
-        arguments: { agentId: "bc-1", prompt: "x", images: [{ path: join(root, ".env.png") }] },
+        arguments: { agentId: "bc-1", prompt: "x", images: [{ path: invalidImage }] },
       });
       expect(refused.isError).toBe(true);
+      expect(text(refused)).toContain("contents do not match its .png extension");
       expect(text(refused)).not.toContain(root);
       expect(fetchImpl).not.toHaveBeenCalled();
 
