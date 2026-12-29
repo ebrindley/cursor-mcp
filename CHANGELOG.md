@@ -3,6 +3,11 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.33.0
+
+`cursor_tail_agent` follows public activity across runs with a separate agent
+cursor. It is available in read-only mode, through `read:*` or `*`, and by name.
+
 ## 0.32.0
 
 `cursor_create_agent` accepts up to 500 GitHub repositories on managed launches.

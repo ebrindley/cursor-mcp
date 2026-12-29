@@ -125,7 +125,7 @@ Authority for this section is `api-key` unless stated otherwise.
 | Usage | `documented`, `observed` | Token usage is published. Live REST responses also returned optional cost. |
 | Artifacts | `documented`, `observed` | Agent-scoped files written under the VM artifact directory. The REST API returns a short-lived download URL. |
 | Run stream | `documented`, `observed` | Full-history replay plus tail. REST remains the terminal-state authority; see `streaming.md`. After the retention window the endpoint may return `410 stream_expired` (`documented`); resume a dropped stream with `Last-Event-ID`. |
-| Agent-wide stream | `documented` | `GET /v1/agents/{id}/stream` streams across the agent's runs. Not implemented by this MCP. |
+| Agent-wide stream | `documented` | `cursor_tail_agent` reads a bounded excerpt of `GET /v1/agents/{id}/stream` across runs. Event-to-run attribution is unknown. |
 | Projects | `documented` | People and service accounts may create Projects, starting a coordinator run. Joining and managing invites require a user key. Chat endpoints require a service account and expose its own chats. [Project API](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#projects). Outside current tools. |
 | Webhooks on v1 | `documented` | Still "coming soon" on 2026-10-14; no webhook contract to implement. |
 | Steering via the SDK | `contradicted` | The [SDK changelog](https://docs.grok.com/build/agents-window/sdk/changelog) confirms cloud steering since 1.4.0 and 1.6.1 includes cloud steering types. The TypeScript guide still describes local-only steering. |

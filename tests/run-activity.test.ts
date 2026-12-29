@@ -132,6 +132,78 @@ async function connect(fetchImpl: typeof fetch, p = policy, exportAvailable = fa
   return { client, server };
 }
 
+describe("cursor_tail_agent", () => {
+  const name = "cursor_tail_agent";
+  const agentId = agent.id;
+  const open = { ...policy, profiles: {}, defaultProfile: undefined };
+  const named = (tools: string[]) => ({ ...policy, profiles: { p: { repos: ["O/R"], tools } } });
+
+  it.each([undefined, ["read:*"], ["*"], [name], ["cursor_tail_run"]].map(tools => ({ tools })))(
+    "uses the public read grant $tools", async ({ tools }) => {
+      const { client, server } = await connect(vi.fn(), tools ? named(tools) : open);
+      try {
+        const names = (await client.listTools()).tools.map(t => t.name);
+        expect(names.includes(name)).toBe(tools?.[0] !== "cursor_tail_run");
+      } finally { await client.close(); await server.close(); }
+    });
+
+  it("preserves coordinator messages across runs and resumes only this agent", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(stream(frame("1", "status", '{"status":"FINISHED"}') +
+        frame("2", "assistant", '{"text":"Coordinator reply"}') + frame("3", "status", '{"status":"RUNNING"}')))
+      .mockResolvedValueOnce(json(agent))
+      .mockResolvedValueOnce(stream(frame("3", "status") + frame("4", "done", "{}")));
+    const { client, server } = await connect(fetchImpl, named([name]));
+    try {
+      const first = await client.callTool({ name, arguments: { agentId } });
+      const cursor = { agentId, eventId: "2" };
+      expect(first.structuredContent).toMatchObject({ agentCursor: cursor, runAttribution: "unknown",
+        statusVerified: false, done: false, excerpt: expect.stringMatching(/CURSOR_UNTRUSTED.*FINISHED.*Coordinator reply.*RUNNING/s) });
+      expect(first.structuredContent).not.toHaveProperty("terminal");
+      expect(first.structuredContent).not.toHaveProperty("lastEventId");
+      expect(Buffer.byteLength(JSON.stringify(first.structuredContent))).toBeLessThanOrEqual(1024);
+      expect((await client.callTool({ name, arguments: { agentId: "bc-other", agentCursor: cursor } })).isError).toBe(true);
+      expect((await client.callTool({ name, arguments: { agentId, lastEventId: "run-cursor" } })).isError).toBe(true);
+      const second = await client.callTool({ name, arguments: { agentId, agentCursor: cursor } });
+      expect(second.structuredContent).toMatchObject({ done: true, statusVerified: false });
+      expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/v1/agents/bc-1", "/v1/agents/bc-1/stream", "/v1/agents/bc-1", "/v1/agents/bc-1/stream",
+      ]);
+      expect(new Headers(fetchImpl.mock.calls[3]![1]?.headers).get("Last-Event-ID")).toBe("2");
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it.each([410, 429])("reports HTTP %i without resubscribing", async code => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: code, headers: { "Retry-After": "9" } }));
+    const { client, server } = await connect(fetchImpl, open);
+    try {
+      const result = await client.callTool({ name, arguments: { agentId, agentCursor: { agentId, eventId: "old" } } });
+      expect(JSON.stringify(result.content)).toContain(code === 410 ? "newest run" : "Retry after 9 seconds");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("bounds outstanding reads and releases capacity when readers finish", async () => {
+    const held: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => new Response(
+      new ReadableStream<Uint8Array>({ start(controller) { held.push(controller); } }),
+      { headers: { "content-type": "text/event-stream" } }));
+    const { client, server } = await connect(fetchImpl, open);
+    const read = () => client.callTool({ name, arguments: { agentId } });
+    try {
+      const pending = Array.from({ length: 50 }, read);
+      await vi.waitFor(() => expect(held).toHaveLength(50));
+      expect((await read()).isError).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledTimes(50);
+      for (const body of held) body.close();
+      await Promise.all(pending);
+      fetchImpl.mockResolvedValueOnce(stream(frame("1", "done", "{}")));
+      expect((await read()).isError).not.toBe(true);
+    } finally { await client.close(); await server.close(); }
+  });
+});
+
 describe("cursor_tail_run", () => {
   it("reports observed retention without inventing an expiration time", async () => {
     const response = stream(frame("1", "done", "{}"));

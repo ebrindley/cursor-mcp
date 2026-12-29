@@ -178,9 +178,10 @@ export class CursorClient {
   /** One bounded stream read. Never reconnect or retry internally. */
   async tailRun(path: string, options: {
     durationMs: number; maxBytes: number; lastEventId?: string; signal?: AbortSignal; deadlineSignal?: AbortSignal;
-    onCounts?: StreamCounts;
+    onCounts?: StreamCounts; agentWide?: boolean;
   }): Promise<StreamTail> {
     const url = this.#buildUrl(path, undefined);
+    const kind = options.agentWide ? "agent" : "run";
     if (options.lastEventId !== undefined && !RESUME_ID.test(options.lastEventId)) {
       throw new CursorTransportError("Invalid run-stream resume id");
     }
@@ -201,7 +202,7 @@ export class CursorClient {
       if (!response.ok) {
         const retry = retryAfterMs(response.headers.get("retry-after"));
         const hint = response.status === 429 && retry !== undefined ? ` Retry after ${Math.ceil(retry / 1000)} seconds.` : "";
-        throw new CursorApiError(response.status, "Cursor refused the run stream request." + hint, undefined, retry);
+        throw new CursorApiError(response.status, `Cursor refused the ${kind} stream request.` + hint, undefined, retry);
       }
       if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "text/event-stream") {
         throw new CursorContractError("Run stream did not return text/event-stream");
@@ -220,7 +221,8 @@ export class CursorClient {
         ...(options.lastEventId === undefined ? {} : { lastEventId: options.lastEventId }),
       };
       if (error instanceof CursorApiError || error instanceof CursorContractError) throw error;
-      throw new CursorTransportError("Run stream could not be read; check the run with cursor_get_run");
+      throw new CursorTransportError(options.agentWide ? "Agent stream could not be read. Resume with your last agentCursor."
+        : "Run stream could not be read; check the run with cursor_get_run");
     } finally {
       scope.dispose();
       void response?.body?.cancel().catch(() => {});

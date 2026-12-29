@@ -336,6 +336,7 @@ The key is read from the environment only.
 | `cursor_wait_run` | `GET /v1/agents/{id}/runs/{runId}`, polled until terminal or 45 s | |
 | `cursor_inspect_runs` | one `GET /v1/agents/{id}/runs/{runId}` per distinct requested pair, sequentially, plus one `GET /v1/agents/{id}` per distinct agent when a profile is active; bounded at 45 s | |
 | `cursor_tail_run` | `GET /v1/agents/{id}/runs/{runId}/stream`, bounded excerpt; status verified over REST | |
+| `cursor_tail_agent` | [Bounded activity across runs](streaming.md#activity-across-runs) via `GET /v1/agents/{id}/stream` | |
 | `cursor_export_run` | `GET /v1/agents/{id}/runs/{runId}` then `.../stream`, whole replay to disk | yes, writes local files; needs a configured export root |
 | `cursor_get_usage` | `GET /v1/agents/{id}/usage` | |
 | `cursor_list_artifacts` | `GET /v1/agents/{id}/artifacts` | |

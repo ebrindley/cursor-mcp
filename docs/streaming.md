@@ -1,5 +1,24 @@
 # Bounded run activity
 
+## Activity across runs
+
+`cursor_tail_agent` accepts `agentId`, optional `durationMs` and the complete
+`agentCursor` object returned for that agent. The first call starts at the
+newest retained run or at connection time. Pass the cursor back unchanged.
+An expired or invalid cursor requires an explicit restart and can leave a gap.
+It is separate from the run tool's `lastEventId`.
+
+Expect whole coordinator messages and status transitions across runs, including
+work started elsewhere. `FINISHED` can be followed by `RUNNING`. Events have
+no reliable run attribution. `done` ends the stream, including on archive or
+error. Use `cursor_get_run` for a known run's status and result.
+
+Both tools use the bounds and cancellation rules below. This server permits
+up to 50 concurrent agent reads. Other processes can share the upstream quota.
+On HTTP 429 respect the reported delay. No call reconnects automatically.
+
+## Activity for one run
+
 `cursor_tail_run` reads a bounded activity excerpt. It is an optional read tool;
 add its exact name to a policy with an explicit tool list, then restart the client.
 Profiles using `read:*` already permit it. It does not launch or cancel cloud work.
