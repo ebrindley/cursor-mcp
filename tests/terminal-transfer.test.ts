@@ -283,8 +283,8 @@ test('uploads only from the upload roots, and never a secret location', async ()
   expect(seen).toEqual([join(input, 'data.bin')]);
   // A secret-named link is refused on the path as given, whatever it points to.
   local.secret = undefined;
-  symlinkSync(join(input, 'data.bin'), join(input, '.env'));
-  expect(await put(join(input, '.env'))).toMatchObject({ status: 'refused', reason: 'local_path_secret' });
+  symlinkSync(join(input, 'data.bin'), join(input, '.pypirc'));
+  expect(await put(join(input, '.pypirc'))).toMatchObject({ status: 'refused', reason: 'local_path_secret' });
   expect(f.commands).toHaveLength(0);
 });
 
@@ -1024,10 +1024,10 @@ test('a folder upload refuses a taken name, overwrite, a link and a secret file 
   expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: false }))
     .toMatchObject({ status: 'refused', reason: 'local_folder_has_special_files', specialFiles: 1, firstSpecial: 'sub/link' });
   rmSync(join(source, 'sub', 'link'));
-  writeFileSync(join(source, 'sub', '.env'), 'TOKEN=1');
+  writeFileSync(join(source, 'sub', '.pypirc'), 'fixture');
   expect(await putFile(f.env(), { settings: S(), localPath: source, overwrite: false }))
-    .toMatchObject({ status: 'refused', reason: 'local_path_secret', detail: 'secret_file', file: 'sub/.env' });
-  rmSync(join(source, 'sub', '.env'));
+    .toMatchObject({ status: 'refused', reason: 'local_path_secret', detail: 'secret_file', file: 'sub/.pypirc' });
+  rmSync(join(source, 'sub', '.pypirc'));
   expect(await putFile(f.env(), { settings: S({ maxFolderFiles: 2 }), localPath: source, overwrite: false })).toMatchObject({ status: 'refused', reason: 'folder_too_many_files' });
   expect(await putFile(f.env(), { settings: S({ maxFolderBytes: 100 }), localPath: source, overwrite: false })).toMatchObject({ status: 'refused', reason: 'folder_too_large' });
   // None of the local refusals reached the VM.
