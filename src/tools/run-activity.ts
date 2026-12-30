@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AgentScope } from "../agent-scope.js";
 import { currentRequestProgress, currentRequestSignal, CursorCancelledError, seg, type CursorClient } from "../client.js";
 import { activeProfile, type Policy } from "../config.js";
-import { RESUME_ID } from "../run-stream.js";
+import { MAX_STREAM_EVENTS, RESUME_ID } from "../run-stream.js";
 import { isTerminal, RunSchema } from "../schemas.js";
 import { defineTool } from "./register.js";
 import { PolicyError } from "../errors.js";
@@ -57,7 +57,7 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
     waitBudgetMs: null,
     config: {
       title: "Cursor Cloud: agent activity across runs",
-      description: "Read a bounded agent stream starting at the newest run. Resume with this agent's agentCursor. Events can span runs and coordinator messages. Check a known run with cursor_get_run for its result.",
+      description: "Read activity across runs and coordinator messages. Without agentCursor, start at the beginning of the newest retained run. The first page may miss recent events. Pass this agent's agentCursor to continue. Use cursor_get_run for a known run's status or result.",
       inputSchema: agentInput,
       outputSchema: { ...output, agentCursor: agentCursor.optional(), runAttribution: z.literal("unknown") },
       annotations: READ,
@@ -133,6 +133,8 @@ export function registerRunActivityTool(server: McpServer, client: CursorClient,
           ? "Replay expired. Check cursor_get_run and cursor_list_artifacts instead of retrying the stream."
           : stopReason === "resume-rejected"
           ? "Resume rejected. Omit lastEventId to replay from the beginning."
+          : blocked && agentWide && stopReason === "event-limit"
+          ? `The cursor cannot advance within the fixed ${MAX_STREAM_EVENTS}-event limit. Use cursor_get_run for a known run or inspect the agent in Cursor.`
           : blocked && agentWide ? "No complete event group fits. Increase the response budget."
           : blocked ? "No complete event group fits this page. Repeating the same tail cannot advance its cursor. " +
           (exportAvailable && status !== undefined && isTerminal(status)

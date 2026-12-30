@@ -1214,20 +1214,23 @@ before treating the file as absent. A file usually appears within seconds of bei
 dumps), `cursor_vm_get_file` reads any path when the terminal file grant is configured;
 see [File transfer](terminal.md#file-transfer).
 
-**Bounded activity is optional.** `cursor_tail_run` reads an excerpt and returns a
-resume cursor, with REST status checked separately. It consumes at most 1 MiB of
-stream input and 200 events per call, with bounded text and a 45-second total
-ceiling. Partial reads can replay their final event-ID group to avoid skipping
-unread events sharing that ID. Use `cursor_get_run` for the final reply and PR
-metadata. This is not continuous UI streaming or a lossless log. A client that
-supplies a progress token also receives counter notifications from `cursor_tail_run`
-and `cursor_wait_run` while they read — this server's own poll, event, byte, and
-elapsed-time counts, never Cursor's text, with no total and no percentage. A client
-may not display them; see [progress notifications](streaming.md#progress-notifications).
-See [the activity guide](streaming.md) for timeout, truncation, resumption, and
-expired-stream behavior. Explicit quickstart profiles must add `cursor_tail_run`;
-`read:*` profiles already permit it. Cancelling the tool call stops monitoring;
-`cursor_cancel_run` is the separate operation that requests cloud cancellation.
+**Bounded activity is optional.** `cursor_tail_run` reads one run and checks
+its status separately through REST. `cursor_tail_agent` reads across runs.
+Without `agentCursor`, it starts at the beginning of the newest retained run
+or at connection time if none is retained. The first page may predate recent
+activity. Pass the returned `agentCursor` to continue. Use `cursor_get_run`
+for a known run's result and PR metadata.
+
+Both tails read at most 1 MiB of stream input and 200 events per call, with
+a 45-second total ceiling. Partial reads can replay the final event-ID group
+to avoid skipping unread events sharing that ID. See the [activity guide](streaming.md)
+for paging, timeouts and archived agents. Explicit profiles must name the
+tail tools they need. `read:*` permits both.
+
+With a progress token, `cursor_tail_agent`, `cursor_tail_run` and
+`cursor_wait_run` send [counter notifications](streaming.md#progress-notifications)
+without any activity text. Cancelling a read stops monitoring. Only
+`cursor_cancel_run` requests cancellation of the cloud run.
 
 **The whole replay is a separate tool, and it writes to disk.** `cursor_export_run`
 takes one terminal run and writes every byte of its SSE replay to

@@ -3,6 +3,13 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.42.1
+
+`cursor_tail_agent` explains when the fixed 200-event limit blocks a page
+and points callers to run history when an agent is archived. Its description
+clarifies where the first page starts. Both tail tools support optional
+progress notifications. No permissions or stream limits changed.
+
 ## 0.42.0
 
 Experimental startup logs accept opaque setup, Docker and general event IDs

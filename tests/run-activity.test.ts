@@ -112,6 +112,17 @@ describe("stream transport", () => {
     expect(fetchImpl).toHaveBeenCalledOnce(); expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it("keeps other agent conflicts and run-stream conflicts generic", async () => {
+    for (const [agentWide, code] of [[true, "agent_busy"], [false, "agent_archived"]] as const) {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        json({ error: { code, message: "private detail" } }, 409));
+      const client = new CursorClient({ apiKey: "dummy", fetchImpl });
+      await expect(client.tailRun("/path", { agentWide, durationMs: 100, maxBytes: 1024 }))
+        .rejects.toMatchObject({ status: 409, message: `Cursor refused the ${agentWide ? "agent" : "run"} stream request.` });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    }
+  });
+
   it("bounds a stalled header request", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => new Promise((_resolve, reject) => {
       init!.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -171,6 +182,36 @@ describe("cursor_tail_agent", () => {
         "/v1/agents/bc-1", "/v1/agents/bc-1/stream", "/v1/agents/bc-1", "/v1/agents/bc-1/stream",
       ]);
       expect(new Headers(fetchImpl.mock.calls[3]![1]?.headers).get("Last-Event-ID")).toBe("2");
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("explains the fixed event limit when a shared ID prevents agent cursor progress", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(stream(frame("group").repeat(201)));
+    const { client, server } = await connect(fetchImpl, { ...open, maxResponseBytes: 32_768 });
+    const agentCursor = { agentId, eventId: "before" };
+    try {
+      const result = await client.callTool({ name, arguments: { agentId, agentCursor } });
+      expect(result.structuredContent).toMatchObject({
+        stopReason: "event-limit", eventsRead: 200, pagingBlocked: true, agentCursor,
+        nextStep: expect.stringMatching(/200.event.*cursor_get_run/i),
+      });
+      expect(JSON.stringify(result.content)).not.toMatch(/increase.*budget/i);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it("directs archived agent reads to run history without echoing the upstream message", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      json({ error: { code: "agent_archived", message: "private detail" } }, 409));
+    const { client, server } = await connect(fetchImpl, open);
+    try {
+      const result = await client.callTool({ name, arguments: { agentId } });
+      expect(result.isError).toBe(true);
+      const text = JSON.stringify(result.content);
+      expect(text).toMatch(/409.*agent_archived.*cursor_list_runs.*cursor_get_run/);
+      expect(text).not.toMatch(/private detail|unarchive/);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(fetchImpl.mock.calls[0]![1]?.method).toBe("GET");
     } finally { await client.close(); await server.close(); }
   });
 

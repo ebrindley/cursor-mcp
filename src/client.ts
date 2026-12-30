@@ -201,6 +201,19 @@ export class CursorClient {
       }
       if (!response.ok) {
         const retry = retryAfterMs(response.headers.get("retry-after"));
+        if (options.agentWide && response.status === 409) {
+          const conflict = response;
+          // Only a recognized code changes the advice. Never echo the upstream message.
+          const body = await within(scope, () => readResponseText(conflict, "GET", path, signal, 16_384)).catch(() => "");
+          if (parseApiError(body).code === "agent_archived") {
+            throw new CursorApiError(
+              409,
+              "This agent is archived (agent_archived). Use cursor_list_runs to find a run and cursor_get_run for its result.",
+              "agent_archived",
+              retry,
+            );
+          }
+        }
         const hint = response.status === 429 && retry !== undefined ? ` Retry after ${Math.ceil(retry / 1000)} seconds.` : "";
         throw new CursorApiError(response.status, `Cursor refused the ${kind} stream request.` + hint, undefined, retry);
       }

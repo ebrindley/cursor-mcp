@@ -3,15 +3,27 @@
 ## Activity across runs
 
 `cursor_tail_agent` accepts `agentId`, optional `durationMs` and the complete
-`agentCursor` object returned for that agent. The first call starts at the
-newest retained run or at connection time. Pass the cursor back unchanged.
-An expired or invalid cursor requires an explicit restart and can leave a gap.
-It is separate from the run tool's `lastEventId`.
+`agentCursor` object returned for that agent. Without a cursor, the stream
+starts at the beginning of the newest retained run, or at connection time if
+no run is retained. The first page can stop before the latest activity.
+Pass `agentCursor` back unchanged to continue. It is separate from the run
+tool's `lastEventId`. An expired or invalid cursor requires an explicit
+restart and can leave a gap.
 
 Expect whole coordinator messages and status transitions across runs, including
 work started elsewhere. `FINISHED` can be followed by `RUNNING`. Events have
-no reliable run attribution. `done` ends the stream, including on archive or
-error. Use `cursor_get_run` for a known run's status and result.
+no reliable run attribution. Use `cursor_get_run` for a known run's status
+and result.
+
+Opening a stream for an already archived agent returns HTTP 409
+(`agent_archived`). Use `cursor_list_runs` and `cursor_get_run` to inspect
+its history. Archiving an agent while the stream is open ends the stream
+with `CANCELLED` and `done`. A stream error can also end with `done`.
+
+If `pagingBlocked` is true and `stopReason` is `event-limit`, the cursor
+could not advance within the fixed 200-event limit. Increasing
+`maxResponseBytes` cannot raise that limit. Check a known run with
+`cursor_get_run` or inspect the agent in Cursor.
 
 Both tools use the bounds and cancellation rules below. This server permits
 up to 50 concurrent agent reads. Other processes can share the upstream quota.
@@ -77,10 +89,9 @@ parsing, decoding, and what `done` does not prove applies to it unchanged.
 
 ## Progress notifications
 
-`cursor_tail_run` and `cursor_wait_run` send `notifications/progress` while they
-read, and only when the calling client attached a `progressToken` to the tool
-call. No token means no notification: the token is how a client says it will
-consume them, and a token of `0` is a token like any other.
+`cursor_tail_agent`, `cursor_tail_run` and `cursor_wait_run` send
+`notifications/progress` only when the client supplies a `progressToken`
+with the call. A token of `0` is valid.
 
 What is sent is this server's own counters, in its own words: for a wait, the poll
 count and elapsed seconds against the requested bound; for a tail, events read,
@@ -96,11 +107,11 @@ and a client given a total draws a percentage from it — a fabricated one. A wa
 sends at most one notification per completed non-terminal poll (its poll interval
 is at least a second); a tail sends at most one per second, dropping the
 in-between ticks rather than queueing them, so the next one carries the newest
-counters. Both stop at 60 notifications per call, and stop entirely once the tool
-has its result. A notification the client rejects is dropped and disables further
-sends for that call; it never fails the read, and it never changes the result,
-the resume cursor, or the time limits described above. Cancelling the call still
-stops local reading only — `cursor_cancel_run` remains the way to stop cloud work.
+counters. Notifications stop after 60 updates or when the call finishes,
+whichever comes first. If the client rejects a notification, the server
+stops sending updates for that call. The read, result, resume cursor and
+time limits are unaffected. Cancelling the call stops local monitoring.
+Use `cursor_cancel_run` to request cancellation of cloud work.
 
 The MCP client determines whether and how notifications are displayed. The server
 does not guarantee a visible progress indicator or that notification text enters

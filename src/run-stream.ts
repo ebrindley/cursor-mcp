@@ -5,6 +5,7 @@ import { currentRequestScope } from "./request-context.js";
 import { createWaitScope, within } from "./wait.js";
 
 export const MAX_STREAM_BYTES = 1_048_576;
+export const MAX_STREAM_EVENTS = 200;
 export const RESUME_ID = /^[\x21-\x7e]{1,256}$/;
 export type TailStop = "done" | "eof" | "time-limit" | "byte-limit" | "event-limit" | "interrupted" | "expired" | "resume-rejected";
 type Activity =
@@ -96,7 +97,7 @@ export async function consumeRunStream(
       }
       // Seeing the next ID proves the preceding group ended, even when this
       // event lies just beyond the event-count limit.
-      if (result.eventsRead >= 200) {
+      if (result.eventsRead >= MAX_STREAM_EVENTS) {
         if (nextGroup) previousGroupId = groupId;
         result.stopReason = "event-limit"; result.truncated = true; stopped = true; break;
       }
