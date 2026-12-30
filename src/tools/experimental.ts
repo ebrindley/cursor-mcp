@@ -57,11 +57,17 @@ const startupInfo = z.object({ composer: z.object({
   startupWarnings: z.array(z.unknown()).optional(),
 }) });
 
+// Opaque IDs must survive result sanitization unchanged so the next read can resume.
+const logEventId = z.string().min(1).refine(value =>
+  /^[^\p{C}\p{Zl}\p{Zp}]{1,512}$/u.test(value) && sanitize(value) === value,
+  "Expected a printable log event ID of at most 512 characters.",
+).meta({ maxLength: 512 });
+
 const logCursor = z.strictObject({
   agentId,
-  lastEventId: z.string().max(96).regex(/^\d+-\d+$/).optional(),
-  lastSetupEventId: z.string().max(96).regex(/^setup:[\w.:-]+$/).optional(),
-  lastDockerBuildEventId: z.string().max(96).regex(/^docker-build:[\w.:-]+$/).optional(),
+  lastEventId: logEventId.optional(),
+  lastSetupEventId: logEventId.optional(),
+  lastDockerBuildEventId: logEventId.optional(),
 });
 const startupInput = z.strictObject({
   agentId, part: z.enum(["timings", "provenance", "logs"]).default("timings"),
@@ -69,7 +75,7 @@ const startupInput = z.strictObject({
 });
 const logMessage = z.object({
   event: z.object({
-    eventId: z.string(),
+    eventId: logEventId,
     event: z.record(z.string(), z.unknown()).optional(),
     waterfallUpdate: z.object({
       spanLog: z.object({ message: z.string() }).optional(),
@@ -113,6 +119,10 @@ async function startup(rpc: CursorReads, args: z.infer<typeof startupInput>, pol
   let position = args.logCursor, excerpt = "", events = 0, startError = false;
   let blocked = false, insideKey = false;
   const label = "Cursor setup logs";
+  const fitsPage = (cursor: z.infer<typeof logCursor>, count: number, text: string) =>
+    fitsStructuredResponse({ ...base, logCursor: cursor, events: count, startError: false, stoppedBy: "deadline",
+      pagingBlocked: false, excerpt: wrap(label, text, policy.maxResponseBytes) }, policy.maxResponseBytes);
+  if (position && !fitsPage(position, 0, "")) throw new ReadFailure("too_large");
   const stop = await rpc.setupLogs({ ...body, ...resume }, args.durationMs, raw => {
     const frame = logMessage.safeParse(raw);
     if (!frame.success) throw new ReadFailure("invalid_response");
@@ -123,9 +133,8 @@ async function startup(rpc: CursorReads, args: z.infer<typeof startupInput>, pol
     const eventId = message.eventId;
     const key = eventId.startsWith("setup:") ? "lastSetupEventId" :
       eventId.startsWith("docker-build:") ? "lastDockerBuildEventId" : "lastEventId";
-    const next = logCursor.safeParse({ ...position, agentId: id, [key]: eventId });
-    if (!next.success) throw new ReadFailure("invalid_response");
     if (position?.[key] === eventId) return true;
+    const next = { ...position, agentId: id, [key]: eventId };
     const line = logLine(message);
     let redact = insideKey, nextInsideKey = insideKey;
     for (const marker of line?.matchAll(/-----(BEGIN|END) [\w -]{0,64}PRIVATE KEY/gi) ?? []) {
@@ -136,15 +145,13 @@ async function startup(rpc: CursorReads, args: z.infer<typeof startupInput>, pol
       /(?:authorization|token|password|secret|(?:api|private)[_-]?key)(?:[_-][\w-]{1,64})?["']?\s*[:=]/i.test(line)
       ? "[redacted]" : sanitize(rpc.safeText(line)));
     const text = safe ? excerpt + safe + "\n" : excerpt;
-    const preview = { ...base, logCursor: next.data, events: events + 1, startError: false, stoppedBy: "deadline",
-      pagingBlocked: false, excerpt: wrap(label, text, policy.maxResponseBytes) };
-    if (Buffer.byteLength(text) > policy.maxResponseBytes - 128 || !fitsStructuredResponse(preview, policy.maxResponseBytes)) {
+    if (Buffer.byteLength(text) > policy.maxResponseBytes - 128 || !fitsPage(next, events + 1, text)) {
       blocked = events === 0;
       return false;
     }
     excerpt = text;
     insideKey = nextInsideKey;
-    position = next.data;
+    position = next;
     events++;
     return true;
   });

@@ -649,9 +649,11 @@ lines are removed. Request them only when the client may receive the content.
 If a page ends inside a recognized private key block, the server withholds
 the page and cursor so the next read cannot resume inside the key.
 Pass the returned `logCursor` object unchanged to resume for the same agent.
-It keeps separate setup, Docker and general event positions. The server never
-advances past a log entry it cannot fit. If `pagingBlocked` is true, increase
-the response budget. Stream completion alone says nothing about run success.
+It keeps separate setup, Docker and general positions. Each event ID is an
+opaque string of 1 to 512 printable characters. The server never advances past
+an event that cannot fit with its cursor. Increase `maxResponseBytes` if
+`pagingBlocked` is true or a supplied cursor returns `too_large`.
+Stream completion alone says nothing about run success.
 
 For [experimental direct downloads](terminal.md#experimental-single-file-downloads)
 set `experimental.directDownloads` to an object containing a compatible Cursor

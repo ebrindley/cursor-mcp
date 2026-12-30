@@ -120,6 +120,58 @@ function logs(...frames: Buffer[]) {
   } }), { headers: { "content-type": "application/connect+json" } });
 }
 
+const event = (eventId: string, installStdout: string) => frame({ event: { eventId, event: { installStdout } } });
+
+it("round-trips a 112-character setup ID and opaque Docker and general cursors", async () => {
+  const ids = {
+    lastSetupEventId: ("setup:" + "a/@+?=;,&%#{[]}".repeat(8)).slice(0, 112),
+    lastDockerBuildEventId: "docker-build:[1]/step?x=100%+ok",
+    lastEventId: 'worker #2/"finish" + Δ',
+  };
+  const first = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+    event(ids.lastSetupEventId, "setup"), event(ids.lastDockerBuildEventId, "build"),
+    event(ids.lastEventId, "ready"), frame({}, 2)) });
+  const page = await first.call(startup, { part: "logs" });
+  expect(page.structuredContent).toMatchObject({ events: 3, logCursor: { agentId: id, ...ids } });
+  const { logCursor } = page.structuredContent as { logCursor: unknown };
+  const second = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+    event(ids.lastSetupEventId, "duplicate"), event("setup:next/2", "next"), frame({}, 2)) });
+  const resumed = await second.call(startup, { part: "logs", logCursor });
+  const wire = Buffer.from(second.fetcher.mock.calls[1]![1]?.body as Uint8Array);
+  expect(JSON.parse(wire.subarray(5).toString())).toEqual({ bcId: id, ...ids });
+  expect(resumed.structuredContent).toMatchObject({ events: 1,
+    logCursor: { agentId: id, ...ids, lastSetupEventId: "setup:next/2" } });
+  expect(JSON.stringify(resumed)).not.toContain("duplicate");
+});
+
+it("keeps the last complete 512-character ID when another position would exceed the budget", async () => {
+  const lastEventId = "g".repeat(511) + "\u{10400}";
+  const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
+    event(lastEventId, "first"), event("setup:" + "s".repeat(506), "second"), frame({}, 2)) });
+  const result = await f.call(startup, { part: "logs" });
+  expect(result.structuredContent).toMatchObject({ events: 1, stoppedBy: "limit", logCursor: { lastEventId } });
+  expect(result).not.toHaveProperty("structuredContent.logCursor.lastSetupEventId");
+  expect(JSON.stringify(result)).not.toContain("second");
+});
+
+it("refuses a resume cursor whose JSON escaping alone overflows the page before key exchange", async () => {
+  const f = fixture(diagnostic);
+  const result = await f.call(startup, { part: "logs", logCursor: { agentId: id, lastEventId: '"'.repeat(512) } });
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain("too_large");
+  expect(f.fetcher).not.toHaveBeenCalled();
+});
+
+it.each(["", "a\nb", "a\u007fb", "a\u0085b", "x".repeat(513)])(
+  "rejects an invalid ID on the wire and on resume (case %#)", async eventId => {
+    const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(event(eventId, "skip"), frame({}, 2)) });
+    expect((await f.call(startup, { part: "logs" })).isError).toBe(true);
+    const resume = fixture(diagnostic);
+    const result = await resume.call(startup, { part: "logs", logCursor: { agentId: id, lastEventId: eventId } });
+    expect(result.isError).toBe(true);
+    expect(resume.fetcher).not.toHaveBeenCalled();
+  });
+
 it("requests timing milestones without fetching a composer or log", async () => {
   expect(fixture(policy(["*"], { vmResources: true })).names).not.toContain(startup);
   const f = fixture(diagnostic, { GetBackgroundComposerTimings: Response.json({ events: [
@@ -145,7 +197,6 @@ it.each([id, "bc-wrong"])("binds boot evidence to the requested agent and strips
 const keyMarker = (edge: "BEGIN" | "END") => `-----${edge} PRIVATE KEY-----`;
 
 it("keeps separate log cursors, redacts credentials and does not acknowledge clipped events", async () => {
-  const event = (eventId: string, installStdout: string) => frame({ event: { eventId, event: { installStdout } } });
   const f = fixture(diagnostic, { AttachBackgroundComposerLogs: logs(
     event("setup:1", "installing"), event("docker-build:2", "TOKEN=secret-field"),
     frame({ event: { eventId: "3-0", waterfallUpdate: { spanLog: { message: "private-access" } } } }),

@@ -3,6 +3,13 @@
 Changes to tools, results and policy files, with migration steps. The
 [version rules](docs/reference.md#version) explain what moves each number.
 
+## 0.42.0
+
+Experimental startup logs accept opaque setup, Docker and general event IDs
+of up to 512 printable characters. A 112-character setup ID with punctuation
+previously failed validation. A resume cursor that cannot fit the response
+budget returns `too_large` before the stream opens.
+
 ## 0.41.2
 
 `cursor_agent_changes` accepts an empty or submodule-only response when the
