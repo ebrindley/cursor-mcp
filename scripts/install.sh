@@ -10,6 +10,9 @@ REF="${CURSOR_MCP_REF:-refs/heads/main}"
 MODE=install YES=0 UNATTENDED=0 DRY_RUN=0 PORCELAIN=0 WITH_CURSOR=0
 PIN_SOURCE='' PIN_COMMIT='' HOSTS=()
 ENTRY_REL=dist/bin.js
+CURSOR_NOTICE='When --with-cursor creates a new Cursor entry, the installer requires
+CURSOR_API_KEY and saves it in plain text in ~/.cursor/mcp.json.
+Existing Cursor entries keep their credentials.'
 usage() {
   cat <<'HELP'
 Usage: install.sh [install] [--host claude|codex|grok] [--with-cursor] [--yes]
@@ -29,9 +32,10 @@ unless --host selects specific clients. Cursor is explicitly opt-in.
 Updates preserve existing registrations and never add a new client.
 A local pin archives the specified commit without fetching from GitHub. Updates
 leave a pin untouched. Rollback selects and pins the retained previous release.
-Client settings, credentials and unrelated entries are preserved. New entries
-inherit authentication; configure CURSOR_API_KEY before using the server.
+Client settings, credentials and unrelated entries are preserved.
+For Claude Code, Codex and Grok, set CURSOR_API_KEY before starting the client.
 HELP
+  printf '%s\n' "$CURSOR_NOTICE"
 }
 if [ "$#" -gt 0 ]; then
   case "$1" in install|update|pin|unpin|status|rollback) MODE="$1"; shift ;; esac
@@ -85,13 +89,15 @@ if [ "$MODE" = pin ]; then
 fi
 if [ "$DRY_RUN" = 1 ]; then
   log "Would $MODE Cursor MCP at $ROOT; no files or network touched."
+  [ "$WITH_CURSOR" = 0 ] || log "$CURSOR_NOTICE"
   [ "$MODE" != pin ] || log "Would archive $PIN_COMMIT from $PIN_SOURCE and pin it."
   exit 0
 fi
 confirm() {
   [ "$YES" = 1 ] || [ "$UNATTENDED" = 1 ] || {
-    local reply
-    if ! { printf '%s [y/N] ' "$1" > /dev/tty; IFS= read -r reply < /dev/tty; } 2>/dev/null; then
+    local reply prompt="$1"
+    if [ "$WITH_CURSOR" = 1 ]; then prompt="$CURSOR_NOTICE"$'\n'"$prompt"; fi
+    if ! { printf '%s [y/N] ' "$prompt" > /dev/tty; IFS= read -r reply < /dev/tty; } 2>/dev/null; then
       echo 'No interactive terminal. Rerun with --yes to consent.' >&2; exit 2
     fi
     case "$reply" in y|Y|yes|YES) ;; *) log 'Nothing changed.'; return 1 ;; esac

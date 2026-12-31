@@ -23,7 +23,7 @@ This profile can permanently delete agents across the account, even with --repo.
 Used alone on an existing policy, the flag leaves the default profile unchanged.
 CURSOR_MCP_PROFILE=NAME starts a server process under another profile. Use cleanup only from a private helper process, never as a model-facing client entry.
 Existing policies require --yes; use --preview to review changes first.
-Model selections require CURSOR_API_KEY and catalog verification. Keys are never stored.
+Model selections require CURSOR_API_KEY and catalog verification. Setup does not store the key.
 doctor --offline checks configuration, not live access or client connections.`;
 
 export interface SetupOptions {

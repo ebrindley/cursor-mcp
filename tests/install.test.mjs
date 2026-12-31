@@ -46,7 +46,14 @@ esac
 
 test('dry-run and absent update do not create files or access GitHub', t => {
   const f = fixture(t);
-  f.ok('install', '--dry-run'); f.ok('update', '--unattended');
+  assert.doesNotMatch(f.ok('install', '--dry-run'), /CURSOR_API_KEY/);
+  for (const output of [f.ok('--help'), f.ok('install', '--with-cursor', '--dry-run')]) {
+    assert.match(output, /CURSOR_API_KEY.*plain text.*~\/\.cursor\/mcp\.json/);
+    assert.match(output, /Existing Cursor entries keep their credentials/);
+    assert.ok(!output.includes(f.env.CURSOR_API_KEY));
+  }
+  assert.equal(fs.existsSync(path.join(f.home, '.cursor')), false);
+  f.ok('update', '--unattended');
   assert.equal(fs.existsSync(f.root), false);
   assert.equal(f.read(path.join(f.dir, 'git-calls')), '');
   assert.match(f.ok('status', '--porcelain'), /^contract=1\ndeployed=\npinned=\nlast_failure=\n$/);
@@ -143,16 +150,20 @@ test('fresh Codex and Cursor registrations retain the explicitly selected policy
   const f = fixture(t);
   const policy = path.join(f.dir, 'custom policy.json');
   f.env.CURSOR_MCP_POLICY = path.relative(process.cwd(), policy);
-  f.ok('install', '--yes', '--host', 'codex', '--with-cursor');
+  const output = f.ok('install', '--yes', '--host', 'codex', '--with-cursor');
+  assert.ok(!output.includes(f.env.CURSOR_API_KEY));
 
   const codex = path.join(f.home, '.codex/config.toml');
   const cursor = path.join(f.home, '.cursor/mcp.json');
   const codexConfig = f.read(codex);
   const cursorConfig = f.read(cursor);
   assert.ok(codexConfig.includes('env = { CURSOR_MCP_POLICY = ' + JSON.stringify(policy) + ' }'));
-  assert.equal(JSON.parse(cursorConfig).mcpServers.cursor.env.CURSOR_MCP_POLICY, policy);
+  const cursorEnv = JSON.parse(cursorConfig).mcpServers.cursor.env;
+  assert.equal(cursorEnv.CURSOR_MCP_POLICY, policy);
+  assert.equal(cursorEnv.CURSOR_API_KEY, f.env.CURSOR_API_KEY);
 
   f.env.CURSOR_MCP_POLICY = path.join(f.dir, 'different.json');
+  f.env.CURSOR_API_KEY = 'different-fixture-key';
   f.ok('install', '--yes', '--host', 'codex', '--with-cursor');
   assert.equal(f.read(codex), codexConfig);
   assert.equal(f.read(cursor), cursorConfig);

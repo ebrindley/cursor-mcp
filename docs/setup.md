@@ -157,10 +157,13 @@ already been authorized. Missing prerequisites are reported before building.
 
 Installation registers detected Claude Code, Codex and Grok clients.
 Use `install --host claude` (or `codex` / `grok`, repeatable) to select clients or
-add one later. Cursor is opt-in with `install --with-cursor`; a new Cursor entry
-stores the supplied `CURSOR_API_KEY` in its private configuration. Existing
-registrations retain their launcher, credentials and settings; legacy `npx`
-package registrations migrate to Node. Fresh installation leaves policy creation
+add one later. Cursor is opt-in with `install --with-cursor`. A new Cursor entry
+requires `CURSOR_API_KEY` at install time and stores it in plain text in
+`~/.cursor/mcp.json`. To keep the key out of that file, use the
+[manual Cursor setup](#cursor).
+
+Existing registrations retain their launcher, credentials and settings.
+Legacy `npx` package registrations migrate to Node. Fresh installation leaves policy creation
 to [Capability setup](#capability-setup). Existing policies are preserved.
 If no client is detected, the installer reports
 that and can be rerun after a client is available.

@@ -195,7 +195,7 @@ try {
         if (policyPath !== undefined) result.next.env.CURSOR_MCP_POLICY = policyPath;
         const data = JSON.parse(result.text); data.mcpServers.cursor = result.next;
         result.text = `${JSON.stringify(data, null, 2)}\n`;
-        console.log('Cursor opt-in stores CURSOR_API_KEY in its private MCP configuration.');
+        console.log('New Cursor entries store CURSOR_API_KEY in plain text in ~/.cursor/mcp.json.');
       }
       registered = true;
       if (JSON.stringify(result.old) === JSON.stringify(result.next)) continue;
