@@ -212,9 +212,11 @@ For a restricted profile, use `setup --repo OWNER/REPO`, optionally adding
 profile's repository scope to match. Account setup uses `repos: ["*"]` and
 `environmentAccess: "account"`, subject to Cursor account permissions.
 
-`--cleanup-profile` adds a `cleanup` profile that can delete agents and sets
-`deleteEnabled: true`, leaving the default profile unchanged. It works alone on an
-existing policy. Start a server under it with `CURSOR_MCP_PROFILE=cleanup`; see the
+`--cleanup-profile` creates or replaces a separate `cleanup` profile that can
+permanently delete agents across the account, even with `--repo`. The repository
+limit applies only to the default profile. The flag sets `deleteEnabled: true`.
+Used alone on an existing policy, it leaves the default profile unchanged.
+Start a server under it with `CURSOR_MCP_PROFILE=cleanup`. See the
 [cleanup profile](reference.md#the-cleanup-profile).
 
 `--model ID` and optional `--fast false|true` select a catalog-verified model.

@@ -2,7 +2,7 @@ import { mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { CLEANUP_TOOLS, doctor, runSetupCommand, setup } from "../src/setup.js";
+import { CLEANUP_TOOLS, doctor, HELP, runSetupCommand, setup } from "../src/setup.js";
 import { resolveAutoCreatePR, resolveCreateAgentLaunch, assertAgentAccess, assertEnvironmentIdentity, resolveEnvironmentBinding } from "../src/policy.js";
 import { loadPolicy } from "../src/config.js";
 import { createWaitScope } from "../src/wait.js";
@@ -390,6 +390,7 @@ describe("cleanup profile setup", () => {
     const path = await existing();
     const preview = await setup(undefined, path, { cleanupProfile: true, preview: true });
     expect(preview).toContain("private helper process");
+    expect(preview).toContain("permanently delete agents across the account");
     expect(preview).toContain("model-facing MCP client");
     const done = await setup(undefined, path, { cleanupProfile: true, yes: true });
     expect(done).toContain("private helper process");
@@ -402,11 +403,16 @@ describe("cleanup profile setup", () => {
     await expect(setup(undefined, path, { account: true, terminal: true, yes: true })).rejects.toThrow("deletion tools");
   });
 
-  it("creates a new policy with the cleanup profile and parses the flag", async () => {
+  it("explains that --repo restricts the default profile while cleanup stays account-wide", async () => {
     const path = await destination();
     const out: string[] = [];
     expect(await runSetupCommand(["setup", "--repo", "O/R", "--cleanup-profile", "--policy", path], (s) => out.push(s), () => {})).toBe(0);
+    for (const text of [HELP, out.join("\n")]) {
+      expect(text).toContain("permanently delete agents across the account, even with --repo");
+    }
     const raw = JSON.parse(await readFile(path, "utf8"));
+    expect(raw.profiles[raw.defaultProfile].repos).toEqual(["https://github.com/O/R"]);
+    expect(raw.profiles.cleanup.repos).toEqual(["*"]);
     expect(raw.profiles.cleanup.tools).toEqual(CLEANUP_TOOLS);
     expect(raw.profiles[raw.defaultProfile].tools).not.toContain("cursor_delete_agent");
   });

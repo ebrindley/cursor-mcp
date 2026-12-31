@@ -18,8 +18,9 @@ export const HELP = `Usage: cursor-mcp [--version | --help | setup [--repo OWNER
 No arguments starts the stdio MCP server.
 Choose --repo for one repository or --account for account-wide management.
 Add --terminal to enable shell access and file transfer. No model is pinned by default.
---cleanup-profile adds a "cleanup" profile that can delete agents and turns on deleteEnabled;
-it can run alone on an existing policy and leaves the default profile unchanged.
+--cleanup-profile creates or replaces a separate "cleanup" profile and turns on deleteEnabled.
+This profile can permanently delete agents across the account, even with --repo.
+Used alone on an existing policy, the flag leaves the default profile unchanged.
 CURSOR_MCP_PROFILE=NAME starts a server process under another profile. Use cleanup only from a private helper process, never as a model-facing client entry.
 Existing policies require --yes; use --preview to review changes first.
 Model selections require CURSOR_API_KEY and catalog verification. Keys are never stored.
@@ -180,7 +181,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
   }
   const cleanup = options.cleanupProfile ? { cleanupProfile: raw.profiles.cleanup, deleteEnabled: raw.deleteEnabled } : {};
   const changes = JSON.stringify(cleanupOnly ? cleanup : { ...cleanup, repos: profile.repos, environments: profile.environments, environmentAccess: profile.environmentAccess, allowNoRepository: profile.allowNoRepository ?? "launch permission", autoCreatePR: profile.autoCreatePR ?? "per call", tools: profile.tools, model: profile.model, allowShell: profile.allowShell, allowFileOverwrite: profile.allowFileOverwrite, vm: raw.vm, terminal: raw.terminal, deleteEnabled: validated.deleteEnabled }, null, 2);
-  const cleanupNote = options.cleanupProfile ? "\nThe cleanup profile can delete agents permanently. Use CURSOR_MCP_PROFILE=cleanup only in a private helper process that shows the preview and requires human confirmation. Do not register it with a model-facing MCP client. No other profile gains a tool from deleteEnabled." : "";
+  const cleanupNote = options.cleanupProfile ? "\nThe cleanup profile can permanently delete agents across the account, even with --repo. Use CURSOR_MCP_PROFILE=cleanup only in a private helper process that shows the preview and requires human confirmation. Do not register it with a model-facing MCP client. No other profile gains a tool from deleteEnabled." : "";
   // Cleanup-only setup does not touch the default profile, so the default-profile advisory does not apply.
   const advisory = (!cleanupOnly && Object.entries(parsed.profiles).some(([n,p]) => n !== name && deletionTools.some(t => p.tools.includes(t)))
     ? "\nOther profiles contain explicit deletion grants; changing the default profile can activate them." : "") + cleanupNote;
@@ -202,7 +203,7 @@ async function setupWithin(repo: string | undefined, path: string, options: Setu
       });
     }
   }
-  if (cleanupOnly) return `OK: cleanup profile added. No MCP client restart is needed.${advisory}\nIf you chose a custom path, pass it as CURSOR_MCP_POLICY to the helper process.`;
+  if (cleanupOnly) return `OK: cleanup profile configured. No MCP client restart is needed.${advisory}\nIf you chose a custom path, pass it as CURSOR_MCP_POLICY to the helper process.`;
   return `OK: policy configured. Run doctor and restart your MCP clients.${advisory}\nIf you chose a custom path, pass it as CURSOR_MCP_POLICY to the MCP server.`;
 }
 
